@@ -38,6 +38,12 @@ pub const CENTERED_MODULI: [u64; 16] = [
     256, 243, 251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179,
 ];
 
+/// Extended pairwise-coprime byte moduli covering every `u128` centered radius
+/// (`prod > 2^{138.9} > 2 * u128::MAX`). The first 16 entries match [`CENTERED_MODULI`].
+const CENTERED_MODULI_WIDE: [u64; 18] = [
+    256, 243, 251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179, 173, 167,
+];
+
 /// Pairwise-coprime odd moduli `< 256` where `2` is invertible (`Z[1/2] -> Z/pZ`).
 /// Product of all 46 moduli exceeds `2^{314}` (covering signed envelopes up to
 /// 308 bits in `<= 5` radix-`2^64` limbs, or 316 bits with the sparse mod-256
@@ -347,6 +353,23 @@ fn select_modulus_count(radius: u128) -> Result<(usize, u128), CenteredCrtError>
             .ok_or(CenteredCrtError::RadiusExceedsBasis)?;
         if prod > need {
             return Ok((idx + 1, prod));
+        }
+    }
+    Err(CenteredCrtError::RadiusExceedsBasis)
+}
+
+fn select_modulus_count_wide(radius: u128) -> Result<(usize, Option<u128>), CenteredCrtError> {
+    if let Ok((s, big_p)) = select_modulus_count(radius) {
+        return Ok((s, Some(big_p)));
+    }
+    let lo = radius << 1;
+    let carry = radius >> 127;
+    let need: Limbs8 = [lo as u64, (lo >> 64) as u64, carry as u64, 0, 0, 0, 0, 0];
+    let mut prod: Limbs8 = [1, 0, 0, 0, 0, 0, 0, 0];
+    for (idx, &m) in CENTERED_MODULI_WIDE.iter().enumerate() {
+        prod = limbs8_mul_u64(&prod, m);
+        if limbs8_cmp(&prod, &need) == core::cmp::Ordering::Greater {
+            return Ok((idx + 1, None));
         }
     }
     Err(CenteredCrtError::RadiusExceedsBasis)
@@ -770,6 +793,39 @@ fn reconstruct_centered(
     Ok(out)
 }
 
+fn reconstruct_centered_wide(
+    center: &[I256],
+    residues: &[Vec<u64>],
+    s: usize,
+) -> Result<Vec<i128>, CenteredCrtError> {
+    let moduli: Vec<u16> = CENTERED_MODULI_WIDE[..s]
+        .iter()
+        .map(|&m| m as u16)
+        .collect();
+    let mut delta_res = vec![0u32; s];
+    let mut out = Vec::with_capacity(center.len());
+    for (idx, c_val) in center.iter().copied().enumerate() {
+        for r in 0..s {
+            let p = u32::from(moduli[r]);
+            let c_mod_p = i256_rem_euclid(c_val, u128::from(p)) as u32;
+            let z_mod_p = (residues[r][idx] as u32) % p;
+            delta_res[r] = if z_mod_p >= c_mod_p {
+                z_mod_p - c_mod_p
+            } else {
+                p - (c_mod_p - z_mod_p)
+            };
+        }
+        let limbs = garner_centered(&moduli, &delta_res, 4);
+        let delta = I256 {
+            lo: u128::from(limbs[0]) | (u128::from(limbs[1]) << 64),
+            hi: u128::from(limbs[2]) | (u128::from(limbs[3]) << 64),
+        };
+        let wide = i256_add(c_val, delta);
+        out.push(i256_to_i128(wide).ok_or(CenteredCrtError::RadiusExceedsBasis)?);
+    }
+    Ok(out)
+}
+
 #[inline]
 fn add_mod_u128(a: u128, b: u128, m: u128) -> u128 {
     let rem = m - a;
@@ -794,12 +850,15 @@ pub fn centered_crt_gemm_i64(
         return Err(CenteredCrtError::Shape);
     }
     let (center, radius) = in_default(|| compute_center_and_radius(a, b, m, k, n, mode))?;
-    let (s, big_p) = select_modulus_count(radius)?;
+    let (s, big_p) = select_modulus_count_wide(radius)?;
     let mut residues = Vec::with_capacity(s);
-    for &modulus in &CENTERED_MODULI[..s] {
+    for &modulus in &CENTERED_MODULI_WIDE[..s] {
         residues.push(matmul_mod(a, b, m, k, n, modulus));
     }
-    let value = reconstruct_centered(&center, &residues, s, big_p)?;
+    let value = match big_p {
+        Some(p) => reconstruct_centered(&center, &residues, s, p)?,
+        None => reconstruct_centered_wide(&center, &residues, s)?,
+    };
     Ok(CenteredCrtGemm {
         value,
         moduli_used: s,
@@ -842,7 +901,7 @@ pub fn centered_crt_recommended_mode(
             }
             Err(err) => return Err(err),
         };
-        let used = match select_modulus_count(radius) {
+        let used = match select_modulus_count_wide(radius) {
             Ok((used, _)) => used,
             Err(CenteredCrtError::RadiusExceedsBasis) => {
                 costs[slot] = CenteredCrtModeCost {
@@ -2668,6 +2727,48 @@ mod tests {
         assert_eq!(got.value, vec![want]);
         let fp = centered_crt_gemm_i64(&a, &b, 1, 3, 1, CenterMode::Fp32).unwrap();
         assert_eq!(fp.value, vec![want]);
+    }
+
+    #[test]
+    fn wide_centered_crt_handles_62bit_products_beyond_16_moduli() {
+        let a: [i64; 9] = [
+            -3_754_821_643_920_803_825,
+            -4_446_015_481_064_611_926,
+            -1_909_467_977_852_459_947,
+            2_094_736_108_684_145_216,
+            -62_913_072_533_750_184,
+            3_255_112_408_098_834_393,
+            -4_100_000_000_000_000_000,
+            4_200_000_000_000_000_000,
+            -3_900_000_000_000_000_000,
+        ];
+        let b: [i64; 9] = [
+            4_300_000_000_000_000_000,
+            -4_200_000_000_000_000_000,
+            3_100_000_000_000_000_000,
+            -4_400_000_000_000_000_000,
+            4_100_000_000_000_000_000,
+            -2_900_000_000_000_000_000,
+            4_000_000_000_000_000_000,
+            -3_800_000_000_000_000_000,
+            3_700_000_000_000_000_000,
+        ];
+        let mut expected = vec![0i128; 9];
+        for i in 0..3 {
+            for j in 0..3 {
+                let mut sum = 0i128;
+                for t in 0..3 {
+                    sum += i128::from(a[i * 3 + t]) * i128::from(b[t * 3 + j]);
+                }
+                expected[i * 3 + j] = sum;
+            }
+        }
+        for mode in CENTER_MODES {
+            let got = centered_crt_gemm_i64(&a, &b, 3, 3, 3, mode).unwrap();
+            assert_eq!(got.value, expected, "mode={mode:?}");
+        }
+        let zero = centered_crt_gemm_i64(&a, &b, 3, 3, 3, CenterMode::Zero).unwrap();
+        assert!(zero.moduli_used > CENTERED_MODULI.len());
     }
 
     #[test]

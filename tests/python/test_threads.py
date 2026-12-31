@@ -83,7 +83,13 @@ def test_threads_can_merge_two_ordered_sums_into_each_other():
                 assert "overlap" in str(error)
 
         at_once(merge)
-        assert [part.finish() for part in parts].count(3.0) >= 1
+        finished = []
+        for part in parts:
+            try:
+                finished.append(part.finish())
+            except ValueError as error:
+                assert "missing" in str(error)
+        assert finished in ([3.0], [3.0, 3.0])
 
 
 @pytest.mark.parametrize(

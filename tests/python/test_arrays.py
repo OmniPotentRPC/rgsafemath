@@ -159,8 +159,8 @@ def arrays(name):
 
 
 def about(parameter):
-    """The start of each message about an argument."""
-    return rf"^(argument ')?{parameter}\b"
+    """A message naming the argument, either at the start or in PyO3's note."""
+    return rf"(?:^(?:argument ')?{parameter}\b|\bwhile processing '{parameter}'$)"
 
 
 def test_the_tables_have_every_function_that_reads_arrays():
@@ -366,8 +366,7 @@ TWO_OUT = {
 ONE_OUT = {
     name: call(name)
     for name in CALLS
-    if "out" in inspect.signature(getattr(sm, name)).parameters
-    and name not in TWO_OUT
+    if "out" in inspect.signature(getattr(sm, name)).parameters and name not in TWO_OUT
 }
 
 
@@ -432,11 +431,11 @@ def test_out_for_two_results(name):
     first, second = memory[:12].reshape(3, 4), memory[8:].reshape(3, 4)
     for argument, places in [(XS, (first, second)), (first, (first, first))]:
         argument[...] = XS.copy()
-        sm.sincospi_certified_slice(argument, out=places)
+        function(argument, out=places)
         assert same(places[1].copy(), cosines)
     for out in (sines, (sines,), (sines, cosines, sines), (sines, None)):
         with pytest.raises((TypeError, ValueError), match=about("out")):
-            sm.sincospi_certified_slice(XS, out=out)
+            function(XS, out=out)
 
 
 @pytest.mark.parametrize(

@@ -6,6 +6,7 @@
 use std::sync::{Mutex, MutexGuard};
 
 use numpy::{PyUntypedArray, PyUntypedArrayMethods};
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
 use pyo3::types::PyBytes;
@@ -32,9 +33,10 @@ use crate::arrays::{integers, run};
 pub struct OrderedF64(Mutex<State>);
 
 impl OrderedF64 {
-    fn state(&self, py: Python<'_>) -> MutexGuard<'_, State> {
-        let state = self.0.lock_py_attached(py);
-        state.expect("a panic in another call has left the state undefined")
+    fn state(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, State>> {
+        self.0.lock_py_attached(py).map_err(|_| {
+            PyRuntimeError::new_err("a panic in another call has left the state undefined")
+        })
     }
 }
 
@@ -69,13 +71,13 @@ impl OrderedF64 {
     /// Adds the number ``value`` at the position ``index``.
     fn push(&self, index: &Bound<'_, PyAny>, value: f64) -> PyResult<()> {
         let position = word(index, "index")?;
-        self.state(index.py()).push(position, value).map_err(error)
+        self.state(index.py())?.push(position, value).map_err(error)
     }
 
     /// Adds the number with the given bits at the position ``index``.
     fn push_bits(&self, index: &Bound<'_, PyAny>, bits: &Bound<'_, PyAny>) -> PyResult<()> {
         let (position, bits) = (word(index, "index")?, word(bits, "bits")?);
-        self.state(index.py())
+        self.state(index.py())?
             .push_bits(position, bits)
             .map_err(error)
     }
@@ -89,7 +91,7 @@ impl OrderedF64 {
             return Err(value_error("values must be contiguous"));
         }
         let values = integers::<u64>(values, "values")?;
-        let (bits, mut state) = (&values[..], self.state(py));
+        let (bits, mut state) = (&values[..], self.state(py)?);
         let state = &mut *state;
         run(py, bits.len().saturating_mul(16), || {
             state.push_span_bits(start, bits)
@@ -100,28 +102,28 @@ impl OrderedF64 {
     /// Adds the numbers of ``other``, whose positions must be different.
     fn merge(&self, py: Python<'_>, other: &Bound<'_, Self>) -> PyResult<()> {
         // The copy lets two threads merge two objects into each other.
-        let other = other.get().state(py).clone();
-        self.state(py).merge(&other).map_err(error)
+        let other = other.get().state(py)?.clone();
+        self.state(py)?.merge(&other).map_err(error)
     }
 
     /// Bits of the result, for which every position needs a number.
     fn finish_bits(&self, py: Python<'_>) -> PyResult<u64> {
-        self.state(py).finish_bits().map_err(error)
+        self.state(py)?.finish_bits().map_err(error)
     }
 
     /// The result, for which every position needs a number.
     fn finish(&self, py: Python<'_>) -> PyResult<f64> {
-        self.state(py).finish().map_err(error)
+        self.state(py)?.finish().map_err(error)
     }
 
     /// Number of partial results that the object stores.
-    fn block_count(&self, py: Python<'_>) -> usize {
-        self.state(py).block_count()
+    fn block_count(&self, py: Python<'_>) -> PyResult<usize> {
+        Ok(self.state(py)?.block_count())
     }
 
     /// The object as bytes, the same on every machine.
     fn to_wire<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let bytes = self.state(py).to_wire().map_err(error)?;
+        let bytes = self.state(py)?.to_wire().map_err(error)?;
         Ok(PyBytes::new(py, &bytes))
     }
 

@@ -255,10 +255,11 @@ impl<const THREE: bool> Small<'_, THREE> {
         // The sign bits tell that no sum of magnitudes is below `TINY^2`.
         let mut large = V::splat_bits(u64::MAX);
 
-        // Where a row has too few columns for a vector, the next lanes belong to the next row.
+        // Where a row has too few columns for a vector, trailing lanes repeat column `first` of
+        // the same row so every lane computes a real output of the matrix product.
         for first in (0..n.div_ceil(N)).rev().map(|strip| N * strip) {
             for (t, row) in rows_b[..k].iter_mut().enumerate() {
-                let entries = V::load(&start_of(&b[t * n + first..]));
+                let entries = V::load(&start_of(&b[t * n + first..(t + 1) * n]));
                 row.write([entries, entries.abs()]);
             }
             let strip = Strip {
@@ -334,7 +335,7 @@ impl<V: Columns<N>, const N: usize> Strip<'_, V, N> {
         for r in 0..R {
             rows_a[r] = &a[(row + r) * k..][..k];
             if let Some(c) = c {
-                entries[r] = V::load(&start_of(&c[(row + r) * n + self.first..]));
+                entries[r] = V::load(&start_of(&c[(row + r) * n + self.first..(row + r + 1) * n]));
             }
         }
 
@@ -403,11 +404,12 @@ fn inverse_of_digits<const N: usize>(
     of_b: &mut Option<[f64; N]>,
 ) -> [f64; N] {
     let [_, k, n] = terms.sizes;
-    let of_b = of_b
-        .get_or_insert_with(|| inverse_digits((0..k).map(|t| start_of(&terms.b[t * n + first..]))));
+    let of_b = of_b.get_or_insert_with(|| {
+        inverse_digits((0..k).map(|t| start_of(&terms.b[t * n + first..(t + 1) * n])))
+    });
     let of_a = inverse_digit(&terms.a[row * k..][..k]);
     let of_c = terms.c.map_or([0.0; N], |c| {
-        inverse_digits([start_of(&c[row * n + first..])].into_iter())
+        inverse_digits([start_of(&c[row * n + first..(row + 1) * n])].into_iter())
     });
     let mut inverse = of_c;
     for (inverse, of_b) in inverse.iter_mut().zip(of_b) {
@@ -504,7 +506,7 @@ mod tests {
 
     fn operand(bits: &mut Bits, len: usize, kind: usize) -> Vec<f64> {
         let entry = |_| {
-            let zero = bits.next() % 3 == 0;
+            let zero = bits.next().is_multiple_of(3);
             match kind {
                 // Numbers of similar size, and any others.
                 0 => bits.number(2),
@@ -513,7 +515,7 @@ mod tests {
                 2 => (bits.next() % 9) as f64 - 4.0,
                 // Zeros of both signs, few or many of them.
                 3 if zero => 0.0 * bits.number(1),
-                4 if bits.next() % 8 != 0 => 0.0 * bits.number(1),
+                4 if !bits.next().is_multiple_of(8) => 0.0 * bits.number(1),
                 3 | 4 => bits.number(5),
                 // Numbers with a single digit.
                 5 => ldexp_f64(1.0, (bits.next() % 80) as i32 - 40),

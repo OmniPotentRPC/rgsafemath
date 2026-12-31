@@ -298,7 +298,11 @@ mod tests {
             let one = |_| {
                 // The highest one of the digits is never zero.
                 let x = (1 << (digits - 1)) + bits.next() % (1 << (digits - 1));
-                let sign = if bits.next() % 2 == 0 { 1.0 } else { -1.0 };
+                let sign = if bits.next().is_multiple_of(2) {
+                    1.0
+                } else {
+                    -1.0
+                };
                 ldexp_f64(sign * x as f64, exponent)
             };
             (0..1600).map(one).collect()

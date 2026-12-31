@@ -32,7 +32,7 @@ C_TYPES = {
     "DLDeviceType": "i32",
     **{f"{'u' * u}int{bits}_t": f"{'iu'[u]}{bits}" for u in (0, 1) for bits in (8, 16, 32, 64)},
 }
-RUST_TYPES = {"c_char": "char", "c_void": "void", "()": "void"}
+RUST_TYPES = {"c_char": "char", "c_void": "void", "()": "void", "SumDigits": "i64"}
 FORTRAN_TYPES = {
     "real(c_double)": "f64",
     "real(c_float)": "f32",

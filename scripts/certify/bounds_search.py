@@ -16,6 +16,7 @@ numbers next to the largest one, matrices next to a singular one.
     goal_cert_*                 intervals for a mean and a variance
     sym_gev_*, ogita_aishima_*  distances from an eigenvalue
     proves_positive_definite    a proof
+    proves_noise_floor          a diagonal floor proof
 
 A bound that is not finite, and an error code, are no statements and never a miss.
 
@@ -562,6 +563,36 @@ def proves_positive_definite(lib: ctypes.CDLL, tally: Tally) -> None:
                     )
 
 
+def proves_noise_floor(lib: ctypes.CDLL, tally: Tally) -> None:
+    kernel = function(
+        lib, "proves_noise_floor", STATUS, ARRAY, SIZE, STATUS, ARRAY, ctypes.POINTER(STATUS)
+    )
+    draw, proved = np.random.default_rng(31), STATUS()
+    for case in range(400):
+        n = int(draw.integers(1, 7))
+        a = almost_singular(draw, n)
+        weights = np.exp2(draw.integers(-4, 5, n)) if case % 2 else np.ones(n)
+        a = weights[:, None] * a * weights
+        for power in (0, -1000, 950):
+            matrix = scaled(a, power)
+            diag = np.maximum(np.diag(matrix), 5e-324)
+            scales = np.exp2(draw.integers(-4, 2, n))
+            for part in (0.0, 2.0**-53, n * 2.0**-52, 2.0**-30, 0.25):
+                floor = np.ascontiguousarray(part * diag * scales, dtype=np.float64)
+                if not np.all(np.isfinite(floor)):
+                    continue
+                if kernel(matrix, n, 0, floor, proved) or not proved.value:
+                    tally.nothing_stated()
+                    continue
+                shifted = rational(matrix)
+                for idx in range(n):
+                    shifted[idx][idx] -= Fraction(float(floor[idx]))
+                right = is_positive_definite(shifted)
+                tally.verdict(
+                    f"case {case} 2^{power} n={n} part={part!r}", 0.0 if right else math.inf
+                )
+
+
 KERNELS = (
     comp_clenshaw,
     ozaki2_dot,
@@ -572,6 +603,7 @@ KERNELS = (
     sym_gev_subset_refine_block2_cm,
     ogita_aishima_sygev_refine_cm,
     proves_positive_definite,
+    proves_noise_floor,
 )
 
 

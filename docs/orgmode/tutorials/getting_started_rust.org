@@ -4,14 +4,14 @@ Add =rgsafemath-core= to your =Cargo.toml=:
 
 #+BEGIN_SRC toml
 [dependencies]
-rgsafemath-core = "0.26"
+rgsafemath-core = "0.27"
 #+END_SRC
 
 For =no_std + alloc= targets, disable default features:
 
 #+BEGIN_SRC toml
 [dependencies]
-rgsafemath-core = { version = "0.26", default-features = false }
+rgsafemath-core = { version = "0.27", default-features = false }
 #+END_SRC
 
 Optional Cargo features:

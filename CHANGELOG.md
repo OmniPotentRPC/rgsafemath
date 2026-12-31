@@ -4,6 +4,21 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-31
+
+### Changed
+- The AVX-512 Integer Fused Multiply-Add (IFMA) `repro_dot` kernel runs a single-pass speculative accumulation with an `O(1)` exponent-span pre-probe, cutting `repro_dot` latency below `dot2` on uniform and staircase inputs while keeping bit-identical sums.
+- The `rgsafemath_ucx.h` header adds exponential idle yield backoff in `rgsm_ucx_wait_req` to reduce CPU spin during collective stalls.
+- `dot2` with AVX-512 stops a proof early when it cannot hold.
+  A block of `2048` products that failed its proof was added twice before.
+  On a Xeon, 512 to 4096 products of both signs take about `0.55` to `0.8`
+  times as long.
+  The bits stay the same.
+  `gemv_dot2` and `dot2_rows` gain where the proof of a row fails.
+
+### Fixed
+- The AVX-512 IFMA `repro_dot` path resolves exact-zero cancellation to `+0.0` before finalizing the superaccumulator.
+
 ## [0.26.0] - 2026-12-31
 
 ### Added

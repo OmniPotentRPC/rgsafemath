@@ -310,7 +310,9 @@ impl SpdFactor {
     #[must_use]
     pub fn lower_packed(&self) -> Vec<f64> {
         let n = self.dimension();
-        let len = packed_lower_len(n).expect("factor dimension fits in packed lower triangle");
+        let Some(len) = packed_lower_len(n) else {
+            return Vec::new();
+        };
         let mut out = vec![0.0; len];
         let mut pos = 0;
         for i in 0..n {

@@ -166,7 +166,7 @@ impl GemmTuning {
         kc: 256,
         mc: 288,
         nc: 4096,
-        unpacked: 147_456,
+        unpacked: 65_536,
         asm: true,
         avx512: true,
     };
@@ -203,9 +203,10 @@ impl GemmTuning {
             // Nine sixteenths of the cache hold the packed block of `A`.
             let rows = l2 / 16 * 9 / (8 * tuning.kc);
             tuning.mc = (rows / 24 * 24).clamp(48, 960);
-            // Every eight columns of `C` take one pass over all of `A`. The cache serves
-            // those passes for an operand of up to nine eighths of its size.
-            tuning.unpacked = l2 / 64 * 9;
+            // Every few columns of `C` take one pass over all of `A`. A long leading
+            // dimension puts the columns of `A` into few sets of the cache, which then
+            // serves those passes for an operand of up to half of its size.
+            tuning.unpacked = l2 / 16;
             if let Ok(text) = std::env::var("RGSAFEMATH_GEMM") {
                 for field in text.split(',') {
                     let Some((name, value)) = field.split_once('=') else {

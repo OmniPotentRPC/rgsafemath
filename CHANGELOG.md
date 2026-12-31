@@ -31,6 +31,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 - The dense matrix product has a kernel for AVX2 and FMA.
   Processors without AVX-512 used the portable loop before.
   The last bits of a product change on such a processor.
+- The dense matrix product packs operands above half of the second-level cache.
+  The limit was nine eighths of it.
 
 ## [0.25.0] - 2026-12-30
 

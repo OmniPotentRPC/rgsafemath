@@ -63,6 +63,7 @@ mod opt;
 pub mod ordered;
 pub mod outward;
 pub mod ozaki;
+pub mod partial;
 pub mod power;
 pub mod repro;
 pub mod residual_bounds;
@@ -193,6 +194,9 @@ pub use ozaki::{
     ozaki2_certified_cs_shift, ozaki2_dot, ozaki2_gemm, ozaki2_gemm_adaptive, ozaki2_gemm_colmajor,
     ozaki2_gemm_into, ozaki2_gemm_into_colmajor, ozaki2_sqrt_half_product_lo, plan_ozaki2_moduli,
     u64_values_fit_f64,
+};
+pub use partial::{
+    PartialSum, SumDigits, merge_partial_sums, repro_sum_columns, round_partial_sums,
 };
 pub use power::{cbrt_certified, hypot_certified, pow_certified};
 pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};

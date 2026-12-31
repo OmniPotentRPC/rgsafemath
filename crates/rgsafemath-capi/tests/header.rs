@@ -12,17 +12,19 @@ const HEADERS: [&str; 2] = [
 ];
 
 /// The exported functions, and the structures that they take or return.
-const SOURCES: [&str; 6] = [
+const SOURCES: [&str; 8] = [
     include_str!("../src/lib.rs"),
     include_str!("../src/binary128.rs"),
     include_str!("../src/ordered.rs"),
+    include_str!("../src/partial.rs"),
     include_str!("../src/scimap.rs"),
+    include_str!("../../rgsafemath-core/src/partial.rs"),
     include_str!("../../rgsafemath-core/src/repro.rs"),
     include_str!("../../rgsafemath-core/src/binary128/mod.rs"),
 ];
 
 /// Names in Rust and in C, where they differ.
-const NAMES: [(&str, &str); 22] = [
+const NAMES: [(&str, &str); 24] = [
     ("f64", "double"),
     ("f32", "float"),
     ("usize", "size_t"),
@@ -45,6 +47,8 @@ const NAMES: [(&str, &str); 22] = [
     ),
     ("RgsafemathSpdFactor", "rgsafemath_spd_factor"),
     ("ReproAcc", "rgsafemath_repro_acc_t"),
+    ("PartialSum", "rgsafemath_partial_t"),
+    ("SumDigits", "int64_t"),
     ("OrderedF64", "rgsafemath_ordered_t"),
     ("Binary128", "rgsafemath_binary128_t"),
     ("Binary128Opts", "rgsafemath_binary128_opts_t"),
@@ -206,7 +210,7 @@ fn structures() {
             count += 1;
         }
     }
-    assert_eq!(count, 13);
+    assert_eq!(count, 14);
 }
 
 #[test]

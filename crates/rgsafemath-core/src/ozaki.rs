@@ -1836,16 +1836,10 @@ mod tests {
             }
             a
         }
-        for i in 0..OZAKI_II_INT8_MODULI_20.len() {
-            assert!(OZAKI_II_INT8_MODULI_20[i] >= 2);
-            for j in (i + 1)..OZAKI_II_INT8_MODULI_20.len() {
-                assert_eq!(
-                    gcd(OZAKI_II_INT8_MODULI_20[i], OZAKI_II_INT8_MODULI_20[j]),
-                    1,
-                    "moduli {} and {} not coprime",
-                    OZAKI_II_INT8_MODULI_20[i],
-                    OZAKI_II_INT8_MODULI_20[j]
-                );
+        for (i, &mi) in OZAKI_II_INT8_MODULI_20.iter().enumerate() {
+            assert!(mi >= 2);
+            for &mj in &OZAKI_II_INT8_MODULI_20[(i + 1)..] {
+                assert_eq!(gcd(mi, mj), 1, "moduli {mi} and {mj} not coprime");
             }
         }
         // Check sqrt_half_p_lo^2 <= P_N / 2 against exact u128 products for N = 1..=16.
@@ -1897,7 +1891,7 @@ mod tests {
                     0 => 1.0,
                     1 if t == 17 => 1.0,
                     1 => 1e-8 * bits.number(4),
-                    2 => bits.number(12) * ldexp_f64(1.0, -((t % 20) as i32)),
+                    2 => bits.number(12) * ldexp_f64(1.0, -(t % 20)),
                     _ => {
                         if t % 2 == 0 {
                             1.0
@@ -1940,8 +1934,8 @@ mod tests {
         let mut a = entries(&mut bits, m, k, 14);
         let b = entries(&mut bits, k, n, 14);
         // Inject a localized heavy spike in row 0 so Cauchy-Schwarz L2 beats InfinityNorm.
-        for t in 1..k {
-            a[t] *= 1e-6;
+        for v in &mut a[1..k] {
+            *v *= 1e-6;
         }
         a[0] = 100.0;
 

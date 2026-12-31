@@ -354,8 +354,9 @@ int main() {
 
     // Diagonal floor: heterogeneous noise A = diag(1e-6, 1.0).
     // A query touching only component 1 certifies in 1 pass under diagonal floor
-    // diag(5e-7, 0.5) even when component 0 has residual 1e-18 (where scalar
-    // floor 5e-7 inflates the radius by 1e6x and refuses in 1 pass).
+    // diag(5e-7, 0.5) when component 0 has residual 1e-20 (radius 2e-17 < 2^-54),
+    // whereas scalar floor 5e-7 inflates the radius by sqrt(0.5 / 5e-7) = 1000x
+    // to 2e-14 >> 2^-54 and refuses in 1 pass.
     {
         constexpr Four het_a{1e-6, 0.0, 0.0, 1.0};
         constexpr Pair het_b{1e-6, 1.0};
@@ -363,9 +364,9 @@ int main() {
         constexpr Pair diag_ok{5e-7, 0.5};
         constexpr Pair diag_bad{5e-7, 1.5};
         auto one_shot = [](std::span<double> x) {
-            // Component 0 has relative error 1e-12 -> residual 1e-18;
+            // Component 0 has relative error 1e-14 -> residual 1e-20;
             // Component 1 is exact -> residual 0.
-            x[0] = (1.0 - 1e-12) * x[0] / 1e-6;
+            x[0] = (1.0 - 1e-14) * x[0] / 1e-6;
             x[1] = x[1];
             return true;
         };
@@ -376,7 +377,7 @@ int main() {
                   het_a, 2, het_b, het_q, out_diag, diag_ok, one_shot,
                   AdaptiveQueryOptions{1, true}, &dstats) == certified);
         CHECK(out_diag[0] == 1.0 && dstats.steps == 1);
-        // Scalar floor 5e-7 with max_steps=1 cannot decide because residual 1e-18 / 5e-7 = 2e-12 >> ulp(1).
+        // Scalar floor 5e-7 with max_steps=1 cannot decide because residual 1e-20 / 5e-7 = 2e-14 >> 2^-54.
         CHECK(rounded_spd_queries_cm(
                   het_a, 2, het_b, het_q, out_scalar, 5e-7, one_shot,
                   AdaptiveQueryOptions{1, true}) == inconclusive);

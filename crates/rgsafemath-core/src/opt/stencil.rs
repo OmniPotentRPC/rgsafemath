@@ -2363,13 +2363,9 @@ fn warm_run(
     // Safety: the address is only used as a prefetch hint.
     prefetch_count(unsafe { input.add(run.start + j + comp_shift) }, n, ahead);
     if run.contiguous && step == 1 {
-        for k in 0..faces {
-            if run.nb[k] != OUTSIDE {
-                prefetch_count(
-                    unsafe { input.add(run.nb[k] + j * step + comp_shift) },
-                    n,
-                    ahead,
-                );
+        for &nb in run.nb.iter().take(faces) {
+            if nb != OUTSIDE {
+                prefetch_count(unsafe { input.add(nb + j * step + comp_shift) }, n, ahead);
             }
         }
     }

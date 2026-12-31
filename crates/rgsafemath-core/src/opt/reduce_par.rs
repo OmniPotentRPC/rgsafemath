@@ -478,10 +478,15 @@ fn simd_pair() -> (bool, bool) {
 /// An 8-lane span is one AVX-512 group, and two AVX2 groups when AVX-512 is absent.
 fn piece_step_isa(lo: usize, hi: usize, avx512f: bool, avx2_fma: bool) -> usize {
     let width = hi.saturating_sub(lo);
-    if avx512f && width > 8 && lo % 8 == 0 && hi % 8 == 0 {
+    if avx512f && width > 8 && lo.is_multiple_of(8) && hi.is_multiple_of(8) {
         return 8;
     }
-    if avx2_fma && width > 4 && !(width == 8 && avx512f) && lo % 4 == 0 && hi % 4 == 0 {
+    if avx2_fma
+        && width > 4
+        && !(width == 8 && avx512f)
+        && lo.is_multiple_of(4)
+        && hi.is_multiple_of(4)
+    {
         return 4;
     }
     0

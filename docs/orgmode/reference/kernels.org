@@ -1179,13 +1179,12 @@ When only linear predictions \(q_j^\top A^{-1} b\) (such as GP posterior mean
 and gradient predictions) need correct binary64 rounding,
 =rounded_spd_queries_cm= and =rounded_spd_queries_diag_cm= avoid certifying
 every weight component.
-Both retain the exact sum of trial query contributions in
-=ExactAccumulator<2>= and bound the query error with the \(L_2\)
-Cauchy-Schwarz inequality using either a verified scalar floor
-\(A \succeq g I > 0\) or a heterogeneous positive diagonal floor
-\(A \succeq \operatorname{diag}(d) > 0\) (verified via
-=proves_positive_definite= or =proves_noise_floor= when
-=options.verify_floor= is true).
+Both retain the exact sum of trial query contributions in =ExactAccumulator<2>=
+and bound the query error with the \(L_2\) Cauchy-Schwarz inequality using
+either a verified scalar floor \(A \succeq g I > 0\) or a heterogeneous positive
+diagonal floor \(A \succeq \operatorname{diag}(d) > 0\) (verified via
+=proves_positive_definite= or =proves_noise_floor= when =options.verify_floor=
+is true).
 
 The refinement ledger begins with =compensated_spd_residual_cm=, a twofold
 compensated residual \(r = b - A x \approx h + l \pm \mathrm{rad}\) with

@@ -226,5 +226,204 @@ int main() {
         return true;
     }) == solver_failed);
     CHECK(result == sentinel);
+
+    // Twofold compensated residual: exact enclosure, invalid input and overflow refusal.
+    {
+        Pair h{}, l{}, rad{};
+        const Pair x_approx{1.0 / 11.0, 7.0 / 11.0};
+        CHECK(compensated_spd_residual_cm(a, 2, Pair{1.0, 2.0}, x_approx, h, l, rad) ==
+              certified);
+        for (std::size_t i = 0; i < 2; ++i) {
+            ExactAccumulator<2> exact_r;
+            exact_r.add(i == 0 ? 1.0 : 2.0);
+            for (std::size_t t = 0; t < 2; ++t)
+                exact_r.addProduct(-a[i * 2 + t], x_approx[t]);
+            exact_r.add(-h[i]);
+            exact_r.add(-l[i]);
+            CHECK(std::abs(exact_r.value()) <= rad[i]);
+        }
+        Pair bad_h{5.0, 6.0}, bad_l{7.0, 8.0}, bad_rad{9.0, 10.0};
+        CHECK(compensated_spd_residual_cm(asymmetric, 2, rhs, ones, bad_h, bad_l, bad_rad) ==
+              invalid_input);
+        CHECK(bad_h == (Pair{5.0, 6.0}) && bad_l == (Pair{7.0, 8.0}) &&
+              bad_rad == (Pair{9.0, 10.0}));
+        constexpr Four huge_a{0x1p600, 0.0, 0.0, 0x1p600};
+        const Pair huge_x{0x1p600, 0x1p600};
+        CHECK(compensated_spd_residual_cm(huge_a, 2, rhs, huge_x, bad_h, bad_l, bad_rad) ==
+              inconclusive);
+        CHECK(bad_h == (Pair{5.0, 6.0}));
+    }
+
+    // Adaptive query ledger: cheap path, verify_floor, exact-first and full escalation.
+    {
+        // A = [[4, 1], [1, 3]], lambda_min = (7 - sqrt(5))/2 > 2.38 > 2.0.
+        // b = [1, 2], x = [1/11, 7/11]. Queries: [1, 0], [0, 1], [1, 1], [3, -5].
+        constexpr std::array<double, 8> queries{
+            1.0, 0.0,
+            0.0, 1.0,
+            1.0, 1.0,
+            3.0, -5.0
+        };
+        constexpr std::array<double, 4> exact_q{
+            1.0 / 11.0, 7.0 / 11.0, 8.0 / 11.0, -32.0 / 11.0
+        };
+        auto direct_solve = [](std::span<double> x) {
+            const double u = x[0], v = x[1];
+            x[0] = (3.0 * u - v) / 11.0;
+            x[1] = (4.0 * v - u) / 11.0;
+            return true;
+        };
+        std::array<double, 4> q_out{};
+        AdaptiveQueryStats stats{};
+        CHECK(rounded_spd_queries_cm(
+                  a, 2, Pair{1.0, 2.0}, queries, q_out, 2.0, direct_solve,
+                  AdaptiveQueryOptions{6, true}, &stats) == certified);
+        CHECK(q_out == exact_q);
+        CHECK(stats.undecided == 0 && stats.steps >= 1 && stats.steps <= 3);
+
+        // Overstated floor rejected when verify_floor = true; output preserved.
+        const std::array<double, 4> q_sentinel{11.0, 12.0, 13.0, 14.0};
+        q_out = q_sentinel;
+        CHECK(rounded_spd_queries_cm(
+                  a, 2, Pair{1.0, 2.0}, queries, q_out, 3.0, direct_solve,
+                  AdaptiveQueryOptions{6, true}, &stats) == inconclusive);
+        CHECK(q_out == q_sentinel);
+
+        // Wrong rounding mode rejected without modifying output.
+        std::fesetround(FE_UPWARD);
+        CHECK(rounded_spd_queries_cm(
+                  a, 2, Pair{1.0, 2.0}, queries, q_out, 2.0, direct_solve) == inconclusive);
+        std::fesetround(FE_TONEAREST);
+        CHECK(q_out == q_sentinel);
+
+        // Low-noise ill-conditioned SPD system forces exact-first escalation.
+        // A = [[1 + eps, 1], [1, 1 + eps]] with exact power-of-two eps = 2^-20,
+        // lambda_min = 2^-20 > 2^-21.
+        // b = [2 + eps, 2 - eps] gives x0 + x1 = 4 / (2 + eps) and x0 - x1 = 2.
+        constexpr double eps = 0x1p-20;
+        constexpr Four ill_a{1.0 + eps, 1.0, 1.0, 1.0 + eps};
+        constexpr Pair ill_b{2.0 + eps, 2.0 - eps};
+        constexpr std::array<double, 4> ill_q{1.0, 1.0, 1.0, -1.0};
+        int ill_calls = 0;
+        auto ill_solve = [&](std::span<double> x) {
+            ++ill_calls;
+            const double u = x[0], v = x[1];
+            const double det = eps * (2.0 + eps);
+            x[0] = ((1.0 + eps) * u - v) / det;
+            x[1] = ((1.0 + eps) * v - u) / det;
+            if (ill_calls == 1) {
+                x[0] *= (1.0 - 0x1p-16);
+                x[1] *= (1.0 + 0x1p-16);
+            }
+            return true;
+        };
+        Pair ill_out{};
+        AdaptiveQueryStats ill_stats{};
+        CHECK(rounded_spd_queries_cm(
+                  ill_a, 2, ill_b, ill_q, ill_out, 0x1p-21, ill_solve,
+                  AdaptiveQueryOptions{6, true}, &ill_stats) == certified);
+        CHECK(ill_out[0] == 4.0 / (2.0 + eps));
+        CHECK(ill_out[1] == 2.0);
+        CHECK(ill_stats.undecided == 0 && ill_stats.exact_first);
+
+        // Coarse 12-bit preconditioner escalates to exact incremental mode and certifies.
+        constexpr Four three{3.0, 0.0, 0.0, 3.0};
+        constexpr Pair rhs3{1.0, -1.0};
+        constexpr std::array<double, 4> q3{5.0, 0.0, 1.0, -2.0};
+        Pair out3{};
+        AdaptiveQueryStats stats3{};
+        auto biased3 = [](std::span<double> x) {
+            for (double& v : x) v = (1.0 - 0x1p-12) * v / 3.0;
+            return true;
+        };
+        CHECK(rounded_spd_queries_cm(
+                  three, 2, rhs3, q3, out3, 2.5, biased3,
+                  AdaptiveQueryOptions{8, true}, &stats3) == certified);
+        CHECK(out3[0] == 5.0 / 3.0);
+        CHECK(out3[1] == 1.0);
+        CHECK(stats3.undecided == 0);
+
+        // Faulty Rows executor must never publish output or escalate past a fault.
+        Pair fault_out{33.0, 44.0};
+        auto bad_rows = [](std::size_t, auto work) { work(0); work(0); };
+        CHECK(rounded_spd_queries_cm(
+                  three, 2, rhs3, q3, fault_out, 2.5, biased3,
+                  AdaptiveQueryOptions{6, false}, nullptr, bad_rows) == inconclusive);
+        CHECK(fault_out == (Pair{33.0, 44.0}));
+    }
+
+    // Diagonal floor: heterogeneous noise A = diag(1e-6, 1.0).
+    // A query touching only component 1 certifies in 1 pass under diagonal floor
+    // diag(5e-7, 0.5) when component 0 has residual 1e-20 (radius 2e-17 < 2^-54),
+    // whereas scalar floor 5e-7 inflates the radius by sqrt(0.5 / 5e-7) = 1000x
+    // to 2e-14 >> 2^-54 and refuses in 1 pass.
+    {
+        constexpr Four het_a{1e-6, 0.0, 0.0, 1.0};
+        constexpr Pair het_b{1e-6, 1.0};
+        constexpr Pair het_q{0.0, 1.0};
+        constexpr Pair diag_ok{5e-7, 0.5};
+        constexpr Pair diag_bad{5e-7, 1.5};
+        auto one_shot = [](std::span<double> x) {
+            // Component 0 has relative error 1e-14 -> residual 1e-20;
+            // Component 1 is exact -> residual 0.
+            x[0] = (1.0 - 1e-14) * x[0] / 1e-6;
+            x[1] = x[1];
+            return true;
+        };
+        std::array<double, 1> out_diag{99.0};
+        std::array<double, 1> out_scalar{99.0};
+        AdaptiveQueryStats dstats{};
+        CHECK(rounded_spd_queries_diag_cm(
+                  het_a, 2, het_b, het_q, out_diag, diag_ok, one_shot,
+                  AdaptiveQueryOptions{1, true}, &dstats) == certified);
+        CHECK(out_diag[0] == 1.0 && dstats.steps == 1);
+        // Scalar floor 5e-7 with max_steps=1 cannot decide because residual 1e-20 / 5e-7 = 2e-14 >> 2^-54.
+        CHECK(rounded_spd_queries_cm(
+                  het_a, 2, het_b, het_q, out_scalar, 5e-7, one_shot,
+                  AdaptiveQueryOptions{1, true}) == inconclusive);
+        CHECK(out_scalar[0] == 99.0);
+        // Invalid overstated diagonal floor refused when verify_floor = true.
+        out_diag[0] = 77.0;
+        CHECK(rounded_spd_queries_diag_cm(
+                  het_a, 2, het_b, het_q, out_diag, diag_bad, one_shot,
+                  AdaptiveQueryOptions{2, true}) == inconclusive);
+        CHECK(out_diag[0] == 77.0);
+    }
+
+    // Sharp signed dual-residual contraction witness:
+    // A = g = q = b = 1, x = 1 - 2^-27, z = 1 - 2^-28.
+    // Exact center q*x + z*r = 1 - 2^-55, r*s = 2^-55.
+    // Ordinary symmetric Cauchy touches 1 - 2^-54 and refuses; sharp signed dual certifies 1.0.
+    {
+        constexpr std::array<double, 1> a1{1.0};
+        constexpr std::array<double, 1> b1{1.0};
+        constexpr std::array<double, 1> q1{1.0};
+        constexpr std::array<double, 1> x1{1.0 - 0x1p-27};
+        constexpr std::array<double, 1> z1{1.0 - 0x1p-28};
+        std::array<double, 1> out1{42.0};
+        CHECK(certify_spd_queries_dual_cm(a1, 1, b1, x1, q1, z1, out1, 1.0, false) ==
+              certified);
+        CHECK(out1[0] == 1.0);
+        // Wrong rounding mode refused without mutating output.
+        out1[0] = 42.0;
+        std::fesetround(FE_UPWARD);
+        CHECK(certify_spd_queries_dual_cm(a1, 1, b1, x1, q1, z1, out1, 1.0, false) ==
+              inconclusive);
+        std::fesetround(FE_TONEAREST);
+        CHECK(out1[0] == 42.0);
+        // Overstated floor rejected when verify_floor = true.
+        CHECK(certify_spd_queries_dual_cm(a1, 1, b1, x1, q1, z1, out1, 1.5, true) ==
+              inconclusive);
+        CHECK(out1[0] == 42.0);
+        // Coupled 2x2 system with verify_floor = true.
+        constexpr std::array<double, 4> q2{1.0, 0.0, 1.0, 1.0};
+        const Pair x2{1.0 / 11.0, 7.0 / 11.0};
+        const std::array<double, 4> z2{3.0 / 11.0, -1.0 / 11.0, 2.0 / 11.0, 3.0 / 11.0};
+        Pair out2{};
+        CHECK(certify_spd_queries_dual_cm(a, 2, Pair{1.0, 2.0}, x2, q2, z2, out2, 2.0, true) ==
+              certified);
+        CHECK(out2[0] == 1.0 / 11.0 && out2[1] == 8.0 / 11.0);
+    }
+
     return 0;
 }

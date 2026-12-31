@@ -4444,6 +4444,28 @@ inline bool proves_positive_definite_packed(
     return proved == 1;
 }
 
+/// Proves that `A - diag(floor)` is strictly positive definite, from its lower triangle.
+/// `false` is no statement.
+inline bool proves_noise_floor(
+    const double *a, std::size_t n, int order, const double *floor) {
+    int32_t proved = 0;
+    detail::require_ok(
+        rgsafemath_proves_noise_floor(a, n, order, floor, &proved),
+        "rgsafemath::proves_noise_floor failed");
+    return proved == 1;
+}
+
+/// Proves that `A - diag(floor)` is strictly positive definite from a row-major packed lower
+/// triangle. `false` is no statement.
+inline bool proves_noise_floor_packed(
+    const double *a_packed, std::size_t n, const double *floor) {
+    int32_t proved = 0;
+    detail::require_ok(
+        rgsafemath_proves_noise_floor_packed(a_packed, n, floor, &proved),
+        "rgsafemath::proves_noise_floor_packed failed");
+    return proved == 1;
+}
+
 /// Compensated `Dot2` triangular solve against a row-major packed lower triangle `L`.
 inline void packed_trsm_dot2(
     bool trans,

@@ -15,15 +15,36 @@ use core::hint::black_box;
 /// Runs `work` in the default environment, and returns to the one of the thread.
 #[inline(always)]
 pub(crate) fn in_default<R>(work: impl FnOnce() -> R) -> R {
-    // Miri has only this environment, and no such register.
-    if cfg!(miri) {
-        return work();
+    Environment(register::DEFAULT).run(work)
+}
+
+/// The environment of a thread, for the threads of the pool that share its loop.
+#[derive(Clone, Copy)]
+pub(crate) struct Environment(u64);
+
+impl Environment {
+    /// The environment of this thread.
+    #[cfg_attr(not(feature = "par"), allow(dead_code))]
+    pub(crate) fn current() -> Self {
+        // Miri has only the default one, and no such register.
+        if cfg!(miri) {
+            return Self(register::DEFAULT);
+        }
+        Self(register::get() & !register::OCCURRED)
     }
-    let control = register::get();
-    if control & !register::OCCURRED == register::DEFAULT {
-        work()
-    } else {
-        between(register::DEFAULT, control, work)
+
+    /// Runs `work` in this environment, and returns to the one of the thread.
+    #[inline(always)]
+    pub(crate) fn run<R>(self, work: impl FnOnce() -> R) -> R {
+        if cfg!(miri) {
+            return work();
+        }
+        let control = register::get();
+        if control & !register::OCCURRED == self.0 {
+            work()
+        } else {
+            between(self.0, control, work)
+        }
     }
 }
 
@@ -142,7 +163,7 @@ mod register {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::binary128::{self, Acc, Arith, Binary128, Binary128Opts};
     use crate::centered_crt::*;
@@ -153,7 +174,7 @@ mod tests {
     use crate::goal_cert::{goal_cert_pcg_refine, goal_cert_pcg_refine_colmajor};
     use crate::half::{repro_sum_bf16, repro_sum_f16};
     use crate::lanes::packed::testing::Bits;
-    use crate::repro::{ReproAcc, repro_dot, repro_sum};
+    use crate::repro::{ReproAcc, repro_dot, repro_dot_rows, repro_sum};
     use crate::siam::{exact_sum_sign, fast_acc_sum};
     use alloc::{vec, vec::Vec};
 
@@ -194,6 +215,19 @@ mod tests {
             (name, result)
         };
         OTHERS.iter().map(run).collect()
+    }
+
+    /// The result of `work` in each environment that stops at no exception. `work` can raise some.
+    #[cfg(feature = "par")]
+    pub(crate) fn in_every_rounding<R>(work: impl Fn() -> R) -> Vec<(&'static str, R)> {
+        let run = |&(name, control): &(&'static str, u64)| {
+            let settings = || register::get() & !register::OCCURRED;
+            let (result, after) = between(control, register::DEFAULT, || (work(), settings()));
+            assert_eq!(after, control, "{name}");
+            (name, result)
+        };
+        let others = OTHERS.iter().filter(|(_, control)| *control != 0);
+        others.map(run).collect()
     }
 
     #[test]
@@ -250,8 +284,14 @@ mod tests {
                     x[n / 2] = f64::from_bits(bits.next() >> 12);
                     y[n / 2] = f64::from_bits(1100 << 52);
                 }
-                let results = || [repro_sum(&x), repro_dot(&x, &y)].map(f64::to_bits);
-                let want = [exact_sum_f64(&x), exact_dot_f64(&x, &y)].map(f64::to_bits);
+                let exact = || [exact_sum_f64(&x), exact_dot_f64(&x, &y)].map(f64::to_bits);
+                let results = || {
+                    (
+                        [repro_sum(&x), repro_dot(&x, &y)].map(f64::to_bits),
+                        exact(),
+                    )
+                };
+                let want = (exact(), exact());
                 assert_eq!(results(), want, "{n}, kind {kind}");
                 for (name, got) in in_every_environment(results) {
                     assert_eq!(got, want, "{name}, {n}, kind {kind}");
@@ -476,6 +516,82 @@ mod tests {
             let want = certificates(&matrices, n);
             for (name, got) in in_every_environment(|| certificates(&matrices, n)) {
                 assert_eq!(got, want, "{name}, {n} rows");
+            }
+        }
+    }
+
+    #[test]
+    fn exact_sums_of_special_numbers_do_not_depend_on_the_environment() {
+        let (least, inf) = (f64::from_bits(1), f64::INFINITY);
+        let special = [0.0, -0.0, 1.0, least, f64::MAX, inf, -inf, f64::NAN];
+        let results = || {
+            let mut all = Vec::new();
+            let mut add = |x: &[f64], y: &[f64]| {
+                let mut row = [1.0];
+                repro_dot_rows(x, y, x.len(), &mut row);
+                all.extend([exact_sum_f64(x), exact_dot_f64(x, y), row[0]].map(f64::to_bits));
+            };
+            add(&[], &[]);
+            for a in special {
+                for b in special {
+                    add(&[a], &[b]);
+                    add(&[a, b], &[b, a]);
+                    add(&[a, 1.0, -a], &[b, least, b]);
+                }
+            }
+            all
+        };
+        let want = results();
+        for (name, got) in in_every_environment(results) {
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn rows_and_residues_do_not_depend_on_the_environment() {
+        let mut bits = Bits(10);
+        for (rows, width) in [(1, 1), (3, 2), (5, 7), (4, 70), (2, 600)] {
+            let [x, y] = [(); 2]
+                .map(|()| -> Vec<f64> { (0..rows * width).map(|_| bits.number(45)).collect() });
+            let results = || {
+                let mut out = vec![0.0; rows];
+                repro_dot_rows(&x, &y, width, &mut out);
+                out.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            };
+            let rows = x.chunks(width).zip(y.chunks(width));
+            let want: Vec<u64> = rows.map(|(x, y)| exact_dot_f64(x, y).to_bits()).collect();
+            assert_eq!(results(), want, "{width}");
+            for (name, got) in in_every_environment(results) {
+                assert_eq!(got, want, "{name}, {width}");
+            }
+        }
+        // One product at a time, the vectors, the tiles, and a loop for several threads.
+        for [m, k, n] in [[2, 3, 4], [9, 20, 5], [16, 40, 33], [130, 128, 130]] {
+            let [a, b] = [m * k, k * n]
+                .map(|len| -> Vec<u8> { (0..len).map(|_| bits.next() as u8).collect() });
+            for modulus in [251, 256, 65_521] {
+                let want = residue_gemm_mod_u8(&a, &b, m, k, n, modulus, true);
+                let product = || residue_gemm_mod_u8(&a, &b, m, k, n, modulus, false);
+                assert_eq!(product(), want, "{m} {k} {n}, {modulus}");
+                for (name, got) in in_every_environment(product) {
+                    assert_eq!(got, want, "{name}, {m} {k} {n}, {modulus}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_sums_of_halves_do_not_depend_on_the_environment() {
+        let mut bits = Bits(11);
+        for len in [0, 1, 63, 64, 65, 511, 512, 513, 5000] {
+            // All bit patterns, and finite ones.
+            for mask in [0xffff, 0x83ff, 0xbfff] {
+                let halves: Vec<u16> = (0..len).map(|_| bits.next() as u16 & mask).collect();
+                let sums = || [repro_sum_f16(&halves), repro_sum_bf16(&halves)].map(f64::to_bits);
+                let want = sums();
+                for (name, got) in in_every_environment(sums) {
+                    assert_eq!(got, want, "{name}, {len}, {mask:x}");
+                }
             }
         }
     }

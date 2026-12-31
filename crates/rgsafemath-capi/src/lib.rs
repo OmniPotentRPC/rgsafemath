@@ -16,13 +16,14 @@ use buffers::{
     separate, status, store, store_optional, value, view, view_beside, view_mut,
 };
 use rgsafemath_core::{
-    CenterMode, DenseResidualError, DispatchPolicy, ExactGemmSelect, ExactGevError,
-    GevRefineReport, GoalCertError, GoalCertGpBounds, GoalCertRefineResult, HardwareTopology,
-    OzakiError, OzakiMode, ReproAcc, SpdFactor, SpdFactorError, StorageOrder, Sum2, TopologySource,
+    CenterMode, DenseResidualError, DispatchPolicy, EXACT_TRIPLE_ACC_WIRE_BYTES, ExactGemmSelect,
+    ExactGevError, ExactTripleAcc, GevRefineReport, GoalCertError, GoalCertGpBounds,
+    GoalCertRefineResult, HardwareTopology, OzakiCholeskyStats, OzakiError, OzakiMode,
+    REPRO_ACC_WIRE_BYTES, ReproAcc, SpdFactor, SpdFactorError, StorageOrder, Sum2, TopologySource,
     atan_certified, beta_inc_certified, beta_quantile_certified, bf16_to_f64, blue_norm2_rows,
     centered_crt_gemm_i64, cospi_certified, csr_dot2_residual, dot_bf16_certified,
     dot_f16_certified, dot_k, dot2, dot2_dekker, dot2_rows, dot2_seq, erf_certified,
-    erfc_certified, erfcx_certified, exact_fma_ro, exact_gemm_dispatch_colmajor_into,
+    erfc_certified, erfcx_certified, exact_dot3, exact_fma_ro, exact_gemm_dispatch_colmajor_into,
     exact_gemm_dispatch_into, exp_certified, expm1_certified, f16_to_f64, f64_to_bf16, f64_to_f16,
     fast_two_sum, gamma_inc_certified, gemm_bf16_certified, gemm_dot2, gemm_dot2_colmajor,
     gemm_exact_residual, gemm_exact_residual_colmajor, gemm_f16_certified, gemv_dot2,
@@ -31,15 +32,16 @@ use rgsafemath_core::{
     goal_cert_pcg_refine_colmajor, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
     half_minus_atan_over_pi, lambert_w0_certified, lambert_wm1_certified, ln_beta_certified,
     ln_certified, ln_fast, ln_gamma_certified, ln1p_certified, log_add_exp_certified,
-    log_sum_exp_certified, log2_certified, log10_certified, normal_cdf_certified,
-    normal_isf_certified, normal_pdf_certified, normal_quantile_certified, normal_sf_certified,
-    one_minus_sum, output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
+    log_softmax_rows, log_sum_exp_certified, log_sum_exp_rows, log2_certified, log10_certified,
+    mean2, mean2_by, mean2_rows, normal_cdf_certified, normal_isf_certified, normal_pdf_certified,
+    normal_quantile_certified, normal_sf_certified, one_minus_sum,
+    output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
     output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
     packed_lower_len, packed_trsm_dot2, parallel_workers, phi1_certified, phi2_certified,
-    proves_positive_definite, proves_positive_definite_packed, repro_dot, repro_sum,
-    repro_sum_bf16, repro_sum_f16, sinpi_certified, student_t_cdf_certified,
+    proves_positive_definite, proves_positive_definite_packed, repro_dot, repro_dot_rows,
+    repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified, student_t_cdf_certified,
     student_t_quantile_certified, student_t_sf_certified, sum_bf16_certified, sum_f16_certified,
-    sum_k, sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
+    sum_k, sum2, sum2_rows, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
     verify_no_fp_contraction,
 };
 
@@ -222,6 +224,79 @@ pub unsafe extern "C" fn rgsafemath_sum2(values: *const f64, n: usize) -> f64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sum2_seq(values: *const f64, n: usize) -> f64 {
     value(|| Ok(sum2_seq(unsafe { view(values, n) }?)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_mean2(values: *const f64, n: usize) -> f64 {
+    value(|| Ok(mean2(unsafe { view(values, n) }?)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_mean2_by(values: *const f64, n: usize, count: f64) -> f64 {
+    value(|| Ok(mean2_by(unsafe { view(values, n) }?, count)))
+}
+
+/// Checks the pointers of one row kernel and runs it on `rows` by `cols` numbers. The output has
+/// `out_cols` numbers for each row.
+unsafe fn row_kernel(
+    data: *const f64,
+    rows: usize,
+    cols: usize,
+    out: *mut f64,
+    out_cols: usize,
+    kernel: impl FnOnce(&[f64], &mut [f64]),
+) -> i32 {
+    status(|| {
+        let (len, out_len) = (area(rows, cols)?, area(rows, out_cols)?);
+        separate(&[elem_span(out, out_len)?], &[elem_span(data, len)?])?;
+        let (data, out) = unsafe { (view(data, len)?, view_mut(out, out_len)?) };
+        kernel(data, out);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sum2_rows(
+    data: *const f64,
+    rows: usize,
+    cols: usize,
+    out: *mut f64,
+) -> i32 {
+    let kernel = |values: &[f64], out: &mut [f64]| sum2_rows(values, cols, out);
+    unsafe { row_kernel(data, rows, cols, out, 1, kernel) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_mean2_rows(
+    data: *const f64,
+    rows: usize,
+    cols: usize,
+    out: *mut f64,
+) -> i32 {
+    let kernel = |values: &[f64], out: &mut [f64]| mean2_rows(values, cols, out);
+    unsafe { row_kernel(data, rows, cols, out, 1, kernel) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_log_sum_exp_rows(
+    data: *const f64,
+    rows: usize,
+    cols: usize,
+    out: *mut f64,
+) -> i32 {
+    let kernel = |values: &[f64], out: &mut [f64]| log_sum_exp_rows(values, cols, out);
+    unsafe { row_kernel(data, rows, cols, out, 1, kernel) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_log_softmax_rows(
+    data: *const f64,
+    rows: usize,
+    cols: usize,
+    out: *mut f64,
+) -> i32 {
+    let kernel = |values: &[f64], out: &mut [f64]| log_softmax_rows(values, cols, out);
+    unsafe { row_kernel(data, rows, cols, out, cols, kernel) }
 }
 
 #[unsafe(no_mangle)]
@@ -633,7 +708,7 @@ fn dense_status(err: DenseResidualError) -> i32 {
     }
 }
 
-fn gev_status(err: ExactGevError) -> i32 {
+pub(crate) fn gev_status(err: ExactGevError) -> i32 {
     match err {
         ExactGevError::Shape => RGSAFEMATH_ERR_SHAPE,
         ExactGevError::NonFinite => RGSAFEMATH_ERR_INVALID_ARG,
@@ -1376,6 +1451,21 @@ pub extern "C" fn rgsafemath_atan_certified(x: f64) -> f64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_asin_certified(x: f64) -> f64 {
+    rgsafemath_core::asin_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_acos_certified(x: f64) -> f64 {
+    rgsafemath_core::acos_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_atan2_certified(y: f64, x: f64) -> f64 {
+    rgsafemath_core::atan2_certified(y, x)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rgsafemath_half_minus_atan_over_pi(t: f64) -> f64 {
     half_minus_atan_over_pi(t)
 }
@@ -1607,6 +1697,19 @@ pub unsafe extern "C" fn rgsafemath_repro_acc_add_prod(acc: *mut ReproAcc, a: f6
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_acc_add_prod3(
+    acc: *mut ReproAcc,
+    a: f64,
+    b: f64,
+    c: f64,
+) {
+    if acc.is_null() || !acc.is_aligned() {
+        return;
+    }
+    unsafe { (*acc).add_prod3(a, b, c) };
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_repro_acc_merge(dst: *mut ReproAcc, other: *const ReproAcc) {
     status(|| {
         let mut copy = Vec::new();
@@ -1619,6 +1722,146 @@ pub unsafe extern "C" fn rgsafemath_repro_acc_merge(dst: *mut ReproAcc, other: *
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_repro_acc_finalize(acc: *const ReproAcc) -> f64 {
     value(|| Ok(unsafe { view(acc, 1) }?[0].finalize()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_acc_to_bytes(acc: *const ReproAcc, out: *mut u8) -> i32 {
+    status(|| {
+        let mut copy = Vec::new();
+        let src =
+            unsafe { view_beside(acc, 1, &[elem_span(out, REPRO_ACC_WIRE_BYTES)?], &mut copy) }?;
+        let dst = unsafe { view_mut(out, REPRO_ACC_WIRE_BYTES) }?;
+        dst.copy_from_slice(&src[0].to_bytes());
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_acc_from_bytes(
+    bytes: *const u8,
+    out: *mut ReproAcc,
+) -> i32 {
+    status(|| {
+        let mut copy = Vec::new();
+        let raw = unsafe {
+            view_beside(
+                bytes,
+                REPRO_ACC_WIRE_BYTES,
+                &[elem_span(out, 1)?],
+                &mut copy,
+            )
+        }?;
+        let arr: &[u8; REPRO_ACC_WIRE_BYTES] = raw.try_into().map_err(|_| RGSAFEMATH_ERR_SHAPE)?;
+        unsafe { store(out, &[ReproAcc::from_bytes(arr)]) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_exact_triple_acc_init() -> ExactTripleAcc {
+    ExactTripleAcc::new()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_triple_acc_add(acc: *mut ExactTripleAcc, x: f64) {
+    if acc.is_null() || !acc.is_aligned() {
+        return;
+    }
+    unsafe { (*acc).add(x) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_triple_acc_add_prod(
+    acc: *mut ExactTripleAcc,
+    a: f64,
+    b: f64,
+) {
+    if acc.is_null() || !acc.is_aligned() {
+        return;
+    }
+    unsafe { (*acc).add_prod(a, b) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_triple_acc_add_prod3(
+    acc: *mut ExactTripleAcc,
+    a: f64,
+    b: f64,
+    c: f64,
+) {
+    if acc.is_null() || !acc.is_aligned() {
+        return;
+    }
+    unsafe { (*acc).add_prod3(a, b, c) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_triple_acc_merge(
+    dst: *mut ExactTripleAcc,
+    other: *const ExactTripleAcc,
+) {
+    status(|| {
+        let mut copy = Vec::new();
+        let other = unsafe { view_beside(other, 1, &[elem_span(dst, 1)?], &mut copy) }?;
+        unsafe { (*dst).merge(&other[0]) };
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_triple_acc_finalize(acc: *const ExactTripleAcc) -> f64 {
+    value(|| Ok(unsafe { view(acc, 1) }?[0].finalize()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_triple_acc_to_bytes(
+    acc: *const ExactTripleAcc,
+    out: *mut u8,
+) -> i32 {
+    status(|| {
+        let mut copy = Vec::new();
+        let src = unsafe {
+            view_beside(
+                acc,
+                1,
+                &[elem_span(out, EXACT_TRIPLE_ACC_WIRE_BYTES)?],
+                &mut copy,
+            )
+        }?;
+        let dst = unsafe { view_mut(out, EXACT_TRIPLE_ACC_WIRE_BYTES) }?;
+        dst.copy_from_slice(&src[0].to_bytes());
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_triple_acc_from_bytes(
+    bytes: *const u8,
+    out: *mut ExactTripleAcc,
+) -> i32 {
+    status(|| {
+        let mut copy = Vec::new();
+        let raw = unsafe {
+            view_beside(
+                bytes,
+                EXACT_TRIPLE_ACC_WIRE_BYTES,
+                &[elem_span(out, 1)?],
+                &mut copy,
+            )
+        }?;
+        let arr: &[u8; EXACT_TRIPLE_ACC_WIRE_BYTES] =
+            raw.try_into().map_err(|_| RGSAFEMATH_ERR_SHAPE)?;
+        unsafe { store(out, &[ExactTripleAcc::from_bytes(arr)]) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_dot3(
+    a: *const f64,
+    b: *const f64,
+    c: *const f64,
+    n: usize,
+) -> f64 {
+    value(|| unsafe { Ok(exact_dot3(view(a, n)?, view(b, n)?, view(c, n)?)) })
 }
 
 #[unsafe(no_mangle)]
@@ -2370,6 +2613,390 @@ pub unsafe extern "C" fn rgsafemath_blue_norm2(x: *const f64, n: usize) -> f64 {
     value(|| Ok(rgsafemath_core::blue_norm2(unsafe { view(x, n) }?)))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reduce_options(
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+) -> rgsafemath_core::ReduceOptions {
+    use rgsafemath_core::{
+        ReduceLaneSplit, ReduceMerge, ReduceOptions, ReducePrefetch, ReduceProof, ReduceShare,
+    };
+    ReduceOptions {
+        share: match share {
+            1 => ReduceShare::Lanes,
+            2 => ReduceShare::Blocks,
+            _ => ReduceShare::Serial,
+        },
+        proof: match proof {
+            1 => ReduceProof::Knuth,
+            2 => ReduceProof::Dominating,
+            _ => ReduceProof::Proved,
+        },
+        lane_split: ReduceLaneSplit::Auto,
+        merge: if merge == 1 {
+            ReduceMerge::Pairwise
+        } else {
+            ReduceMerge::Index
+        },
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch: match prefetch {
+            1 => ReducePrefetch::T1,
+            2 => ReducePrefetch::T2,
+            3 => ReducePrefetch::Nta,
+            _ => ReducePrefetch::T0,
+        },
+        ..ReduceOptions::default()
+    }
+}
+
+/// Apply the lane split, the two-sum prefix, and the norm tail.
+fn tune_options(
+    opts: &mut rgsafemath_core::ReduceOptions,
+    lane_split: u32,
+    twosum_prefix: usize,
+    norm_tail: u32,
+) {
+    if lane_split == 1 {
+        opts.lane_split = rgsafemath_core::ReduceLaneSplit::Requested;
+    }
+    opts.twosum_prefix = twosum_prefix;
+    opts.norm_tail = if norm_tail == 0 {
+        rgsafemath_core::ReduceNormTail::OneStep
+    } else {
+        rgsafemath_core::ReduceNormTail::TwoStep
+    };
+}
+
+/// Certified norm under a chosen schedule.
+///
+/// `share` 0 is serial, 1 is lanes, and 2 is blocks.
+/// Lane workers stay on 8-lane groups for one or two workers, and on
+/// 4-lane groups after that. At most four lane workers run.
+/// `rgsafemath_blue_norm2_split` can run up to 16 lane workers.
+/// `proof` 1 is Knuth's two-sum inside a block.
+/// On the serial dot, `proof` 1 keeps the previous two-sum tail.
+/// `proof` 2 runs the dominating dot on the calling thread.
+/// That dot uses the proved tail.
+/// `merge` 1 is a pairwise block merge.
+/// `prefetch` 0 to 3 is T0, T1, T2, and non-temporal.
+/// A block prefetch warms each cache line of the L1 lead-in.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgsafemath_blue_norm2_with(
+    x: *const f64,
+    n: usize,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let Ok(slice) = (unsafe { view(x, n) }) else {
+        return f64::NAN;
+    };
+    let opts = reduce_options(
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+    );
+    rgsafemath_core::blue_norm2_with(slice, opts)
+}
+
+/// Certified dot under a chosen schedule.
+///
+/// The codes are those of `rgsafemath_blue_norm2_with`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgsafemath_dot2_with(
+    x: *const f64,
+    y: *const f64,
+    n: usize,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let Ok(xs) = (unsafe { view(x, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(ys) = (unsafe { view(y, n) }) else {
+        return f64::NAN;
+    };
+    let opts = reduce_options(
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+    );
+    rgsafemath_core::dot2_with(xs, ys, opts)
+}
+
+/// Certified norm under a chosen schedule and lane split.
+///
+/// The codes are those of `rgsafemath_blue_norm2_with`.
+/// `lane_split` 0 keeps the SIMD groups.
+/// `lane_split` 1 runs the requested lane workers, up to 16.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgsafemath_blue_norm2_split(
+    x: *const f64,
+    n: usize,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+    lane_split: u32,
+) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let Ok(slice) = (unsafe { view(x, n) }) else {
+        return f64::NAN;
+    };
+    let mut opts = reduce_options(
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+    );
+    if lane_split == 1 {
+        opts.lane_split = rgsafemath_core::ReduceLaneSplit::Requested;
+    }
+    rgsafemath_core::blue_norm2_with(slice, opts)
+}
+
+/// Certified dot under a chosen schedule and lane split.
+///
+/// The codes are those of `rgsafemath_blue_norm2_split`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgsafemath_dot2_split(
+    x: *const f64,
+    y: *const f64,
+    n: usize,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+    lane_split: u32,
+) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let Ok(xs) = (unsafe { view(x, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(ys) = (unsafe { view(y, n) }) else {
+        return f64::NAN;
+    };
+    let mut opts = reduce_options(
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+    );
+    if lane_split == 1 {
+        opts.lane_split = rgsafemath_core::ReduceLaneSplit::Requested;
+    }
+    rgsafemath_core::dot2_with(xs, ys, opts)
+}
+
+/// Certified norm under a chosen schedule, lane split, two-sum prefix, and tail.
+///
+/// The codes are those of `rgsafemath_blue_norm2_split`.
+/// `twosum_prefix` is the aligned entries on Knuth's two-sum before a proved tail.
+/// `norm_tail` 0 is one 16-element step per turn, and any other value is two.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgsafemath_blue_norm2_tuned(
+    x: *const f64,
+    n: usize,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+    lane_split: u32,
+    twosum_prefix: usize,
+    norm_tail: u32,
+) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let Ok(slice) = (unsafe { view(x, n) }) else {
+        return f64::NAN;
+    };
+    let mut opts = reduce_options(
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+    );
+    tune_options(&mut opts, lane_split, twosum_prefix, norm_tail);
+    rgsafemath_core::blue_norm2_with(slice, opts)
+}
+
+/// Certified dot under the codes of `rgsafemath_blue_norm2_tuned`.
+/// The default proof uses the proved tail.
+/// A non-default `twosum_prefix` on that proof is honored.
+/// `proof` 1 keeps the previous two-sum tail on the serial dot.
+/// `proof` 2 runs the dominating dot on the calling thread.
+/// That dot uses the proved tail and honors `twosum_prefix`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgsafemath_dot2_tuned(
+    x: *const f64,
+    y: *const f64,
+    n: usize,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+    lane_split: u32,
+    twosum_prefix: usize,
+    norm_tail: u32,
+) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let Ok(xs) = (unsafe { view(x, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(ys) = (unsafe { view(y, n) }) else {
+        return f64::NAN;
+    };
+    let mut opts = reduce_options(
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+    );
+    tune_options(&mut opts, lane_split, twosum_prefix, norm_tail);
+    rgsafemath_core::dot2_with(xs, ys, opts)
+}
+
+/// Certified dot under the codes of `rgsafemath_dot2_tuned` and a product floor.
+/// `product_floor` 0 is the decremented-magnitude minimum.
+/// `1` compares the product and the two factors.
+/// `2` keeps a raw minimum and scans when that minimum is zero.
+/// `3` is the repaired product step.
+/// `4` records a lane whose sum did not keep the product.
+/// `5` xors the magnitude bits of the lane step and the product.
+/// Any other code selects the repaired step.
+/// `rgsafemath_dot2_tuned` is unchanged.
+/// Lane and block shares stay on Knuth's two-sum.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgsafemath_dot2_tuned_floor(
+    x: *const f64,
+    y: *const f64,
+    n: usize,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+    lane_split: u32,
+    twosum_prefix: usize,
+    norm_tail: u32,
+    product_floor: u32,
+) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let Ok(xs) = (unsafe { view(x, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(ys) = (unsafe { view(y, n) }) else {
+        return f64::NAN;
+    };
+    let mut opts = reduce_options(
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+    );
+    tune_options(&mut opts, lane_split, twosum_prefix, norm_tail);
+    opts.product_floor = match product_floor {
+        0 => rgsafemath_core::ProductFloor::Magnitude,
+        1 => rgsafemath_core::ProductFloor::Mask,
+        2 => rgsafemath_core::ProductFloor::Rescan,
+        4 => rgsafemath_core::ProductFloor::Dropped,
+        5 => rgsafemath_core::ProductFloor::Bits,
+        _ => rgsafemath_core::ProductFloor::Repair,
+    };
+    rgsafemath_core::dot2_with(xs, ys, opts)
+}
+
 /// One pass of the certified norm of `x`, the certified norm of `y`, and `dot2`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_fused_norm_dot(
@@ -2462,6 +3089,27 @@ pub unsafe extern "C" fn rgsafemath_blue_norm2_rows(
     })
 }
 
+/// Checks the pointers of a kernel that reduces each pair of rows to one number, and runs it.
+unsafe fn row_pair_kernel(
+    x: *const f64,
+    y: *const f64,
+    rows: usize,
+    cols: usize,
+    out: *mut f64,
+    kernel: impl FnOnce(&[f64], &[f64], &mut [f64]),
+) -> i32 {
+    status(|| {
+        let len = area(rows, cols)?;
+        separate(
+            &[elem_span(out, rows)?],
+            &[elem_span(x, len)?, elem_span(y, len)?],
+        )?;
+        let (x, y, out) = unsafe { (view(x, len)?, view(y, len)?, view_mut(out, rows)?) };
+        kernel(x, y, out);
+        Ok(())
+    })
+}
+
 /// Certified dot of each row. `out[r]` matches `rgsafemath_dot2` on that row.
 /// `x` and `y` may alias. `out` must not overlap either input.
 #[unsafe(no_mangle)]
@@ -2472,16 +3120,20 @@ pub unsafe extern "C" fn rgsafemath_dot2_rows(
     cols: usize,
     out: *mut f64,
 ) -> i32 {
-    status(|| {
-        let len = area(rows, cols)?;
-        separate(
-            &[elem_span(out, rows)?],
-            &[elem_span(x, len)?, elem_span(y, len)?],
-        )?;
-        let (x, y, out) = unsafe { (view(x, len)?, view(y, len)?, view_mut(out, rows)?) };
-        dot2_rows(x, y, rows, cols, out);
-        Ok(())
-    })
+    let kernel = |x: &[f64], y: &[f64], out: &mut [f64]| dot2_rows(x, y, rows, cols, out);
+    unsafe { row_pair_kernel(x, y, rows, cols, out, kernel) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_dot_rows(
+    x: *const f64,
+    y: *const f64,
+    rows: usize,
+    cols: usize,
+    out: *mut f64,
+) -> i32 {
+    let kernel = |x: &[f64], y: &[f64], out: &mut [f64]| repro_dot_rows(x, y, cols, out);
+    unsafe { row_pair_kernel(x, y, rows, cols, out, kernel) }
 }
 
 #[unsafe(no_mangle)]
@@ -2553,6 +3205,35 @@ pub unsafe extern "C" fn rgsafemath_subspace_angles_rad(
 #[unsafe(no_mangle)]
 pub extern "C" fn rgsafemath_log1mexp(a: f64) -> f64 {
     rgsafemath_core::log1mexp(a)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_log1mexp_slice(a: *const f64, out: *mut f64, n: usize) -> i32 {
+    unsafe { map_f64_slice(a, out, n, rgsafemath_core::log1mexp_slice) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_sigmoid_certified(x: f64) -> f64 {
+    rgsafemath_core::sigmoid_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sigmoid_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::sigmoid_certified_slice) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_log_sigmoid_certified(x: f64) -> f64 {
+    rgsafemath_core::log_sigmoid_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_log_sigmoid_slice(
+    xs: *const f64,
+    out: *mut f64,
+    n: usize,
+) -> i32 {
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::log_sigmoid_certified_slice) }
 }
 
 #[unsafe(no_mangle)]
@@ -2953,6 +3634,36 @@ pub unsafe extern "C" fn rgsafemath_sym_gev_subset_refine_cm(
     })
 }
 
+/// Column-major Compact-WY block subset eigenvector refinement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sym_gev_subset_refine_compact_wy_cm(
+    a: *const f64,
+    b: *const f64,
+    x: *mut f64,
+    lambda: *mut f64,
+    n: usize,
+    m: usize,
+    max_iters: usize,
+    tol: f64,
+    out_weyl_bounds: *mut f64,
+    out_kato_bounds: *mut f64,
+    out_max_rel_res: *mut f64,
+    out_iters: *mut usize,
+) -> i32 {
+    status(|| {
+        let (nn, nm) = (area(n, n)?, area(n, m)?);
+        let (a, b) = unsafe { (view(a, nn)?, view(b, nn)?) };
+        let out = (out_weyl_bounds, out_kato_bounds, out_max_rel_res, out_iters);
+        unsafe {
+            refine_pairs([x, lambda], [nm, m], out, |x, lambda| {
+                rgsafemath_core::sym_gev_subset_refine_compact_wy_colmajor(
+                    a, b, x, lambda, n, m, max_iters, tol,
+                )
+            })
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sym_gev_subset_refine_block2_cm(
     a: *const f64,
@@ -3050,7 +3761,7 @@ pub unsafe extern "C" fn rgsafemath_spd_solve_refine_cm(
 /// Opaque Cholesky factor of `A + shift I`.
 pub struct RgsafemathSpdFactor(SpdFactor);
 
-fn storage_order(order: i32) -> Result<StorageOrder, i32> {
+pub(crate) fn storage_order(order: i32) -> Result<StorageOrder, i32> {
     match order {
         0 => Ok(StorageOrder::RowMajor),
         1 => Ok(StorageOrder::ColMajor),
@@ -3058,7 +3769,7 @@ fn storage_order(order: i32) -> Result<StorageOrder, i32> {
     }
 }
 
-fn spd_status(err: SpdFactorError) -> i32 {
+pub(crate) fn spd_status(err: SpdFactorError) -> i32 {
     match err {
         SpdFactorError::Shape => RGSAFEMATH_ERR_SHAPE,
         SpdFactorError::Pivot { .. } => RGSAFEMATH_ERR_PIVOT,
@@ -3128,6 +3839,69 @@ pub unsafe extern "C" fn rgsafemath_spd_factor_new(
         match SpdFactor::factor_with_shifts(a, n, order, shifts) {
             Ok(factor) => {
                 unsafe { *out = Box::into_raw(Box::new(RgsafemathSpdFactor(factor))) };
+                Ok(())
+            }
+            Err(err) => {
+                if let SpdFactorError::Pivot { column, value } = err {
+                    unsafe {
+                        store_optional(out_column, &[column])?;
+                        store_optional(out_value, &[value])?;
+                    }
+                }
+                Err(spd_status(err))
+            }
+        }
+    })
+}
+
+/// Factors `A + shift I` using blocked Cholesky with adaptive Ozaki Scheme II trailing Schur
+/// updates.
+///
+/// Pass `target_rel_tol <= 0.0` for full binary64 accuracy (`2^-52`) and `block_size == 0` for
+/// the default panel width (`64`).
+///
+/// # Safety
+/// `a` addresses `n * n` readable values; `out` is writable. `out_stats`, `out_column`, and
+/// `out_value` are null or writable and must not overlap `a` or each other.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_new_ozaki_adaptive(
+    a: *const f64,
+    n: usize,
+    order: i32,
+    shift: f64,
+    target_rel_tol: f64,
+    block_size: usize,
+    out: *mut *mut RgsafemathSpdFactor,
+    out_stats: *mut OzakiCholeskyStats,
+    out_column: *mut usize,
+    out_value: *mut f64,
+) -> i32 {
+    status(|| {
+        let out_span = elem_span(out, 1)?;
+        unsafe { *out = core::ptr::null_mut() };
+        let (stats_span, col_span, val_span) = (
+            optional_span(out_stats, 1)?,
+            optional_span(out_column, 1)?,
+            optional_span(out_value, 1)?,
+        );
+        let nn = area(n, n)?;
+        let inputs = [elem_span(a, nn)?];
+        separate(&[out_span, stats_span, col_span, val_span], &inputs)?;
+        let order = storage_order(order)?;
+        let a = unsafe { view(a, nn) }?;
+        match SpdFactor::factor_ozaki_adaptive_with_stats(
+            a,
+            n,
+            order,
+            shift,
+            target_rel_tol,
+            block_size,
+        ) {
+            Ok((factor, stats)) => {
+                unsafe {
+                    *out = Box::into_raw(Box::new(RgsafemathSpdFactor(factor)));
+                    store_optional(out_stats, &[stats])?;
+                }
                 Ok(())
             }
             Err(err) => {
@@ -3894,7 +4668,7 @@ pub extern "C" fn rgsafemath_grid_stencil_options_default() -> rgsafemath_grid_s
     }
 }
 
-fn map_gth_error(err: rgsafemath_core::GthError) -> i32 {
+pub(crate) fn map_gth_error(err: rgsafemath_core::GthError) -> i32 {
     match err {
         rgsafemath_core::GthError::ShapeMismatch => RGSAFEMATH_ERR_SHAPE,
         rgsafemath_core::GthError::NonFiniteInput | rgsafemath_core::GthError::NegativeInput => {
@@ -4599,5 +5373,58 @@ mod tests {
         };
         assert_eq!(rc, RGSAFEMATH_ERR_INVALID_ARG);
         assert_eq!(nmod, 99);
+    }
+
+    #[test]
+    fn repro_acc_wire_and_exact_triple_acc_capi() {
+        let p700 = f64::from_bits((1023 + 700) << 52);
+        let pm1000 = f64::from_bits((1023 - 1000) << 52);
+        let p400 = f64::from_bits((1023 + 400) << 52);
+        let mut r1 = rgsafemath_repro_acc_init();
+        unsafe {
+            rgsafemath_repro_acc_add_prod3(&mut r1, p700, p700, pm1000);
+            rgsafemath_repro_acc_add_prod3(&mut r1, -p400, 1.0, 1.0);
+            rgsafemath_repro_acc_add(&mut r1, 3.5);
+        }
+        let mut buf = [0_u8; REPRO_ACC_WIRE_BYTES];
+        assert_eq!(
+            unsafe { rgsafemath_repro_acc_to_bytes(&r1, buf.as_mut_ptr()) },
+            RGSAFEMATH_OK
+        );
+        let mut r2 = rgsafemath_repro_acc_init();
+        assert_eq!(
+            unsafe { rgsafemath_repro_acc_from_bytes(buf.as_ptr(), &mut r2) },
+            RGSAFEMATH_OK
+        );
+        assert_eq!(unsafe { rgsafemath_repro_acc_finalize(&r2) }, 3.5);
+
+        let mut t1 = rgsafemath_exact_triple_acc_init();
+        let mut t2 = rgsafemath_exact_triple_acc_init();
+        unsafe {
+            rgsafemath_exact_triple_acc_add_prod3(&mut t1, f64::MAX, f64::MAX, f64::MAX);
+            rgsafemath_exact_triple_acc_add_prod(&mut t1, 2.0, 3.0);
+            rgsafemath_exact_triple_acc_add_prod3(&mut t2, -f64::MAX, f64::MAX, f64::MAX);
+            rgsafemath_exact_triple_acc_add(&mut t2, 1.25);
+            rgsafemath_exact_triple_acc_merge(&mut t1, &t2);
+        }
+        let mut tbuf = [0_u8; EXACT_TRIPLE_ACC_WIRE_BYTES];
+        assert_eq!(
+            unsafe { rgsafemath_exact_triple_acc_to_bytes(&t1, tbuf.as_mut_ptr()) },
+            RGSAFEMATH_OK
+        );
+        let mut t3 = rgsafemath_exact_triple_acc_init();
+        assert_eq!(
+            unsafe { rgsafemath_exact_triple_acc_from_bytes(tbuf.as_ptr(), &mut t3) },
+            RGSAFEMATH_OK
+        );
+        assert_eq!(unsafe { rgsafemath_exact_triple_acc_finalize(&t3) }, 7.25);
+
+        let a = [f64::MAX, 1.0, -f64::MAX];
+        let b = [f64::MAX, 4.0, f64::MAX];
+        let c = [f64::MAX, 0.5, f64::MAX];
+        assert_eq!(
+            unsafe { rgsafemath_exact_dot3(a.as_ptr(), b.as_ptr(), c.as_ptr(), 3) },
+            2.0
+        );
     }
 }

@@ -45,6 +45,7 @@ struct ucp_ep {
 struct recv_req {
     int completed;
     ucs_status_t status;
+    ucp_tag_recv_info_t info;
     ucp_worker_h worker;
     void *buffer;
     size_t count;
@@ -112,6 +113,11 @@ static void deliver_pending_locked(ucp_worker_h worker) {
             }
             info.sender_tag = msg->tag;
             info.length = msg->length;
+            req->info = info;
+            if ((req->param.op_attr_mask & UCP_OP_ATTR_FIELD_RECV_INFO) != 0 &&
+                req->param.recv_info.tag_info) {
+                *req->param.recv_info.tag_info = info;
+            }
             msg->live = 0;
             req->completed = 1;
             *link = req->next;
@@ -246,13 +252,19 @@ void *ucp_tag_recv_nbx(
         if (buffer && count) {
             memcpy(buffer, msg->data, count);
         }
-        msg->live = 0;
-        pthread_mutex_unlock(&worker->mu);
-        if (param && (param->op_attr_mask & UCP_OP_ATTR_FIELD_CALLBACK) && param->cb.recv) {
+        {
             ucp_tag_recv_info_t info;
-            info.sender_tag = tag;
-            info.length = count;
-            param->cb.recv(NULL, UCS_OK, &info, param->user_data);
+            info.sender_tag = msg->tag;
+            info.length = msg->length;
+            msg->live = 0;
+            pthread_mutex_unlock(&worker->mu);
+            if (param && (param->op_attr_mask & UCP_OP_ATTR_FIELD_RECV_INFO) != 0 &&
+                param->recv_info.tag_info) {
+                *param->recv_info.tag_info = info;
+            }
+            if (param && (param->op_attr_mask & UCP_OP_ATTR_FIELD_CALLBACK) && param->cb.recv) {
+                param->cb.recv(NULL, UCS_OK, &info, param->user_data);
+            }
         }
         return NULL;
     }
@@ -335,6 +347,58 @@ void ucp_worker_progress(ucp_worker_h worker) {
     pthread_mutex_unlock(&worker->mu);
 }
 
+ucs_status_t ucp_request_check_status(void *request) {
+    recv_req *req;
+    ucs_status_t status;
+    if (!UCS_PTR_IS_PTR(request)) {
+        return UCS_PTR_STATUS(request);
+    }
+    req = (recv_req *)request;
+    pthread_mutex_lock(&req->worker->mu);
+    status = req->completed ? req->status : UCS_INPROGRESS;
+    pthread_mutex_unlock(&req->worker->mu);
+    return status;
+}
+
+ucs_status_t ucp_tag_recv_request_test(void *request, ucp_tag_recv_info_t *info) {
+    recv_req *req;
+    ucs_status_t status;
+    if (!UCS_PTR_IS_PTR(request)) {
+        return UCS_PTR_STATUS(request);
+    }
+    req = (recv_req *)request;
+    pthread_mutex_lock(&req->worker->mu);
+    status = req->completed ? req->status : UCS_INPROGRESS;
+    if (status != UCS_INPROGRESS && info) {
+        *info = req->info;
+    }
+    pthread_mutex_unlock(&req->worker->mu);
+    return status;
+}
+
+void ucp_request_cancel(ucp_worker_h worker, void *request) {
+    recv_req **link;
+    if (!worker || !UCS_PTR_IS_PTR(request)) {
+        return;
+    }
+    pthread_mutex_lock(&worker->mu);
+    link = &worker->pending;
+    while (*link) {
+        if (*link == request) {
+            recv_req *req = *link;
+            *link = req->next;
+            req->completed = 1;
+            req->status = UCS_ERR_CANCELED;
+            break;
+        }
+        link = &(*link)->next;
+    }
+    pthread_mutex_unlock(&worker->mu);
+}
+
 void ucp_request_free(void *request) {
+    if (!UCS_PTR_IS_PTR(request)) {
+        return;
+    }
     free(request);
 }

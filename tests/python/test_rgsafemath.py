@@ -2,9 +2,11 @@
 
 import importlib.metadata
 import math
+import random
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -31,6 +33,53 @@ def test_gpu_gate_matches_the_host():
             require_gpu("CUDA")
     else:
         require_gpu("CUDA")
+
+
+def test_mean2_by_rounds_the_exact_quotient_once():
+    """Two finite terms make an exact Sum2 pair, so the mean is one rational rounding."""
+
+    def reference(first: float, second: float, count: float) -> float:
+        exact = (Fraction(first) + Fraction(second)) / Fraction(count)
+        try:
+            return exact.numerator / exact.denominator
+        except OverflowError:
+            return math.inf if exact > 0 else -math.inf
+
+    rng = random.Random(20261225)  # noqa: S311
+    cases = [(1e308, -1e308, 0.5), (1e308, 5e291, 3.0), (5e-324, 1e-323, 2.0)]
+    for low, high in [(-1, 1), (-1060, -1000), (-300, 300), (990, 1023)]:
+        for _ in range(2000):
+            first = math.ldexp(rng.uniform(-1, 1), rng.randint(low, high))
+            second = first * math.ldexp(rng.uniform(-1, 1), -rng.randint(0, 80))
+            cases.append((first, second, float(rng.randint(1, 10**6))))
+            cases.append((first, second, math.ldexp(rng.uniform(0.5, 1), rng.randint(-20, 20))))
+    for first, second, count in cases:
+        if math.isinf(first + second):
+            continue
+        got = sm.mean2_by(np.array([first, second]), count)
+        assert got == reference(first, second, count), (first, second, count)
+    assert math.isnan(sm.mean2_by(np.array([1.0, 2.0]), 0.0))
+
+
+def test_rows_return_the_bits_of_the_vector_kernels():
+    rng = np.random.default_rng(20261229)
+    for rows, width in [(1, 5), (7, 17), (3, 1), (200, 400), (4, 0), (0, 4)]:
+        x = rng.standard_normal((rows, width)) * 10.0 ** rng.integers(-9, 9, (rows, width))
+        y = rng.standard_normal((rows, width))
+        if rows > 2 and width > 1:
+            x[0, 1], x[1, 0], x[2, 0], x[2, 1] = math.inf, math.nan, math.inf, -math.inf
+        pairs = [
+            (sm.sum2_rows(x), [sm.sum2(row) for row in x]),
+            (sm.mean2_rows(x), [sm.mean2(row) for row in x]),
+            (sm.dot2_rows(x, y), [sm.dot2(a, b) for a, b in zip(x, y, strict=True)]),
+            (sm.log_sum_exp_rows(x), [sm.log_sum_exp_certified(row) for row in x]),
+        ]
+        for got, want in pairs:
+            want = np.array(want, dtype=np.float64)
+            np.testing.assert_array_equal(got.view(np.uint64), want.view(np.uint64))
+        softmax = sm.log_softmax_rows(y)
+        assert softmax.shape == y.shape
+        np.testing.assert_allclose(np.exp(softmax).sum(axis=1), np.full(rows, float(width > 0)))
 
 
 def test_sum2_and_dot2_cancellation():
@@ -281,6 +330,26 @@ def test_sincospi_and_sinhc_pair():
     assert left == pos_s and right == pos_e
 
 
+def test_log1mexp_slice_returns_the_scalar_bits():
+    rng = np.random.default_rng(20261225)
+    values = np.concatenate(
+        [
+            rng.uniform(0.0, 45.0, 20_000),
+            np.ldexp(rng.uniform(1.0, 2.0, 20_000), rng.integers(-1074, 11, 20_000)),
+            [0.0, -0.0, -1.0, math.log(2.0), 5e-324, math.inf, -math.inf, math.nan],
+        ]
+    )
+    want = np.array([sm.log1mexp(value) for value in values])
+    np.testing.assert_array_equal(sm.log1mexp_slice(values).view(np.uint64), want.view(np.uint64))
+    # Every length and offset splits into vectors and single elements in another way.
+    for size in range(0, 35):
+        got = sm.log1mexp_slice(values[size : 2 * size])
+        np.testing.assert_array_equal(got.view(np.uint64), want[size : 2 * size].view(np.uint64))
+    grid = values[:12].reshape(3, 4)
+    assert sm.log1mexp_slice(grid).shape == (3, 4)
+    np.testing.assert_array_equal(sm.log1mexp_slice(grid.T), sm.log1mexp_slice(grid).T)
+
+
 def test_kahan_siam_scalars():
     assert sm.ldexp_f64(1.0, 10) == 1024.0
     assert sm.ldexp_f64(1.0, -1074) == 5e-324
@@ -365,6 +434,16 @@ def test_kahan_siam_arrays():
     norm = sm.blue_norm2([1e305, 1e305, 1e305, 1e305])
     assert abs((norm - 2e305) / 2e305) < 1e-12
     assert abs(sm.blue_norm2([3.0, 4.0]) - 5.0) < 1e-15
+    assert sm.blue_norm2_tuned([3.0, 4.0]) == sm.blue_norm2([3.0, 4.0])
+    assert sm.blue_norm2_tuned([3.0, 4.0], 2048, 0) == sm.blue_norm2([3.0, 4.0])
+    assert sm.dot2_tuned([3.0, 4.0], [3.0, 4.0], 2048, 0) == sm.dot2([3.0, 4.0], [3.0, 4.0])
+    assert sm.dot2_tuned([3.0, 4.0], [3.0, 4.0], proof=2) == sm.dot2([3.0, 4.0], [3.0, 4.0])
+    assert sm.dot2_tuned_floor([3.0, 4.0], [3.0, 4.0]) == sm.dot2_tuned([3.0, 4.0], [3.0, 4.0])
+    for code in range(7):
+        assert sm.dot2_tuned_floor([3.0, 4.0], [3.0, 4.0], product_floor=code) == sm.dot2(
+            [3.0, 4.0], [3.0, 4.0]
+        )
+    assert sm.blue_norm2_tuned([3.0, 4.0], share=1, proof=1) == sm.blue_norm2([3.0, 4.0])
 
     theta = 1e-10
     ang = sm.angle_rad([1.0, 0.0, 0.0], [1.0, theta, 0.0])

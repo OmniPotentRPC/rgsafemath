@@ -5,7 +5,9 @@
 //!
 //! The structures are those of the header `dlpack.h`, version 1.
 
+use std::borrow::Cow;
 use std::ffi::{CStr, c_void};
+use std::marker::PhantomData;
 use std::{ptr, slice};
 
 use pyo3::exceptions::{PyAttributeError, PyTypeError};
@@ -19,25 +21,14 @@ use crate::arrays::run;
 /// Compensated sum of the elements of ``tensor``, read in place.
 ///
 /// ``tensor`` is an array or a tensor of any package with the method ``__dlpack__``, for example
-/// NumPy, PyTorch or JAX. It is in the memory of the CPU and in C order without gaps. Its dtype
-/// is float64, float32, float16 or bfloat16. The sum has the bits of ``sum2``.
+/// NumPy, PyTorch or JAX. It is in the memory of the CPU, with contiguous or strided layout. Its
+/// dtype is float64, float32, float16 or bfloat16. The sum has the bits of ``sum2``.
 ///
 /// >>> rgsafemath.dlpack_sum2(np.array([1e16, 1.0, -1e16]))
 /// 1.0
 #[pyfunction]
 pub fn dlpack_sum2(tensor: &Bound<'_, PyAny>) -> PyResult<f64> {
-    reduce(tensor, |elements| match elements {
-        Elements::F64(xs) => rgsafemath_core::sum2(xs),
-        Elements::F32(xs) => {
-            let mut sum = Sum2::new();
-            for &x in xs {
-                sum.add(f64::from(x));
-            }
-            sum.value()
-        }
-        Elements::F16(xs) => rgsafemath_core::sum_f16_certified(xs),
-        Elements::Bf16(xs) => rgsafemath_core::sum_bf16_certified(xs),
-    })
+    reduce(tensor, false)
 }
 
 /// Exact sum of the elements of ``tensor``, read in place and rounded once.
@@ -48,18 +39,7 @@ pub fn dlpack_sum2(tensor: &Bound<'_, PyAny>) -> PyResult<f64> {
 /// 1.0
 #[pyfunction]
 pub fn dlpack_repro_sum(tensor: &Bound<'_, PyAny>) -> PyResult<f64> {
-    reduce(tensor, |elements| match elements {
-        Elements::F64(xs) => rgsafemath_core::repro_sum(xs),
-        Elements::F32(xs) => {
-            let mut sum = ReproAcc::new();
-            for &x in xs {
-                sum.add(f64::from(x));
-            }
-            sum.finalize()
-        }
-        Elements::F16(xs) => rgsafemath_core::repro_sum_f16(xs),
-        Elements::Bf16(xs) => rgsafemath_core::repro_sum_bf16(xs),
-    })
+    reduce(tensor, true)
 }
 
 /// Compensated dot product of two tensors of the same dtype, read in place.
@@ -71,18 +51,7 @@ pub fn dlpack_repro_sum(tensor: &Bound<'_, PyAny>) -> PyResult<f64> {
 /// 1.0
 #[pyfunction]
 pub fn dlpack_dot2(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
-    reduce_pairs(x, y, |pair| match pair {
-        Pair::F64(xs, ys) => rgsafemath_core::dot2(xs, ys),
-        Pair::F32(xs, ys) => {
-            let mut sum = Sum2::new();
-            for (&x, &y) in xs.iter().zip(ys) {
-                sum.add_prod(f64::from(x), f64::from(y));
-            }
-            sum.value()
-        }
-        Pair::F16(xs, ys) => rgsafemath_core::dot_f16_certified(xs, ys),
-        Pair::Bf16(xs, ys) => rgsafemath_core::dot_bf16_certified(xs, ys),
-    })
+    reduce_pairs(x, y, false)
 }
 
 /// Exact dot product of two tensors of the same dtype, read in place and rounded once.
@@ -95,52 +64,52 @@ pub fn dlpack_dot2(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> 
 /// 1.0
 #[pyfunction]
 pub fn dlpack_repro_dot(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
-    fn exact<T: Copy>(xs: &[T], ys: &[T], value: impl Fn(T) -> f64) -> f64 {
-        let mut sum = ReproAcc::new();
-        for (&x, &y) in xs.iter().zip(ys) {
-            sum.add_prod(value(x), value(y));
-        }
-        sum.finalize()
-    }
-    reduce_pairs(x, y, |pair| match pair {
-        Pair::F64(xs, ys) => rgsafemath_core::repro_dot(xs, ys),
-        Pair::F32(xs, ys) => exact(xs, ys, f64::from),
-        Pair::F16(xs, ys) => exact(xs, ys, f16_to_f64),
-        Pair::Bf16(xs, ys) => exact(xs, ys, bf16_to_f64),
-    })
+    reduce_pairs(x, y, true)
 }
 
-fn reduce(tensor: &Bound<'_, PyAny>, kernel: fn(Elements<'_>) -> f64) -> PyResult<f64> {
+fn reduce(tensor: &Bound<'_, PyAny>, repro: bool) -> PyResult<f64> {
     let loan = Loan::of(tensor, "tensor")?;
-    let (elements, count) = loan.elements("tensor")?;
-    let work = count.saturating_mul(2);
-    Ok(run(tensor.py(), work, || kernel(elements)))
+    let view = loan.view("tensor")?;
+    let work = view.count().saturating_mul(2);
+    Ok(run(tensor.py(), work, || reduce_view(&view, repro)))
 }
 
-fn reduce_pairs(
-    x: &Bound<'_, PyAny>,
-    y: &Bound<'_, PyAny>,
-    kernel: fn(Pair<'_>) -> f64,
-) -> PyResult<f64> {
+fn reduce_pairs(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>, repro: bool) -> PyResult<f64> {
     let (loan_x, loan_y) = (Loan::of(x, "x")?, Loan::of(y, "y")?);
-    let ((xs, count), (ys, count_y)) = (loan_x.elements("x")?, loan_y.elements("y")?);
-    if count != count_y {
+    let (vx, vy) = (loan_x.view("x")?, loan_y.view("y")?);
+    if vx.count() != vy.count() {
         return Err(value_error(format!(
-            "x and y must have the same number of elements, got {count} and {count_y}"
+            "x and y must have the same number of elements, got {} and {}",
+            vx.count(),
+            vy.count()
         )));
     }
-    let pair = match (xs, ys) {
-        (Elements::F64(xs), Elements::F64(ys)) => Pair::F64(xs, ys),
-        (Elements::F32(xs), Elements::F32(ys)) => Pair::F32(xs, ys),
-        (Elements::F16(xs), Elements::F16(ys)) => Pair::F16(xs, ys),
-        (Elements::Bf16(xs), Elements::Bf16(ys)) => Pair::Bf16(xs, ys),
-        _ => return Err(value_error("x and y must have the same dtype")),
-    };
-    let work = count.saturating_mul(4);
-    Ok(run(x.py(), work, || kernel(pair)))
+    if vx.dtype() != vy.dtype() {
+        return Err(value_error("x and y must have the same dtype"));
+    }
+    let work = vx.count().saturating_mul(4);
+    Ok(run(x.py(), work, || reduce_view_pair(&vx, &vy, repro)))
 }
 
-/// The elements of a tensor. Those with 16 bits are given by their bits.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DType {
+    F64,
+    F32,
+    F16,
+    Bf16,
+}
+
+impl DType {
+    const fn elem_size(self) -> usize {
+        match self {
+            Self::F64 => 8,
+            Self::F32 => 4,
+            Self::F16 | Self::Bf16 => 2,
+        }
+    }
+}
+
+/// The elements of a contiguous tensor. Those with 16 bits are given by their bits.
 enum Elements<'a> {
     F64(&'a [f64]),
     F32(&'a [f32]),
@@ -148,12 +117,179 @@ enum Elements<'a> {
     Bf16(&'a [u16]),
 }
 
-/// The elements of two tensors of the same type and length.
-enum Pair<'a> {
-    F64(&'a [f64], &'a [f64]),
-    F32(&'a [f32], &'a [f32]),
-    F16(&'a [u16], &'a [u16]),
-    Bf16(&'a [u16], &'a [u16]),
+/// A validated strided view whose backing storage stays alive for `'a`.
+struct Strided<'a> {
+    base: *const u8,
+    dtype: DType,
+    shape: Vec<usize>,
+    strides: Vec<isize>,
+    count: usize,
+    _lifetime: PhantomData<&'a u8>,
+}
+
+// SAFETY: `Strided` only performs read-only access into memory borrowed from `Loan` for `'a`, and
+// `run` completes synchronously before `Loan` drops.
+unsafe impl Send for Strided<'_> {}
+// SAFETY: `Strided` exposes only immutable read-only access through `base` for `'a`, so sharing
+// `&Strided<'a>` across threads while `Loan` is alive cannot race.
+unsafe impl Sync for Strided<'_> {}
+
+impl Strided<'_> {
+    fn logical_offset(&self, mut linear: usize) -> isize {
+        let mut offset = 0isize;
+        for (&dim, &stride) in self.shape.iter().zip(&self.strides).rev() {
+            let idx = linear % dim;
+            linear /= dim;
+            offset += (idx as isize) * stride;
+        }
+        offset
+    }
+
+    fn gather_f64(&self) -> Vec<f64> {
+        let mut values = Vec::with_capacity(self.count);
+        for i in 0..self.count {
+            let off = self.logical_offset(i);
+            // SAFETY: `inspect` verified alignment and bounds of every logical element.
+            let v = unsafe { self.base.cast::<f64>().wrapping_offset(off).read() };
+            values.push(v);
+        }
+        values
+    }
+
+    fn gather_u16(&self) -> Vec<u16> {
+        let mut values = Vec::with_capacity(self.count);
+        for i in 0..self.count {
+            let off = self.logical_offset(i);
+            // SAFETY: `inspect` verified alignment and bounds of every logical element.
+            let v = unsafe { self.base.cast::<u16>().wrapping_offset(off).read() };
+            values.push(v);
+        }
+        values
+    }
+
+    fn load_as_f64(&self, index: usize) -> f64 {
+        let off = self.logical_offset(index);
+        // SAFETY: `inspect` verified alignment and bounds of every logical element.
+        unsafe {
+            match self.dtype {
+                DType::F64 => self.base.cast::<f64>().wrapping_offset(off).read(),
+                DType::F32 => f64::from(self.base.cast::<f32>().wrapping_offset(off).read()),
+                DType::F16 => f16_to_f64(self.base.cast::<u16>().wrapping_offset(off).read()),
+                DType::Bf16 => bf16_to_f64(self.base.cast::<u16>().wrapping_offset(off).read()),
+            }
+        }
+    }
+}
+
+enum View<'a> {
+    Contiguous(Elements<'a>),
+    Strided(Strided<'a>),
+}
+
+impl<'a> View<'a> {
+    fn count(&self) -> usize {
+        match self {
+            Self::Contiguous(Elements::F64(xs)) => xs.len(),
+            Self::Contiguous(Elements::F32(xs)) => xs.len(),
+            Self::Contiguous(Elements::F16(xs) | Elements::Bf16(xs)) => xs.len(),
+            Self::Strided(s) => s.count,
+        }
+    }
+
+    fn dtype(&self) -> DType {
+        match self {
+            Self::Contiguous(Elements::F64(_)) => DType::F64,
+            Self::Contiguous(Elements::F32(_)) => DType::F32,
+            Self::Contiguous(Elements::F16(_)) => DType::F16,
+            Self::Contiguous(Elements::Bf16(_)) => DType::Bf16,
+            Self::Strided(s) => s.dtype,
+        }
+    }
+
+    fn as_f64_slice(&self) -> Cow<'a, [f64]> {
+        match self {
+            Self::Contiguous(Elements::F64(xs)) => Cow::Borrowed(xs),
+            Self::Strided(s) => Cow::Owned(s.gather_f64()),
+            _ => unreachable!("dtype already matched"),
+        }
+    }
+
+    fn as_u16_slice(&self) -> Cow<'a, [u16]> {
+        match self {
+            Self::Contiguous(Elements::F16(xs) | Elements::Bf16(xs)) => Cow::Borrowed(xs),
+            Self::Strided(s) => Cow::Owned(s.gather_u16()),
+            _ => unreachable!("dtype already matched"),
+        }
+    }
+
+    fn load_as_f64(&self, index: usize) -> f64 {
+        match self {
+            Self::Contiguous(Elements::F64(xs)) => xs[index],
+            Self::Contiguous(Elements::F32(xs)) => f64::from(xs[index]),
+            Self::Contiguous(Elements::F16(xs)) => f16_to_f64(xs[index]),
+            Self::Contiguous(Elements::Bf16(xs)) => bf16_to_f64(xs[index]),
+            Self::Strided(s) => s.load_as_f64(index),
+        }
+    }
+}
+
+fn reduce_view(view: &View<'_>, repro: bool) -> f64 {
+    if view.count() == 0 {
+        return 0.0;
+    }
+    match (view.dtype(), repro) {
+        (DType::F64, false) => rgsafemath_core::sum2(&view.as_f64_slice()),
+        (DType::F64, true) => rgsafemath_core::repro_sum(&view.as_f64_slice()),
+        (DType::F16, false) => rgsafemath_core::sum_f16_certified(&view.as_u16_slice()),
+        (DType::F16, true) => rgsafemath_core::repro_sum_f16(&view.as_u16_slice()),
+        (DType::Bf16, false) => rgsafemath_core::sum_bf16_certified(&view.as_u16_slice()),
+        (DType::Bf16, true) => rgsafemath_core::repro_sum_bf16(&view.as_u16_slice()),
+        (DType::F32, false) => {
+            let mut sum = Sum2::new();
+            for i in 0..view.count() {
+                sum.add(view.load_as_f64(i));
+            }
+            sum.value()
+        }
+        (DType::F32, true) => {
+            let mut sum = ReproAcc::new();
+            for i in 0..view.count() {
+                sum.add(view.load_as_f64(i));
+            }
+            sum.finalize()
+        }
+    }
+}
+
+fn reduce_view_pair(x: &View<'_>, y: &View<'_>, repro: bool) -> f64 {
+    let n = x.count();
+    if n == 0 {
+        return 0.0;
+    }
+    match (x.dtype(), repro) {
+        (DType::F64, false) => rgsafemath_core::dot2(&x.as_f64_slice(), &y.as_f64_slice()),
+        (DType::F64, true) => rgsafemath_core::repro_dot(&x.as_f64_slice(), &y.as_f64_slice()),
+        (DType::F16, false) => {
+            rgsafemath_core::dot_f16_certified(&x.as_u16_slice(), &y.as_u16_slice())
+        }
+        (DType::Bf16, false) => {
+            rgsafemath_core::dot_bf16_certified(&x.as_u16_slice(), &y.as_u16_slice())
+        }
+        (DType::F32, false) => {
+            let mut sum = Sum2::new();
+            for i in 0..n {
+                sum.add_prod(x.load_as_f64(i), y.load_as_f64(i));
+            }
+            sum.value()
+        }
+        (DType::F32 | DType::F16 | DType::Bf16, true) => {
+            let mut sum = ReproAcc::new();
+            for i in 0..n {
+                sum.add_prod(x.load_as_f64(i), y.load_as_f64(i));
+            }
+            sum.finalize()
+        }
+    }
 }
 
 #[repr(C)]
@@ -252,8 +388,8 @@ impl Loan {
         )))
     }
 
-    /// The elements of the tensor, the argument `name`, and their number.
-    fn elements(&self, name: &str) -> PyResult<(Elements<'_>, usize)> {
+    /// Validated view of the tensor elements for argument `name`.
+    fn view(&self, name: &str) -> PyResult<View<'_>> {
         // SAFETY: the owner keeps the structure until its deleter runs.
         let tensor = unsafe {
             match *self {
@@ -275,26 +411,18 @@ impl Loan {
             )));
         }
         let DLDataType { code, bits, lanes } = tensor.dtype;
-        let count = tensor
-            .count()
-            .map_err(|reason| value_error(format!("{name} {reason}")))?;
-        let elements = match (code, bits, lanes) {
-            (2, 64, 1) => tensor.slice(count).map(Elements::F64),
-            (2, 32, 1) => tensor.slice(count).map(Elements::F32),
-            (2, 16, 1) => tensor.slice(count).map(Elements::F16),
-            (4, 16, 1) => tensor.slice(count).map(Elements::Bf16),
+        let dtype = match (code, bits, lanes) {
+            (2, 64, 1) => DType::F64,
+            (2, 32, 1) => DType::F32,
+            (2, 16, 1) => DType::F16,
+            (4, 16, 1) => DType::Bf16,
             _ => {
                 return Err(value_error(format!(
                     "{name} must have the dtype float64, float32, float16 or bfloat16"
                 )));
             }
         };
-        match elements {
-            Some(elements) => Ok((elements, count)),
-            None => Err(value_error(format!(
-                "the elements of {name} are not aligned"
-            ))),
-        }
+        tensor.inspect(dtype, name)
     }
 }
 
@@ -314,52 +442,186 @@ fn take<T>(
     Ok(Some(tensor.as_ptr().cast()))
 }
 
-impl DLTensor {
-    /// The number of elements, or what is wrong with the shape.
-    fn count(&self) -> Result<usize, &'static str> {
-        let axes = usize::try_from(self.ndim).map_err(|_| "has a negative number of axes")?;
-        if axes == 0 {
-            return Ok(1);
+fn address_holds(base: usize, elem_off: i64, elem: usize) -> bool {
+    let Some(bytes) = elem_off.checked_mul(elem as i64) else {
+        return false;
+    };
+    let start = if bytes >= 0 {
+        let Some(start) = base.checked_add(bytes as usize) else {
+            return false;
+        };
+        start
+    } else {
+        let abs = bytes.unsigned_abs() as usize;
+        if base < abs {
+            return false;
         }
-        if self.shape.is_null() {
-            return Err("has no shape");
-        }
-        // SAFETY: the owner stores one number for each axis.
-        let shape = unsafe { slice::from_raw_parts(self.shape, axes) };
-        let count = shape.iter().try_fold(1_usize, |count, &length| {
-            count.checked_mul(usize::try_from(length).ok()?)
-        });
-        let count = count
-            .filter(|&count| count <= isize::MAX as usize / size_of::<f64>())
-            .ok_or("has a shape that is negative or too large")?;
-        if self.strides.is_null() || count == 0 {
-            return Ok(count);
-        }
-        // SAFETY: as for the shape.
-        let strides = unsafe { slice::from_raw_parts(self.strides, axes) };
-        let mut step = 1;
-        for (&length, &stride) in shape.iter().zip(strides).rev() {
-            if length != 1 && stride != step {
-                return Err("must be in C order without gaps");
-            }
-            step *= length;
-        }
-        Ok(count)
-    }
+        base - abs
+    };
+    start.checked_add(elem).is_some()
+}
 
-    /// The first `count` elements, unless their addresses are not aligned.
-    fn slice<T>(&self, count: usize) -> Option<&[T]> {
+impl DLTensor {
+    fn inspect(&self, dtype: DType, name: &str) -> PyResult<View<'_>> {
+        let axes = usize::try_from(self.ndim)
+            .map_err(|_| value_error(format!("{name} has a negative number of axes")))?;
+        let elem = dtype.elem_size();
+        let (count, shape_vec, strides_vec, contiguous) = if axes == 0 {
+            (1usize, Vec::new(), Vec::new(), true)
+        } else {
+            if self.shape.is_null() {
+                return Err(value_error(format!("{name} has no shape")));
+            }
+            // SAFETY: the owner stores one number for each axis.
+            let shape_raw = unsafe { slice::from_raw_parts(self.shape, axes) };
+            let mut count = 1usize;
+            let mut shape_vec = Vec::with_capacity(axes);
+            for &length in shape_raw {
+                let dim = usize::try_from(length).map_err(|_| {
+                    value_error(format!("{name} has a shape that is negative or too large"))
+                })?;
+                count = count.checked_mul(dim).ok_or_else(|| {
+                    value_error(format!("{name} has a shape that is negative or too large"))
+                })?;
+                shape_vec.push(dim);
+            }
+            if count > isize::MAX as usize / size_of::<f64>() {
+                return Err(value_error(format!(
+                    "{name} has a shape that is negative or too large"
+                )));
+            }
+            if self.strides.is_null() || count == 0 {
+                (count, shape_vec, Vec::new(), true)
+            } else {
+                // SAFETY: the owner stores one stride for each axis.
+                let strides_raw = unsafe { slice::from_raw_parts(self.strides, axes) };
+                let mut step: i64 = 1;
+                let mut contiguous = true;
+                for (&dim, &stride) in shape_vec.iter().zip(strides_raw).rev() {
+                    if dim != 1 && stride != step {
+                        contiguous = false;
+                    }
+                    step = step.checked_mul(dim as i64).ok_or_else(|| {
+                        value_error(format!("{name} has a shape that is negative or too large"))
+                    })?;
+                }
+                if contiguous {
+                    (count, shape_vec, Vec::new(), true)
+                } else {
+                    let mut low = 0i64;
+                    let mut high = 0i64;
+                    let mut strides_vec = Vec::with_capacity(axes);
+                    for (&dim, &stride) in shape_vec.iter().zip(strides_raw) {
+                        let s_isize = isize::try_from(stride).map_err(|_| {
+                            value_error(format!("{name} has a stride span overflow"))
+                        })?;
+                        strides_vec.push(s_isize);
+                        if dim <= 1 {
+                            continue;
+                        }
+                        let span = ((dim - 1) as i64).checked_mul(stride).ok_or_else(|| {
+                            value_error(format!("{name} has a stride span overflow"))
+                        })?;
+                        if span >= 0 {
+                            high = high.checked_add(span).ok_or_else(|| {
+                                value_error(format!("{name} has a stride span overflow"))
+                            })?;
+                        } else {
+                            low = low.checked_add(span).ok_or_else(|| {
+                                value_error(format!("{name} has a stride span overflow"))
+                            })?;
+                        }
+                    }
+                    if isize::try_from(low).is_err()
+                        || isize::try_from(high).is_err()
+                        || low.checked_mul(elem as i64).is_none()
+                        || high.checked_mul(elem as i64).is_none()
+                    {
+                        return Err(value_error(format!("{name} has a stride span overflow")));
+                    }
+                    (count, shape_vec, strides_vec, false)
+                }
+            }
+        };
+
         if count == 0 {
-            return Some(&[]);
+            let empty = match dtype {
+                DType::F64 => Elements::F64(&[]),
+                DType::F32 => Elements::F32(&[]),
+                DType::F16 => Elements::F16(&[]),
+                DType::Bf16 => Elements::Bf16(&[]),
+            };
+            return Ok(View::Contiguous(empty));
         }
-        let first = self
-            .data
-            .wrapping_byte_add(self.byte_offset as usize)
-            .cast::<T>();
-        if first.is_null() || !first.is_aligned() {
-            return None;
+
+        if self.data.is_null() {
+            return Err(value_error(format!(
+                "the elements of {name} are not aligned"
+            )));
         }
-        // SAFETY: the owner has `count` elements there, and nothing changes them during the call.
-        Some(unsafe { &*ptr::slice_from_raw_parts(first, count) })
+        let offset = usize::try_from(self.byte_offset)
+            .map_err(|_| value_error(format!("{name} has a stride span overflow")))?;
+        let base_addr = (self.data as usize)
+            .checked_add(offset)
+            .ok_or_else(|| value_error(format!("{name} has a stride span overflow")))?;
+        if (base_addr & (elem - 1)) != 0 {
+            return Err(value_error(format!(
+                "the elements of {name} are not aligned"
+            )));
+        }
+        let base = self.data.cast::<u8>().wrapping_add(offset);
+
+        if contiguous {
+            let nbytes = count.checked_mul(elem).ok_or_else(|| {
+                value_error(format!("{name} has a shape that is negative or too large"))
+            })?;
+            if base_addr.checked_add(nbytes).is_none() {
+                return Err(value_error(format!("{name} has a stride span overflow")));
+            }
+            // SAFETY: `count` contiguous elements are aligned and live for the duration of `Loan`.
+            let elements = unsafe {
+                match dtype {
+                    DType::F64 => {
+                        Elements::F64(&*ptr::slice_from_raw_parts(base.cast::<f64>(), count))
+                    }
+                    DType::F32 => {
+                        Elements::F32(&*ptr::slice_from_raw_parts(base.cast::<f32>(), count))
+                    }
+                    DType::F16 => {
+                        Elements::F16(&*ptr::slice_from_raw_parts(base.cast::<u16>(), count))
+                    }
+                    DType::Bf16 => {
+                        Elements::Bf16(&*ptr::slice_from_raw_parts(base.cast::<u16>(), count))
+                    }
+                }
+            };
+            return Ok(View::Contiguous(elements));
+        }
+
+        let mut low = 0i64;
+        let mut high = 0i64;
+        for (&dim, &stride) in shape_vec.iter().zip(&strides_vec) {
+            if dim <= 1 {
+                continue;
+            }
+            let span = ((dim - 1) as i64) * (stride as i64);
+            if span >= 0 {
+                high += span;
+            } else {
+                low += span;
+            }
+        }
+        if !address_holds(base_addr, low, elem) || !address_holds(base_addr, high, elem) {
+            return Err(value_error(format!("{name} has a stride span overflow")));
+        }
+
+        Ok(View::Strided(Strided {
+            base,
+            dtype,
+            shape: shape_vec,
+            strides: strides_vec,
+            count,
+            _lifetime: PhantomData,
+        }))
     }
 }

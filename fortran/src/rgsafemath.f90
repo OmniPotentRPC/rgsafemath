@@ -13,6 +13,7 @@ module rgsafemath
   public :: exact_fma
   public :: ozaki2_dot
   public :: ln_certified, ln_fast, ln1p_certified, exp_certified, expm1_certified, atan_certified
+  public :: asin_certified, acos_certified, atan2_certified
   public :: log2_certified, log10_certified
   public :: half_minus_atan_over_pi, one_minus_sum
   public :: erfcx_certified, erfcx_deriv_certified, erfc_certified, erf_certified
@@ -35,7 +36,8 @@ module rgsafemath
   public :: sin_certified_slice, cos_certified_slice, sinh_certified_slice, cosh_certified_slice
   public :: tanh_certified_slice, sincos_certified_slice, sinhcosh_certified_slice
   public :: repro_sum, repro_dot, fast_acc_sum, fab_sum
-  public :: blue_norm2, safe_givens, solve_quadratic_real
+  public :: blue_norm2, blue_norm2_tuned, dot2_tuned, dot2_tuned_floor
+  public :: safe_givens, solve_quadratic_real
   public :: comp_horner, comp_clenshaw
   public :: log1mexp, log_sinh_positive
   public :: sym_gev_exact_residual, sym_gev_exact_rayleigh, sym_gev_b_orthonormalize
@@ -158,6 +160,21 @@ contains
   real(wp) function atan_certified(x) result(r)
     real(wp), intent(in) :: x
     r = rgsafemath_atan_certified(x)
+  end function
+
+  real(wp) function asin_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_asin_certified(x)
+  end function
+
+  real(wp) function acos_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_acos_certified(x)
+  end function
+
+  real(wp) function atan2_certified(y, x) result(r)
+    real(wp), intent(in) :: y, x
+    r = rgsafemath_atan2_certified(y, x)
   end function
 
   real(wp) function half_minus_atan_over_pi(t) result(r)
@@ -766,6 +783,156 @@ contains
       r = 0.0_wp
     else
       r = rgsafemath_blue_norm2(x, int(size(x), c_size_t))
+    end if
+  end function
+
+  !> Certified norm. An omitted prefix is 256 and an omitted tail is two steps.
+  !> norm_tail 0 is one AVX-512 step.
+  !> share, proof, merge, workers, parallel_from, block_elems, prefetch_bytes,
+  !> prefetch, and lane_split use the codes of rgsafemath_blue_norm2_tuned.
+  !> Serial and lanes keep the bits of blue_norm2.
+  real(wp) function blue_norm2_tuned(x, twosum_prefix, norm_tail, share, proof, &
+      merge, workers, parallel_from, block_elems, prefetch_bytes, prefetch, &
+      lane_split) result(r)
+    real(wp), intent(in) :: x(:)
+    integer, intent(in), optional :: twosum_prefix, norm_tail, share, proof
+    integer, intent(in), optional :: merge, workers, parallel_from, block_elems
+    integer, intent(in), optional :: prefetch_bytes, prefetch, lane_split
+    integer(c_size_t) :: prefix, from_n, block_n
+    integer(c_int32_t) :: tail, share_c, proof_c, merge_c, workers_c
+    integer(c_int32_t) :: bytes_c, pref_c, split_c
+    prefix = 256_c_size_t
+    tail = 1_c_int32_t
+    share_c = 0_c_int32_t
+    proof_c = 0_c_int32_t
+    merge_c = 0_c_int32_t
+    workers_c = 0_c_int32_t
+    from_n = 16384_c_size_t
+    block_n = 0_c_size_t
+    bytes_c = 0_c_int32_t
+    pref_c = 0_c_int32_t
+    split_c = 0_c_int32_t
+    if (present(twosum_prefix)) prefix = int(twosum_prefix, c_size_t)
+    if (present(norm_tail)) tail = int(norm_tail, c_int32_t)
+    if (present(share)) share_c = int(share, c_int32_t)
+    if (present(proof)) proof_c = int(proof, c_int32_t)
+    if (present(merge)) merge_c = int(merge, c_int32_t)
+    if (present(workers)) workers_c = int(workers, c_int32_t)
+    if (present(parallel_from)) from_n = int(parallel_from, c_size_t)
+    if (present(block_elems)) block_n = int(block_elems, c_size_t)
+    if (present(prefetch_bytes)) bytes_c = int(prefetch_bytes, c_int32_t)
+    if (present(prefetch)) pref_c = int(prefetch, c_int32_t)
+    if (present(lane_split)) split_c = int(lane_split, c_int32_t)
+    if (size(x) == 0) then
+      r = 0.0_wp
+    else
+      r = rgsafemath_blue_norm2_tuned(x, int(size(x), c_size_t), &
+        share_c, proof_c, merge_c, workers_c, &
+        from_n, block_n, bytes_c, pref_c, &
+        split_c, prefix, tail)
+    end if
+  end function
+
+  !> Certified dot. The default proof uses the proved tail.
+  !> A non-default prefix on that proof is honored.
+  !> Proof 1 keeps the previous two-sum tail on the serial dot.
+  !> Proof 2 runs the dominating dot on the calling thread.
+  !> That dot uses the proved tail and applies the prefix.
+  !> An omitted prefix is 256 and an omitted tail is two steps.
+  !> The schedule arguments use the codes of blue_norm2_tuned.
+  real(wp) function dot2_tuned(x, y, twosum_prefix, norm_tail, share, proof, &
+      merge, workers, parallel_from, block_elems, prefetch_bytes, prefetch, &
+      lane_split) result(d)
+    real(wp), intent(in) :: x(:), y(:)
+    integer, intent(in), optional :: twosum_prefix, norm_tail, share, proof
+    integer, intent(in), optional :: merge, workers, parallel_from, block_elems
+    integer, intent(in), optional :: prefetch_bytes, prefetch, lane_split
+    integer(c_size_t) :: prefix, from_n, block_n
+    integer(c_int32_t) :: tail, share_c, proof_c, merge_c, workers_c
+    integer(c_int32_t) :: bytes_c, pref_c, split_c
+    prefix = 256_c_size_t
+    tail = 1_c_int32_t
+    share_c = 0_c_int32_t
+    proof_c = 0_c_int32_t
+    merge_c = 0_c_int32_t
+    workers_c = 0_c_int32_t
+    from_n = 16384_c_size_t
+    block_n = 0_c_size_t
+    bytes_c = 0_c_int32_t
+    pref_c = 0_c_int32_t
+    split_c = 0_c_int32_t
+    if (present(twosum_prefix)) prefix = int(twosum_prefix, c_size_t)
+    if (present(norm_tail)) tail = int(norm_tail, c_int32_t)
+    if (present(share)) share_c = int(share, c_int32_t)
+    if (present(proof)) proof_c = int(proof, c_int32_t)
+    if (present(merge)) merge_c = int(merge, c_int32_t)
+    if (present(workers)) workers_c = int(workers, c_int32_t)
+    if (present(parallel_from)) from_n = int(parallel_from, c_size_t)
+    if (present(block_elems)) block_n = int(block_elems, c_size_t)
+    if (present(prefetch_bytes)) bytes_c = int(prefetch_bytes, c_int32_t)
+    if (present(prefetch)) pref_c = int(prefetch, c_int32_t)
+    if (present(lane_split)) split_c = int(lane_split, c_int32_t)
+    if (size(x) == 0 .or. size(x) /= size(y)) then
+      d = 0.0_wp
+    else
+      d = rgsafemath_dot2_tuned(x, y, int(size(x), c_size_t), &
+        share_c, proof_c, merge_c, workers_c, &
+        from_n, block_n, bytes_c, pref_c, &
+        split_c, prefix, tail)
+    end if
+  end function
+
+  !> Certified dot with a product-floor code.
+  !> 0 is the decremented-magnitude minimum.
+  !> 1 compares the product and the two factors.
+  !> 2 keeps a raw minimum and scans when that minimum is zero.
+  !> 3 is the repaired product step, and it is the default.
+  !> 4 records a lane whose sum did not keep the product.
+  !> 5 xors the magnitude bits of the lane step and the product.
+  !> Any other code selects the repaired step.
+  !> dot2_tuned is unchanged.
+  real(wp) function dot2_tuned_floor(x, y, twosum_prefix, norm_tail, share, proof, &
+      merge, workers, parallel_from, block_elems, prefetch_bytes, prefetch, &
+      lane_split, product_floor) result(d)
+    real(wp), intent(in) :: x(:), y(:)
+    integer, intent(in), optional :: twosum_prefix, norm_tail, share, proof
+    integer, intent(in), optional :: merge, workers, parallel_from, block_elems
+    integer, intent(in), optional :: prefetch_bytes, prefetch, lane_split
+    integer, intent(in), optional :: product_floor
+    integer(c_size_t) :: prefix, from_n, block_n
+    integer(c_int32_t) :: tail, share_c, proof_c, merge_c, workers_c
+    integer(c_int32_t) :: bytes_c, pref_c, split_c, floor_c
+    prefix = 256_c_size_t
+    tail = 1_c_int32_t
+    share_c = 0_c_int32_t
+    proof_c = 0_c_int32_t
+    merge_c = 0_c_int32_t
+    workers_c = 0_c_int32_t
+    from_n = 16384_c_size_t
+    block_n = 0_c_size_t
+    bytes_c = 0_c_int32_t
+    pref_c = 0_c_int32_t
+    split_c = 0_c_int32_t
+    floor_c = 3_c_int32_t
+    if (present(twosum_prefix)) prefix = int(twosum_prefix, c_size_t)
+    if (present(norm_tail)) tail = int(norm_tail, c_int32_t)
+    if (present(share)) share_c = int(share, c_int32_t)
+    if (present(proof)) proof_c = int(proof, c_int32_t)
+    if (present(merge)) merge_c = int(merge, c_int32_t)
+    if (present(workers)) workers_c = int(workers, c_int32_t)
+    if (present(parallel_from)) from_n = int(parallel_from, c_size_t)
+    if (present(block_elems)) block_n = int(block_elems, c_size_t)
+    if (present(prefetch_bytes)) bytes_c = int(prefetch_bytes, c_int32_t)
+    if (present(prefetch)) pref_c = int(prefetch, c_int32_t)
+    if (present(lane_split)) split_c = int(lane_split, c_int32_t)
+    if (present(product_floor)) floor_c = int(product_floor, c_int32_t)
+    if (size(x) == 0 .or. size(x) /= size(y)) then
+      d = 0.0_wp
+    else
+      d = rgsafemath_dot2_tuned_floor(x, y, int(size(x), c_size_t), &
+        share_c, proof_c, merge_c, workers_c, &
+        from_n, block_n, bytes_c, pref_c, &
+        split_c, prefix, tail, floor_c)
     end if
   end function
 

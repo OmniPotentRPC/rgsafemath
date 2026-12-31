@@ -23,6 +23,9 @@ typedef struct request {
     ucp_tag_t mask;
     ucp_tag_recv_nbx_callback_t callback;
     void *user_data;
+    ucp_tag_recv_info_t *out_info;
+    ucp_tag_recv_info_t info;
+    ucs_status_t status;
     int pending;
     struct request *next;
 } request_t;
@@ -53,10 +56,14 @@ static void deliver(request_t *req, message_t *msg) {
     if (n > 0 && req->buffer != NULL && msg->bytes != NULL) {
         memcpy(req->buffer, msg->bytes, n);
     }
-    ucp_tag_recv_info_t info;
-    info.sender_tag = msg->tag;
+    req->info.sender_tag = msg->tag;
+    req->info.length = msg->length;
+    req->status = (msg->length > req->length) ? UCS_ERR_MESSAGE_TRUNCATED : UCS_OK;
+    if (req->out_info != NULL) {
+        *req->out_info = req->info;
+    }
     if (req->callback != NULL) {
-        req->callback(req, UCS_OK, &info, req->user_data);
+        req->callback(req, req->status, &req->info, req->user_data);
     }
     req->pending = 0;
 }
@@ -142,20 +149,29 @@ void *ucp_tag_recv_nbx(
     req->length = count;
     req->tag = tag;
     req->mask = tag_mask;
+    req->status = UCS_INPROGRESS;
     req->pending = 1;
     if (param != NULL) {
-        req->callback = param->cb.recv;
-        req->user_data = param->user_data;
+        if ((param->op_attr_mask & UCP_OP_ATTR_FIELD_CALLBACK) != 0) {
+            req->callback = param->cb.recv;
+        }
+        if ((param->op_attr_mask & UCP_OP_ATTR_FIELD_USER_DATA) != 0) {
+            req->user_data = param->user_data;
+        }
+        if ((param->op_attr_mask & UCP_OP_ATTR_FIELD_RECV_INFO) != 0) {
+            req->out_info = param->recv_info.tag_info;
+        }
     }
     pthread_mutex_lock(&lock);
     req->next = pending;
     pending = req;
     match_locked(worker);
     int still = req->pending;
+    ucs_status_t st = req->status;
     pthread_mutex_unlock(&lock);
     if (!still) {
         free(req);
-        return NULL;
+        return st == UCS_OK ? NULL : (void *)(intptr_t)st;
     }
     return req;
 }
@@ -205,7 +221,8 @@ static void *enqueue_send(
         match_locked(ep->dest);
     }
     pthread_mutex_unlock(&lock);
-    if (param != NULL && param->cb.send != NULL) {
+    if (param != NULL && (param->op_attr_mask & UCP_OP_ATTR_FIELD_CALLBACK) != 0 &&
+        param->cb.send != NULL) {
         param->cb.send(NULL, UCS_OK, param->user_data);
     }
     return NULL;
@@ -248,8 +265,53 @@ void ucp_worker_progress(ucp_worker_h worker) {
     progress_am(worker);
 }
 
+ucs_status_t ucp_request_check_status(void *request) {
+    if (!UCS_PTR_IS_PTR(request)) {
+        return UCS_PTR_STATUS(request);
+    }
+    request_t *req = (request_t *)request;
+    pthread_mutex_lock(&lock);
+    ucs_status_t st = req->pending ? UCS_INPROGRESS : req->status;
+    pthread_mutex_unlock(&lock);
+    return st;
+}
+
+ucs_status_t ucp_tag_recv_request_test(void *request, ucp_tag_recv_info_t *info) {
+    if (!UCS_PTR_IS_PTR(request)) {
+        return UCS_PTR_STATUS(request);
+    }
+    request_t *req = (request_t *)request;
+    pthread_mutex_lock(&lock);
+    ucs_status_t st = req->pending ? UCS_INPROGRESS : req->status;
+    if (st != UCS_INPROGRESS && info != NULL) {
+        *info = req->info;
+    }
+    pthread_mutex_unlock(&lock);
+    return st;
+}
+
+void ucp_request_cancel(ucp_worker_h worker, void *request) {
+    (void)worker;
+    if (!UCS_PTR_IS_PTR(request)) {
+        return;
+    }
+    pthread_mutex_lock(&lock);
+    request_t **rp = &pending;
+    while (*rp != NULL) {
+        if (*rp == request) {
+            request_t *req = *rp;
+            *rp = req->next;
+            req->pending = 0;
+            req->status = UCS_ERR_CANCELED;
+            break;
+        }
+        rp = &(*rp)->next;
+    }
+    pthread_mutex_unlock(&lock);
+}
+
 void ucp_request_free(void *request) {
-    if (request == NULL || UCS_PTR_IS_ERR(request)) {
+    if (!UCS_PTR_IS_PTR(request)) {
         return;
     }
     pthread_mutex_lock(&lock);

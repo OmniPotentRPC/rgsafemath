@@ -79,7 +79,9 @@ static inline double round_barrier(double x) noexcept {
 // treat floating-point addition and multiplication as associative. In a
 // strict build this is the plain value, and loops still vectorize.
 static inline double ordered(double x) noexcept {
-#if defined(__has_builtin)
+// The CUDA front end sees the host preprocessor's builtin probes but
+// cannot parse this GCC expression. Use the host register barrier there.
+#if defined(__has_builtin) && !defined(__NVCC__)
 #if __has_builtin(__builtin_assoc_barrier)
 #define RGSAFEMATH_ASSOC_BARRIER
 #endif
@@ -87,7 +89,7 @@ static inline double ordered(double x) noexcept {
 #if defined(RGSAFEMATH_ASSOC_BARRIER)
 #undef RGSAFEMATH_ASSOC_BARRIER
     return __builtin_assoc_barrier(x);
-#elif defined(__FAST_MATH__) || defined(__ASSOCIATIVE_MATH__)
+#elif defined(__NVCC__) || defined(__FAST_MATH__) || defined(__ASSOCIATIVE_MATH__)
     return round_barrier(x);
 #else
     return x;

@@ -11,6 +11,10 @@
 //   nvcc -O3 -std=c++17 --fmad=false --compiler-options -fPIC -shared \
 //     -arch=sm_120 integrations/gpu_ozaki/rgsafemath_cuda_ops.cu \
 //     -o librgsafemath_cuda_ops.so
+//
+// The means and the row reductions come from PTX of the Rust crate. Write its
+// header with `python scripts/native_build.py build/ptx` and add `-Ibuild/ptx`
+// and `-lcuda` to that command. Without the header this file has the rest.
 
 #include <cuda_runtime.h>
 
@@ -1180,3 +1184,9 @@ int rgsafemath_cuda_erfcx_deriv_f64(
 }
 
 } // extern "C"
+
+#if defined(__has_include)
+#if __has_include("rgsafemath_fold_ptx.h")
+#include "rgsafemath_cuda_rows.hpp"
+#endif
+#endif

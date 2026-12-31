@@ -341,7 +341,7 @@ impl<L: Lanes> Acc<L, true> {
         [self.s, self.c, bound]
     }
 
-    /// Both ends of the interval that [`Acc::bounded_parts`] gives, rounded. If they are the same
+    /// Both ends of the interval that `Acc::bounded_parts` gives, rounded. If they are the same
     /// number and not zero, it is the exact sum, correctly rounded.
     #[inline(always)]
     pub fn ends(self, terms: usize, tiny: f64) -> [L; 2] {

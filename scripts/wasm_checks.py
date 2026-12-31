@@ -126,6 +126,16 @@ def ffi_bits(native_path: str, jax_path: str, torch_path: str) -> None:
             "ozaki2",
             "gemm_residual",
             "sum2_bf16",
+            "sum2_rows",
+            "sum2_cols",
+            "mean2_cols",
+            "dot2_rows",
+            "mean2_by",
+            "log_sum_exp_rows",
+            "log_softmax_cols",
+            "as_float64",
+            "sum2_zero_rows",
+            "as_float64_zero",
         ],
     }
     notes = {
@@ -209,7 +219,7 @@ def enzyme_match(wasm_path: str, native_path: str) -> None:
     for key in keys:
         wasm_value = wasm[key]
         native_value = native[key]
-        if not isinstance(wasm_value, (int, float)) or not math.isfinite(wasm_value):
+        if not isinstance(wasm_value, int | float) or not math.isfinite(wasm_value):
             raise SystemExit(f"{key} wasm {wasm_value} native {native_value}")
         if _bits(wasm_value) != _bits(native_value):
             raise SystemExit(f"{key} wasm {wasm_value} native {native_value}")

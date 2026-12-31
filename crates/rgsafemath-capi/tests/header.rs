@@ -12,7 +12,7 @@ const HEADERS: [&str; 2] = [
 ];
 
 /// The exported functions, and the structures that they take or return.
-const SOURCES: [&str; 8] = [
+const SOURCES: [&str; 13] = [
     include_str!("../src/lib.rs"),
     include_str!("../src/binary128.rs"),
     include_str!("../src/ordered.rs"),
@@ -21,10 +21,15 @@ const SOURCES: [&str; 8] = [
     include_str!("../../rgsafemath-core/src/partial.rs"),
     include_str!("../../rgsafemath-core/src/repro.rs"),
     include_str!("../../rgsafemath-core/src/binary128/mod.rs"),
+    include_str!("../../rgsafemath-core/src/spd.rs"),
+    include_str!("../../rgsafemath-core/src/siam.rs"),
+    include_str!("../../rgsafemath-core/src/statistics.rs"),
+    include_str!("../../rgsafemath-core/src/frameops.rs"),
+    include_str!("../../rgsafemath-core/src/eig_cert.rs"),
 ];
 
 /// Names in Rust and in C, where they differ.
-const NAMES: [(&str, &str); 24] = [
+const NAMES: [(&str, &str); 35] = [
     ("f64", "double"),
     ("f32", "float"),
     ("usize", "size_t"),
@@ -38,6 +43,7 @@ const NAMES: [(&str, &str); 24] = [
     ("c_char", "char"),
     ("c_void", "void"),
     ("REPRO_LIMBS", "RGSAFEMATH_REPRO_LIMBS"),
+    ("TRIPLE_LIMBS", "RGSAFEMATH_TRIPLE_LIMBS"),
     ("RgsafemathVersion", "rgsafemath_version_t"),
     ("RgsafemathEftPair", "rgsafemath_eft_pair_t"),
     ("RgsafemathSum2", "rgsafemath_sum2_t"),
@@ -47,11 +53,24 @@ const NAMES: [(&str, &str); 24] = [
     ),
     ("RgsafemathSpdFactor", "rgsafemath_spd_factor"),
     ("ReproAcc", "rgsafemath_repro_acc_t"),
+    ("ExactTripleAcc", "rgsafemath_exact_triple_acc_t"),
     ("PartialSum", "rgsafemath_partial_t"),
     ("SumDigits", "int64_t"),
     ("OrderedF64", "rgsafemath_ordered_t"),
     ("Binary128", "rgsafemath_binary128_t"),
     ("Binary128Opts", "rgsafemath_binary128_opts_t"),
+    ("OzakiCholeskyStats", "rgsafemath_ozaki_cholesky_stats_t"),
+    ("WeightedWelfordState", "rgsafemath_weighted_welford_t"),
+    ("BlockingLevel", "rgsafemath_blocking_level_t"),
+    ("EquilibrationResult", "rgsafemath_equilibration_t"),
+    ("PebayCovState", "rgsafemath_pebay_cov_t"),
+    ("CellGeometry", "rgsafemath_cell_geometry_t"),
+    ("TriclinicCell", "rgsafemath_triclinic_cell_t"),
+    (
+        "ClusterSubspaceBound",
+        "rgsafemath_cluster_subspace_bound_t",
+    ),
+    ("GsvdCertBound", "rgsafemath_gsvd_cert_bound_t"),
 ];
 
 /// `text` without the parts from each `open` to the next `close`.
@@ -210,7 +229,7 @@ fn structures() {
             count += 1;
         }
     }
-    assert_eq!(count, 14);
+    assert_eq!(count, 24);
 }
 
 #[test]

@@ -121,6 +121,7 @@ fn map<O: Operation<N>, const N: usize>(
 }
 
 /// Threads for `count` steps that take `ns` nanoseconds each.
+#[inline(never)]
 pub(super) fn threads(count: usize, ns: f64, opts: Binary128Opts) -> usize {
     let useful = match opts.share {
         0 => shared::threads(count as f64 * ns),

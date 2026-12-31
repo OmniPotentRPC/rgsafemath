@@ -601,6 +601,7 @@ pub(super) fn fma_normals(a: Binary128, b: Binary128, c: Binary128) -> Option<Bi
 
 /// One positive normal product, split into 64-bit limbs. `p0` is the least
 /// significant limb.
+#[cfg(any(test, target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
 struct Prod {
     p0: u64,
@@ -612,6 +613,7 @@ struct Prod {
 }
 
 /// Unpacked positive normal. `sig1` holds bits 64..112, with the hidden bit at bit 48.
+#[cfg(any(test, target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
 struct Acc {
     exp: i32,
@@ -619,6 +621,7 @@ struct Acc {
     sig1: u64,
 }
 
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline(always)]
 fn mul_pos(a: Binary128, b: Binary128) -> Option<Prod> {
     let ea = (a.hi >> 48) & 0x7fff;
@@ -650,6 +653,7 @@ fn mul_pos(a: Binary128, b: Binary128) -> Option<Prod> {
     })
 }
 
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline(always)]
 fn acc_from(c: Binary128) -> Option<Acc> {
     let exp = ((c.hi >> 48) & 0x7fff) as i32;
@@ -663,12 +667,14 @@ fn acc_from(c: Binary128) -> Option<Acc> {
     })
 }
 
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline(always)]
 fn round_prod(p: Prod) -> Option<Acc> {
     let (low, high, round_bit, sticky) = align_product(p.p0, p.p1, p.p2, p.p3, p.msb - 112);
     finish(p.top, low, high & ((1u64 << 49) - 1), round_bit, sticky)
 }
 
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline(always)]
 fn add_prod(acc: Acc, p: Prod) -> Option<Acc> {
     let gap = acc.exp - p.top;
@@ -695,6 +701,7 @@ fn add_prod(acc: Acc, p: Prod) -> Option<Acc> {
     }
 }
 
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline(always)]
 fn finish(exp: i32, mut sig0: u64, mut sig1: u64, round_bit: bool, sticky: bool) -> Option<Acc> {
     if round_bit && (sticky || sig0 & 1 == 1) {
@@ -710,6 +717,7 @@ fn finish(exp: i32, mut sig0: u64, mut sig1: u64, round_bit: bool, sticky: bool)
     bounded(exp, sig0, sig1)
 }
 
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline(always)]
 fn bounded(exp: i32, sig0: u64, sig1: u64) -> Option<Acc> {
     if !(-16382..=16383).contains(&exp) {
@@ -719,6 +727,7 @@ fn bounded(exp: i32, sig0: u64, sig1: u64) -> Option<Acc> {
     }
 }
 
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline(always)]
 fn pack_acc(acc: Acc) -> Binary128 {
     let sig = u128::from(acc.sig0) | (u128::from(acc.sig1) << 64);
@@ -726,6 +735,7 @@ fn pack_acc(acc: Acc) -> Binary128 {
 }
 
 /// `sh` is at least 64. Bits that fall off become the round bit and the sticky flag.
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline(always)]
 fn align_product(p0: u64, p1: u64, p2: u64, p3: u64, sh: u32) -> (u64, u64, bool, bool) {
     if sh < 128 {

@@ -15,8 +15,8 @@ use super::buffers::{
 };
 use super::{RGSAFEMATH_ERR_INVALID_ARG, RGSAFEMATH_ERR_RANGE, RGSAFEMATH_ERR_SHAPE};
 use rgsafemath_core::binary128::{
-    Binary128, Binary128Error, Binary128Opts, add_slice, div_slice, dot, fma_slice, gemm, gemv,
-    mul_slice, norm2, selected_tier, sqrt_slice, sub_slice, sum,
+    Binary128, Binary128Error, Binary128Opts, add_slice, div_slice, dot, fma_slice, gemm,
+    gemm_ozaki2, gemv, mul_slice, norm2, selected_tier, sqrt_slice, sub_slice, sum,
 };
 
 fn error_code(error: Binary128Error) -> i32 {
@@ -284,6 +284,30 @@ pub unsafe extern "C" fn rgsafemath_binary128_gemm(
         )?;
         let (a, b, c) = unsafe { (view(a, mk)?, view(b, kn)?, view_mut(c, mn)?) };
         gemm(a, b, c, m, n, k, opts).map_err(error_code)
+    })
+}
+
+/// `C = A * B` via Ozaki Scheme II CRT over 15-bit primes for row-major `m x k` and `k x n`
+/// binary128 matrices. `c` must not overlap an input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_binary128_gemm_ozaki2(
+    a: *const Binary128,
+    b: *const Binary128,
+    c: *mut Binary128,
+    m: usize,
+    n: usize,
+    k: usize,
+    opts: *const Binary128Opts,
+) -> i32 {
+    status(|| {
+        let opts = unsafe { opts_from(opts) }?;
+        let [mk, kn, mn] = [area(m, k)?, area(k, n)?, area(m, n)?];
+        separate(
+            &[elem_span(c, mn)?],
+            &[elem_span(a, mk)?, elem_span(b, kn)?],
+        )?;
+        let (a, b, c) = unsafe { (view(a, mk)?, view(b, kn)?, view_mut(c, mn)?) };
+        gemm_ozaki2(a, b, c, m, n, k, opts).map_err(error_code)
     })
 }
 

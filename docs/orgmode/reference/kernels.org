@@ -317,6 +317,8 @@ duplication formula of the gamma function.
 | =atan_certified= | 2^-54 to 1e18 | 0.5002 | 0.501 |
 | =half_minus_atan_over_pi= | -1e18 to the largest number | 0.5003 | 0.501 |
 | =log1mexp= | 2^-1022 to 708 | 0.5013 | 0.502 |
+| =log_sigmoid_certified= | -745 to 745 | 0.5006 | 0.502 |
+| =sigmoid_certified= | -745 to 745 | 0.5001 | 0.502 |
 | =log_sinh_positive= | every positive number outside 0.85 to 0.92 | 0.5001 | 0.501 |
 | =log_add_exp_certified= | -745 to 745 and 2^-6 | 0.5001 | 0.501 |
 | =erf_certified= | 2^-1022 to 6 | 0.5043 | 0.505 |
@@ -509,6 +511,9 @@ The functions of =frameops=, =batchgeom= and =binary128= are the exception.
   =gemm_dot2_colmajor=, and =csr_dot2_residual=.
   Loops over one number at a time: =sum_plain=, =dot_plain=,
   =sum2_seq=, =dot2_seq=, and =dot2_dekker=, which needs no fused multiply-add.
+  Means and rows: =mean2=, =mean2_by=, =mean2_rows=, and =sum2_rows=.
+  =sum2_acc= returns the pair of =sum2= before the last rounding.
+  A mean rounds the pair over the count once, so an empty mean is NaN.
   Runtime sentinel: =verify_no_fp_contraction=.
   =unit_roundoff= is 2^-53.
 - =rgsafemath_core::double_double=: slices of pairs =[f64; 2]=, each the
@@ -546,7 +551,11 @@ The functions of =frameops=, =batchgeom= and =binary128= are the exception.
   Cosine: =cospi_certified= and =cospi_certified_slice=.
   Paired trig: =sincospi_certified= and =sincospi_certified_slice=.
   Hyperbolic and log-space: =sinhc_pair_certified=, =log_add_exp_certified=.
-  Also =log_sum_exp_certified=.
+  Also =log_sum_exp_certified=, =log_sum_exp_rows=, and =log_softmax_rows=.
+- =rgsafemath_core::sigmoid=: the logistic function and its logarithm.
+  Scalars: =sigmoid_certified= and =log_sigmoid_certified=.
+  Slices: =sigmoid_certified_slice= and =log_sigmoid_certified_slice=.
+  For =f32=: =sigmoid_f32_slice= and =log_sigmoid_f32_slice=.
 - =rgsafemath_core::circular=: sine and cosine of an angle in radians.
   One of them: =sin_certified=, =cos_certified=, =sin_certified_slice=,
   =cos_certified_slice=.
@@ -657,6 +666,7 @@ The functions of =frameops=, =batchgeom= and =binary128= are the exception.
   It is invariant under permutation and partition.
   =repro_dot= rounds the exact dot once, to nearest even.
   It is not the 552-byte =repro_sum= partition.
+  =repro_dot_rows= is =repro_dot= on every row of a matrix.
   A compensated sum with a bound for its error decides most sums and dot
   products.
   The accumulators add up the others.
@@ -684,6 +694,7 @@ The functions of =frameops=, =batchgeom= and =binary128= are the exception.
   Unit tests take the hard inputs of the literature, such as needle triangles
   and nearly parallel vectors.
   Scalars: =solve_quadratic_real=, =kahan_triangle_area=, =log1mexp=.
+  =log1mexp_slice= returns the bits of =log1mexp= for a whole slice.
   Also =log_sinh_positive=, =robust_complex_div=, =ldexp_f64=.
   Inverse trig: =acos_certified=, =asin_certified=,
   =atan2_certified=, =asinc_certified=, =asinc_deriv_certified=.
@@ -847,8 +858,8 @@ of the build.
 =TopologySource= says which way it was.
 C11 has =rgsafemath_hardware_topology=, and Python has =hardware_topology=.
 The field =source= is 0 for the build, 1 for sysfs, and 2 for hwloc.
-The bits of =simd_flags= are 0 avx512f, 1 avx512vnni, 2 avx2, 3 fma, 4 neon,
-and 5 simd128.
+The bits of =simd_flags= are 0 avx512f, 1 avx512vnni, 2 avx2, 3 fma, 4 neon, and
+5 simd128.
 
 * Tuned profiles
 
@@ -943,8 +954,7 @@ For 24 moduli, =paired24.hpp= provides fixed two-sum conversions using 101 or
 
 The benchmark =integrations/gpridge/rgsafemath_gpr_e2e_bench.cu= factorizes a
 covariance matrix of order N on the GPU and solves for 14 right-hand sides.
-Times in ms on an RTX 5070 with CUDA 13.4, from 18 December 2026
-and v0.7.0:
+Times in ms on an RTX 5070 with CUDA 13.4, from 18 December 2026 and v0.7.0:
 
 | Method | N=1040 | N=2048 | N=4096 | N=8192 |
 |--------+--------+--------+--------+--------|
@@ -1255,3 +1265,51 @@ The results do not depend on the platform, on the vectors, or on the number of
 threads.
 See @@rst::doc:`../howto/binary128`@@ for its options and kernels, and for what
 it does with a NaN.
+
+* Certified reduction options
+
+=blue_norm2_with= and =dot2_with= take =ReduceOptions=.
+=share= 0 runs the serial kernel, which is the default.
+=share= 1 gives each worker lanes of the 16-lane topology and keeps those bits.
+=share= 2 gives each worker a contiguous block.
+Merging blocks can change the low bits.
+=proof= 1 uses Knuth's two-sum inside a block and on the serial dot.
+=proof= 2 runs the dominating dot on the calling thread.
+=merge= 1 merges blocks in a pairwise tree.
+=workers= 0 uses the pool.
+A tile list stays inside that worker count, in index order.
+=parallel_from= defaults to 16384.
+A shorter vector stays on the caller.
+=block_elems= 0 splits the vector evenly.
+A nonzero block length still uses only the requested workers.
+=lane_split= 0 keeps lane workers on SIMD groups.
+An 8-lane span stays one group when AVX-512F is present.
+Without AVX-512F that span is two AVX2 groups.
+=lane_split= 1 runs the requested count, up to 16.
+=prefetch= 0 to 3 is T0, T1, T2, and non-temporal.
+=prefetch_bytes= starts at zero.
+=twosum_prefix= is the aligned entries on Knuth's two-sum before a proved tail.
+The default is 256, and 2048 remains selectable.
+A later chunk that fails the proof returns to Knuth's two-sum.
+=ReduceNormTail::TwoStep= loads two 16-element AVX-512 norm steps in one turn.
+=ReduceNormTail::OneStep= loads one step.
+The two-step tail is the default.
+On AVX-512, =dot2= uses one product step on a proved tail.
+The sign test is one or of the product sign bits.
+A negative lane or a negative product uses the mixed-sign bound.
+A chunk that fails that proof returns to Knuth's two-sum.
+=ReduceProof::Knuth= still selects that two-sum tail.
+The default proof uses the proved tail and honors a non-default prefix.
+The dominating dot uses that proved tail and honors the prefix.
+Knuth's two-sum tail does not use the prefix.
+Fortran =blue_norm2_tuned= and =dot2_tuned= take these choices.
+Python =blue_norm2_tuned= and =dot2_tuned= take the same choices.
+C++ =ReduceTune= carries them into =blue_norm2_tuned= and =dot2_tuned=.
+An omitted argument keeps the default of =blue_norm2= or =dot2=.
+The default AVX-512 dominating dot uses the repaired product step.
+That step keeps the fused residual and the dropped part of the product.
+=dot2_tuned_floor= takes a product-floor code in each language binding.
+Code 0 is the magnitude minimum, 1 the mask, and 2 the rescan.
+Code 3 is the repaired step, 4 the dropped-product mask, and 5 the xored bits.
+Any other code, and an omitted code, selects the repaired step.
+Lane and block shares stay on Knuth's two-sum and do not read that code.

@@ -5,11 +5,9 @@
 //! intervals, and a zero-dependency exact dyadic-rational oracle for auditing
 //! floating-point reductions to infinite precision.
 
-#[cfg(not(feature = "std"))]
-use alloc::{vec, vec::Vec};
-
 use crate::eft::unit_roundoff;
 use crate::environment::in_default;
+use core::mem::MaybeUninit;
 
 /// Higham's \(\gamma_n = \frac{n u}{1 - n u}\) for \(n u < 1\), else `f64::INFINITY`.
 #[inline]
@@ -921,121 +919,71 @@ impl core::ops::Mul for Interval {
 // Zero-dependency exact dyadic-rational oracle for infinite-precision audits
 // ============================================================================
 
-/// Unsigned big integer (base \(2^{64}\) little-endian limbs) for exact
-/// IEEE-754 dyadic-rational oracle audits without external C libraries.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct BigUInt {
-    limbs: Vec<u64>,
-}
+/// Limbs of a sum of products. Bit 0 stands for the square of the least subnormal number, a
+/// product of the largest numbers ends below bit 4196, and 92 bits are left for the carries.
+const EXACT_LIMBS: usize = 67;
+const EXACT_EXP: i32 = 2 * -1074;
 
-impl BigUInt {
-    fn zero() -> Self {
-        Self { limbs: Vec::new() }
-    }
-
-    fn from_u128(v: u128) -> Self {
-        if v == 0 {
-            return Self::zero();
+/// The exact sum of `terms`, which are `(-1)^neg * magnitude * 2^exp`, rounded once. The
+/// magnitudes have at most 106 bits.
+#[inline(never)]
+fn sum_dyadic_terms(terms: impl Iterator<Item = (bool, u128, i32)>) -> f64 {
+    // One sum for each sign. Terms that cancel would carry through all limbs of a single one.
+    let mut sums = [[MaybeUninit::<u64>::uninit(); EXACT_LIMBS]; 2];
+    // Both sums have their limbs from `low` to before `high`, and a few terms need only a few.
+    let (mut low, mut high) = (0, 0);
+    for (neg, magnitude, exp) in terms {
+        if magnitude == 0 {
+            continue;
         }
-        let lo = v as u64;
-        let hi = (v >> 64) as u64;
-        if hi == 0 {
-            Self { limbs: vec![lo] }
-        } else {
-            Self {
-                limbs: vec![lo, hi],
+        let shift = (exp - EXACT_EXP) as usize;
+        let (first, bit) = (shift / 64, shift % 64);
+        let end = EXACT_LIMBS.min(first + 3);
+        if low == high {
+            (low, high) = (first, first);
+        }
+        if first < low || end > high {
+            for sum in &mut sums {
+                sum[first.min(low)..low].fill(MaybeUninit::new(0));
+                sum[high..end.max(high)].fill(MaybeUninit::new(0));
             }
+            (low, high) = (low.min(first), high.max(end));
         }
-    }
-
-    fn trim(&mut self) {
-        while self.limbs.last() == Some(&0) {
-            self.limbs.pop();
+        let (wide, top) = (magnitude << bit, magnitude >> 1 >> (127 - bit));
+        let mut carry = false;
+        for (at, part) in (first..end).zip([wide as u64, (wide >> 64) as u64, top as u64]) {
+            // Safety: `at` is from `low` to before `high`.
+            let limb = unsafe { sums[usize::from(neg)][at].assume_init_mut() };
+            let (sum, one) = limb.overflowing_add(part);
+            let (sum, two) = sum.overflowing_add(u64::from(carry));
+            (*limb, carry) = (sum, one | two);
         }
-    }
-
-    fn is_zero(&self) -> bool {
-        self.limbs.is_empty()
-    }
-
-    fn shl(&self, bits: usize) -> Self {
-        if self.is_zero() || bits == 0 {
-            return self.clone();
-        }
-        let word_shift = bits / 64;
-        let bit_shift = bits % 64;
-        let mut out = vec![0u64; word_shift + self.limbs.len() + 1];
-        if bit_shift == 0 {
-            out[word_shift..word_shift + self.limbs.len()].copy_from_slice(&self.limbs);
-        } else {
-            let mut carry = 0u64;
-            for (i, &w) in self.limbs.iter().enumerate() {
-                out[word_shift + i] = (w << bit_shift) | carry;
-                carry = w >> (64 - bit_shift);
+        let mut at = end;
+        while carry {
+            if at == high {
+                sums.iter_mut()
+                    .for_each(|sum| sum[at] = MaybeUninit::new(0));
+                high += 1;
             }
-            out[word_shift + self.limbs.len()] = carry;
+            // Safety: as above.
+            let limb = unsafe { sums[usize::from(neg)][at].assume_init_mut() };
+            (*limb, carry) = limb.overflowing_add(1);
+            at += 1;
         }
-        let mut res = Self { limbs: out };
-        res.trim();
-        res
     }
-
-    fn cmp_mag(&self, other: &Self) -> core::cmp::Ordering {
-        if self.limbs.len() != other.limbs.len() {
-            return self.limbs.len().cmp(&other.limbs.len());
-        }
-        for (&a, &b) in self.limbs.iter().rev().zip(other.limbs.iter().rev()) {
-            if a != b {
-                return a.cmp(&b);
-            }
-        }
-        core::cmp::Ordering::Equal
+    // Safety: as above.
+    let [plus, minus] = sums
+        .each_mut()
+        .map(|sum| unsafe { &mut *(&raw mut sum[low..high] as *mut [u64]) });
+    let neg = plus.iter().rev().lt(minus.iter().rev());
+    let (large, small) = if neg { (minus, plus) } else { (plus, minus) };
+    let mut borrow = false;
+    for (limb, part) in large.iter_mut().zip(small) {
+        let (rest, one) = limb.overflowing_sub(*part);
+        let (rest, two) = rest.overflowing_sub(u64::from(borrow));
+        (*limb, borrow) = (rest, one | two);
     }
-
-    fn add(&self, other: &Self) -> Self {
-        let len = self.limbs.len().max(other.limbs.len());
-        let mut out = Vec::with_capacity(len + 1);
-        let mut carry = 0u128;
-        for i in 0..len {
-            let a = self.limbs.get(i).copied().unwrap_or(0) as u128;
-            let b = other.limbs.get(i).copied().unwrap_or(0) as u128;
-            let s = a + b + carry;
-            out.push(s as u64);
-            carry = s >> 64;
-        }
-        if carry != 0 {
-            out.push(carry as u64);
-        }
-        let mut res = Self { limbs: out };
-        res.trim();
-        res
-    }
-
-    /// Requires `self >= other`.
-    fn sub(&self, other: &Self) -> Self {
-        let mut out = Vec::with_capacity(self.limbs.len());
-        let mut borrow = 0i128;
-        for (i, &limb) in self.limbs.iter().enumerate() {
-            let a = limb as i128;
-            let b = other.limbs.get(i).copied().unwrap_or(0) as i128;
-            let diff = a - b - borrow;
-            if diff < 0 {
-                out.push((diff + (1i128 << 64)) as u64);
-                borrow = 1;
-            } else {
-                out.push(diff as u64);
-                borrow = 0;
-            }
-        }
-        let mut res = Self { limbs: out };
-        res.trim();
-        res
-    }
-
-    /// Round the exact magnitude with its binary exponent.
-    fn to_f64_with_exp(&self, exp2: i32, neg: bool) -> f64 {
-        round_dyadic_limbs(&self.limbs, exp2, neg)
-    }
+    round_dyadic_limbs(large, EXACT_EXP + 64 * low as i32, neg)
 }
 
 /// Round a little-endian unsigned magnitude times a power of two, then apply the sign.
@@ -1146,28 +1094,24 @@ pub(crate) fn decode_f64(x: f64) -> (bool, u64, i32) {
 ///
 /// Serves as a portable, zero-dependency reference oracle equivalent to
 /// infinite-precision MPFR for auditing compensated summation kernels. It adds
-/// big integers on the heap. [`repro_sum`](crate::repro_sum) rounds the same
-/// sum once from an accumulator on the stack and is the one to call at run time.
+/// one value at a time. [`repro_sum`](crate::repro_sum) rounds the same sum
+/// once from vectors and is the one to call at run time.
+// Not inline: the compiler moved a sum out of a loop of the caller, and so in
+// front of the check of the environment.
+#[inline(never)]
 pub fn exact_sum_f64(values: &[f64]) -> f64 {
     in_default(|| {
-        let mut terms: Vec<(bool, u128, i32)> = Vec::with_capacity(values.len());
-        let mut min_exp = i32::MAX;
-        for &x in values {
-            if !x.is_finite() {
-                // Finite numbers do not change an infinity, but their sum can overflow.
-                return values.iter().copied().filter(|x| !x.is_finite()).sum();
-            }
-            let (neg, m, e) = decode_f64(x);
-            if m == 0 {
-                continue;
-            }
-            min_exp = min_exp.min(e);
-            terms.push((neg, u128::from(m), e));
+        if values.iter().any(|x| !x.is_finite()) {
+            // Finite numbers do not change an infinity, but their sum can overflow.
+            return values.iter().copied().filter(|x| !x.is_finite()).sum();
         }
-        if terms.is_empty() {
+        if values.is_empty() {
             return 0.0;
         }
-        sum_dyadic_terms(&terms, min_exp)
+        sum_dyadic_terms(values.iter().map(|&x| {
+            let (neg, m, e) = decode_f64(x);
+            (neg, u128::from(m), e)
+        }))
     })
 }
 
@@ -1176,49 +1120,23 @@ pub fn exact_sum_f64(values: &[f64]) -> f64 {
 ///
 /// A reference like [`exact_sum_f64`]. [`repro_dot`](crate::repro_dot) is the
 /// one to call at run time.
+// Not inline, like `exact_sum_f64`.
+#[inline(never)]
 pub fn exact_dot_f64(x: &[f64], y: &[f64]) -> f64 {
     in_default(|| {
         assert_eq!(x.len(), y.len());
-        let mut terms: Vec<(bool, u128, i32)> = Vec::with_capacity(x.len());
-        let mut min_exp = i32::MAX;
-        for (&a, &b) in x.iter().zip(y.iter()) {
-            if !a.is_finite() || !b.is_finite() {
-                return f64::NAN;
-            }
-            let (na, ma, ea) = decode_f64(a);
-            let (nb, mb, eb) = decode_f64(b);
-            let product = u128::from(ma) * u128::from(mb);
-            if product == 0 {
-                continue;
-            }
-            let e = ea + eb;
-            min_exp = min_exp.min(e);
-            terms.push((na ^ nb, product, e));
+        if x.iter().chain(y).any(|x| !x.is_finite()) {
+            return f64::NAN;
         }
-        if terms.is_empty() {
+        if x.is_empty() {
             return 0.0;
         }
-        sum_dyadic_terms(&terms, min_exp)
+        sum_dyadic_terms(x.iter().zip(y).map(|(&a, &b)| {
+            let (na, ma, ea) = decode_f64(a);
+            let (nb, mb, eb) = decode_f64(b);
+            (na ^ nb, u128::from(ma) * u128::from(mb), ea + eb)
+        }))
     })
-}
-
-fn sum_dyadic_terms(terms: &[(bool, u128, i32)], min_exp: i32) -> f64 {
-    let mut pos = BigUInt::zero();
-    let mut neg = BigUInt::zero();
-    for &(is_neg, m, e) in terms {
-        let shift = (e - min_exp) as usize;
-        let v = BigUInt::from_u128(m).shl(shift);
-        if is_neg {
-            neg = neg.add(&v);
-        } else {
-            pos = pos.add(&v);
-        }
-    }
-    match pos.cmp_mag(&neg) {
-        core::cmp::Ordering::Equal => 0.0,
-        core::cmp::Ordering::Greater => pos.sub(&neg).to_f64_with_exp(min_exp, false),
-        core::cmp::Ordering::Less => neg.sub(&pos).to_f64_with_exp(min_exp, true),
-    }
 }
 
 #[cfg(test)]
@@ -1230,6 +1148,37 @@ mod tests {
     fn exact_oracle_handles_extreme_cancellation() {
         let v = [1.0e100, 1.0e50, 1.0, 1.0e-50, -1.0e100, -1.0e50, -1.0];
         assert_eq!(exact_sum_f64(&v), 1.0e-50);
+    }
+
+    #[test]
+    fn the_oracle_has_the_bits_of_the_vector_accumulators() {
+        let ends = [f64::MAX, f64::from_bits(1), f64::MIN_POSITIVE, 0.0, 1.0];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut entry = |i: usize| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            let sign = (state >> 63) << 63;
+            let x = match i % 7 {
+                0 => ends[(state >> 40) as usize % ends.len()],
+                // Any exponent, or one near zero so that terms cancel.
+                1 => f64::from_bits(state >> 2),
+                _ => f64::from_bits(state >> 12 | 0x3ff0_0000_0000_0000),
+            };
+            f64::from_bits(x.to_bits() | sign)
+        };
+        // A few terms reach a few limbs, so their places decide which ones are set.
+        for n in (1..200).chain((0..4000).map(|i| 1 + i % 16)) {
+            let mut x: alloc::vec::Vec<f64> = (0..n).map(&mut entry).collect();
+            let mut y: alloc::vec::Vec<f64> = (0..n).map(&mut entry).collect();
+            for cancels in [false, true] {
+                let (sum, dot) = (exact_sum_f64(&x), exact_dot_f64(&x, &y));
+                // The two agree but for the sign of a zero, which has none in an exact sum.
+                assert_eq!(sum, crate::repro_sum(&x), "sum of {n}, {cancels}");
+                assert_eq!(dot, crate::repro_dot(&x, &y), "dot of {n}, {cancels}");
+                x.extend((1..n).map(|i| -x[i]).collect::<alloc::vec::Vec<f64>>());
+                y.extend_from_within(1..);
+                y.truncate(x.len());
+            }
+        }
     }
 
     #[test]

@@ -453,7 +453,7 @@ pub fn norm2(values: &[Binary128], opts: Binary128Opts) -> Binary128 {
     reduce::norm2(values, opts)
 }
 
-pub use blas::{gemm, gemv};
+pub use blas::{gemm, gemm_ozaki2, gemv};
 pub use elem::{
     Binary128Error, add_slice, div_slice, fma_slice, mul_slice, selected_tier, sqrt_slice,
     sub_slice,

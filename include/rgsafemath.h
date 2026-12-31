@@ -66,6 +66,9 @@ double rgsafemath_sum2_value(rgsafemath_sum2_t acc);
 /* Vector compensated sums and dot products (runtime AVX-512 / AVX2 / NEON) */
 double rgsafemath_sum2(const double *values, size_t n);
 double rgsafemath_sum2_seq(const double *values, size_t n);
+/* Mean, the sum2 pair divided once. mean2_by takes the divisor. An empty mean is NaN. */
+double rgsafemath_mean2(const double *values, size_t n);
+double rgsafemath_mean2_by(const double *values, size_t n, double count);
 double rgsafemath_sum_k(const double *values, size_t n, size_t k);
 
 double rgsafemath_dot2(const double *x, const double *y, size_t n);
@@ -88,12 +91,12 @@ enum {
     RGSAFEMATH_ORDERED_INCOMPLETE = 5, RGSAFEMATH_ORDERED_BUFFER = 6,
     RGSAFEMATH_ORDERED_WIRE = 7
 };
-rgsafemath_ordered_t *rgsafemath_ordered_new(uint64_t stream, uint64_t length, uint8_t operation);
+rgsafemath_ordered_t *rgsafemath_ordered_new(uint64_t stream, uint64_t len, uint8_t operation);
 void rgsafemath_ordered_free(rgsafemath_ordered_t *state);
-int32_t rgsafemath_ordered_push_bits(rgsafemath_ordered_t *state, uint64_t index, uint64_t bits);
-int32_t rgsafemath_ordered_push_span_bits(rgsafemath_ordered_t *state, uint64_t start, const uint64_t *bits, size_t n);
+int32_t rgsafemath_ordered_push_bits(rgsafemath_ordered_t *state, uint64_t index, uint64_t value_bits);
+int32_t rgsafemath_ordered_push_span_bits(rgsafemath_ordered_t *state, uint64_t start, const uint64_t *data, size_t n);
 int32_t rgsafemath_ordered_merge(rgsafemath_ordered_t *state, const rgsafemath_ordered_t *other);
-int32_t rgsafemath_ordered_finish_bits(const rgsafemath_ordered_t *state, uint64_t *bits);
+int32_t rgsafemath_ordered_finish_bits(const rgsafemath_ordered_t *state, uint64_t *out);
 size_t rgsafemath_ordered_wire_size(const rgsafemath_ordered_t *state);
 int32_t rgsafemath_ordered_write_wire(const rgsafemath_ordered_t *state, uint8_t *out, size_t n);
 rgsafemath_ordered_t *rgsafemath_ordered_from_wire(const uint8_t *data, size_t n);
@@ -269,6 +272,9 @@ double rgsafemath_log10_certified(double x);
 double rgsafemath_exp_certified(double x);
 double rgsafemath_expm1_certified(double x);
 double rgsafemath_atan_certified(double x);
+double rgsafemath_asin_certified(double x);
+double rgsafemath_acos_certified(double x);
+double rgsafemath_atan2_certified(double y, double x);
 double rgsafemath_half_minus_atan_over_pi(double t);
 double rgsafemath_one_minus_sum(const double *probs, size_t n);
 
@@ -418,6 +424,9 @@ int32_t rgsafemath_tanh_slice(const double *xs, double *out, size_t n);
 
 /* Rank-invariant bit-exact reproducible superaccumulator (v0.3.0, 552 bytes, MPI-safe POD) */
 #define RGSAFEMATH_REPRO_LIMBS 67
+#define RGSAFEMATH_REPRO_ACC_WIRE_BYTES 552
+#define RGSAFEMATH_TRIPLE_LIMBS 100
+#define RGSAFEMATH_EXACT_TRIPLE_ACC_WIRE_BYTES 816
 
 typedef struct rgsafemath_repro_acc {
     int64_t bins[RGSAFEMATH_REPRO_LIMBS];
@@ -426,12 +435,35 @@ typedef struct rgsafemath_repro_acc {
     uint64_t nan_bits;
 } rgsafemath_repro_acc_t;
 
+typedef struct rgsafemath_exact_triple_acc {
+    uint64_t words[RGSAFEMATH_TRIPLE_LIMBS];
+    uint32_t flags;
+    uint32_t reserved;
+    uint64_t nan_bits;
+} rgsafemath_exact_triple_acc_t;
+
 rgsafemath_repro_acc_t rgsafemath_repro_acc_init(void);
 void rgsafemath_repro_acc_add(rgsafemath_repro_acc_t *acc, double x);
 void rgsafemath_repro_acc_add_slice(rgsafemath_repro_acc_t *acc, const double *xs, size_t n);
 void rgsafemath_repro_acc_add_prod(rgsafemath_repro_acc_t *acc, double a, double b);
+void rgsafemath_repro_acc_add_prod3(rgsafemath_repro_acc_t *acc, double a, double b, double c);
 void rgsafemath_repro_acc_merge(rgsafemath_repro_acc_t *dst, const rgsafemath_repro_acc_t *other);
 double rgsafemath_repro_acc_finalize(const rgsafemath_repro_acc_t *acc);
+int32_t rgsafemath_repro_acc_to_bytes(const rgsafemath_repro_acc_t *acc, uint8_t *out);
+int32_t rgsafemath_repro_acc_from_bytes(const uint8_t *bytes, rgsafemath_repro_acc_t *out);
+rgsafemath_exact_triple_acc_t rgsafemath_exact_triple_acc_init(void);
+void rgsafemath_exact_triple_acc_add(rgsafemath_exact_triple_acc_t *acc, double x);
+void rgsafemath_exact_triple_acc_add_prod(rgsafemath_exact_triple_acc_t *acc, double a, double b);
+void rgsafemath_exact_triple_acc_add_prod3(
+    rgsafemath_exact_triple_acc_t *acc, double a, double b, double c);
+void rgsafemath_exact_triple_acc_merge(
+    rgsafemath_exact_triple_acc_t *dst, const rgsafemath_exact_triple_acc_t *other);
+double rgsafemath_exact_triple_acc_finalize(const rgsafemath_exact_triple_acc_t *acc);
+int32_t rgsafemath_exact_triple_acc_to_bytes(
+    const rgsafemath_exact_triple_acc_t *acc, uint8_t *out);
+int32_t rgsafemath_exact_triple_acc_from_bytes(
+    const uint8_t *bytes, rgsafemath_exact_triple_acc_t *out);
+double rgsafemath_exact_dot3(const double *a, const double *b, const double *c, size_t n);
 double rgsafemath_repro_sum(const double *xs, size_t n);
 double rgsafemath_repro_dot(const double *x, const double *y, size_t n);
 /* out[j] is rgsafemath_repro_sum of column j of a matrix that is stored row by row. */
@@ -487,6 +519,76 @@ int32_t rgsafemath_gemm_bf16(
 
 /* Kahan Mindless.pdf & SIAM SISC/SIMAX Numerical Safety Primitives */
 double rgsafemath_blue_norm2(const double *x, size_t n);
+/* Certified norm under a chosen schedule.
+ * share 0 is serial, 1 is lanes, and 2 is blocks.
+ * proof 1 uses Knuth's two-sum inside a block.
+ * On the serial dot, proof 1 keeps the previous two-sum tail.
+ * proof 2 runs the dominating dot on the calling thread.
+ * That dot uses the proved tail.
+ * merge 1 merges blocks in a pairwise tree.
+ * workers 0 uses the pool.
+ * Lane workers stay on 8-lane groups for one or two workers, and on
+ * 4-lane groups after that. At most four lane workers run.
+ * prefetch 0 to 3 is T0, T1, T2, and non-temporal.
+ * A block prefetch warms each cache line of the L1 lead-in.
+ * Serial and lanes keep the bits of rgsafemath_blue_norm2. */
+double rgsafemath_blue_norm2_with(const double *x, size_t n, uint32_t share, uint32_t proof,
+                                  uint32_t merge, uint32_t workers, size_t parallel_from,
+                                  size_t block_elems, uint32_t prefetch_bytes, uint32_t prefetch);
+/* Certified dot under the schedule codes of rgsafemath_blue_norm2_with.
+ * Serial and lanes keep the bits of rgsafemath_dot2. */
+double rgsafemath_dot2_with(const double *x, const double *y, size_t n, uint32_t share,
+                            uint32_t proof, uint32_t merge, uint32_t workers,
+                            size_t parallel_from, size_t block_elems, uint32_t prefetch_bytes,
+                            uint32_t prefetch);
+/* Certified norm under the codes of rgsafemath_blue_norm2_with and a lane split.
+ * lane_split 0 keeps the SIMD groups.
+ * lane_split 1 runs the requested lane workers, up to 16. */
+double rgsafemath_blue_norm2_split(const double *x, size_t n, uint32_t share, uint32_t proof,
+                                   uint32_t merge, uint32_t workers, size_t parallel_from,
+                                   size_t block_elems, uint32_t prefetch_bytes, uint32_t prefetch,
+                                   uint32_t lane_split);
+/* Certified dot under the codes of rgsafemath_blue_norm2_split. */
+double rgsafemath_dot2_split(const double *x, const double *y, size_t n, uint32_t share,
+                             uint32_t proof, uint32_t merge, uint32_t workers,
+                             size_t parallel_from, size_t block_elems, uint32_t prefetch_bytes,
+                             uint32_t prefetch, uint32_t lane_split);
+/* Certified norm under the codes of rgsafemath_blue_norm2_split.
+ * twosum_prefix is the aligned entries on Knuth's two-sum before a proved tail.
+ * The default is 256, and 2048 selects the earlier prefix.
+ * norm_tail 0 loads one 16-element AVX-512 step per turn.
+ * Any other norm_tail loads two steps per turn, which is the default.
+ * Serial and lanes keep the bits of rgsafemath_blue_norm2. */
+double rgsafemath_blue_norm2_tuned(const double *x, size_t n, uint32_t share, uint32_t proof,
+                                   uint32_t merge, uint32_t workers, size_t parallel_from,
+                                   size_t block_elems, uint32_t prefetch_bytes, uint32_t prefetch,
+                                   uint32_t lane_split, size_t twosum_prefix, uint32_t norm_tail);
+/* Certified dot under the codes of rgsafemath_blue_norm2_tuned.
+ * The default proof uses the proved tail.
+ * A non-default twosum_prefix on that proof is honored.
+ * proof 1 keeps the previous two-sum tail on the serial dot.
+ * proof 2 runs the dominating dot on the calling thread.
+ * That dot uses the proved tail and honors twosum_prefix. */
+double rgsafemath_dot2_tuned(const double *x, const double *y, size_t n, uint32_t share,
+                             uint32_t proof, uint32_t merge, uint32_t workers,
+                             size_t parallel_from, size_t block_elems, uint32_t prefetch_bytes,
+                             uint32_t prefetch, uint32_t lane_split, size_t twosum_prefix,
+                             uint32_t norm_tail);
+/* Certified dot under the codes of rgsafemath_dot2_tuned and a product floor.
+ * product_floor 0 is the decremented-magnitude minimum.
+ * 1 compares the product and the two factors.
+ * 2 keeps a raw minimum and scans when that minimum is zero.
+ * 3 is the repaired product step.
+ * 4 records a lane whose sum did not keep the product.
+ * 5 xors the magnitude bits of the lane step and the product.
+ * Any other code selects the repaired step.
+ * rgsafemath_dot2_tuned is unchanged.
+ * Lane and block shares stay on Knuth's two-sum. */
+double rgsafemath_dot2_tuned_floor(
+    const double *x, const double *y, size_t n, uint32_t share, uint32_t proof, uint32_t merge,
+    uint32_t workers, size_t parallel_from, size_t block_elems, uint32_t prefetch_bytes,
+    uint32_t prefetch, uint32_t lane_split, size_t twosum_prefix, uint32_t norm_tail,
+    uint32_t product_floor);
 /* One pass of both certified norms and dot2. The three results keep those bits.
  * The parallel form merges chunks and can change the bits. */
 int32_t rgsafemath_fused_norm_dot(
@@ -504,6 +606,13 @@ int32_t rgsafemath_blue_norm2_rows(
  * `x` and `y` may alias. `out` must not overlap either input. */
 int32_t rgsafemath_dot2_rows(
     const double *x, const double *y, size_t rows, size_t cols, double *out);
+/* One result per row, or `rows * cols` for log_softmax. `out` must not overlap `data`. */
+int32_t rgsafemath_sum2_rows(const double *data, size_t rows, size_t cols, double *out);
+int32_t rgsafemath_mean2_rows(const double *data, size_t rows, size_t cols, double *out);
+int32_t rgsafemath_log_sum_exp_rows(const double *data, size_t rows, size_t cols, double *out);
+int32_t rgsafemath_log_softmax_rows(const double *data, size_t rows, size_t cols, double *out);
+int32_t rgsafemath_repro_dot_rows(
+    const double *x, const double *y, size_t rows, size_t cols, double *out);
 double rgsafemath_angle_rad(const double *x, const double *y, size_t n);
 /* Optional angle from plain norms. `rgsafemath_angle_rad` stays the certified default. */
 double rgsafemath_angle_rad_plain(const double *x, const double *y, size_t n);
@@ -520,6 +629,13 @@ int32_t rgsafemath_acute_angle_rad_with_norms(
 int32_t rgsafemath_subspace_angles_rad(
     const double *q_a, const double *q_b, size_t m, size_t pa, size_t pb, double *out_angles);
 double rgsafemath_log1mexp(double a);
+/* 1 / (1 + exp(-x)) and its logarithm, with their relative precision in both tails. */
+double rgsafemath_sigmoid_certified(double x);
+double rgsafemath_log_sigmoid_certified(double x);
+/* Slices with the bits of the scalar functions. `out` may be the input. */
+int32_t rgsafemath_log1mexp_slice(const double *a, double *out, size_t n);
+int32_t rgsafemath_sigmoid_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_log_sigmoid_slice(const double *xs, double *out, size_t n);
 double rgsafemath_log_sinh_positive(double x);
 double rgsafemath_asinc_certified(double x);
 double rgsafemath_asinc_deriv_certified(double x);
@@ -571,6 +687,11 @@ int32_t rgsafemath_sym_gev_subset_refine_cm(
     size_t n, size_t m, size_t max_iters, double tol,
     double *out_weyl_bounds, double *out_kato_bounds,
     double *out_max_rel_res, size_t *out_iters);
+int32_t rgsafemath_sym_gev_subset_refine_compact_wy_cm(
+    const double *a, const double *b, double *x, double *lambda,
+    size_t n, size_t m, size_t max_iters, double tol,
+    double *out_weyl_bounds, double *out_kato_bounds,
+    double *out_max_rel_res, size_t *out_iters);
 /* B = blkdiag(S11, S11), n = 2 * nb. l11_cm is column-major L of D_s S11 D_s. */
 int32_t rgsafemath_sym_gev_subset_refine_block2_cm(
     const double *a, const double *s11, const double *l11_cm, const double *d_scale,
@@ -600,6 +721,19 @@ typedef struct rgsafemath_spd_factor rgsafemath_spd_factor;
 int32_t rgsafemath_spd_factor_new(
     const double *a, size_t n, int32_t order, const double *shifts, size_t n_shifts,
     rgsafemath_spd_factor **out, size_t *out_column, double *out_value);
+
+typedef struct {
+    size_t blocks_total;
+    size_t blocks_ozaki;
+    size_t blocks_upgraded;
+    size_t moduli_min;
+    size_t moduli_max;
+} rgsafemath_ozaki_cholesky_stats_t;
+
+int32_t rgsafemath_spd_factor_new_ozaki_adaptive(
+    const double *a, size_t n, int32_t order, double shift, double target_rel_tol,
+    size_t block_size, rgsafemath_spd_factor **out, rgsafemath_ozaki_cholesky_stats_t *out_stats,
+    size_t *out_column, double *out_value);
 void rgsafemath_spd_factor_free(rgsafemath_spd_factor *factor);
 size_t rgsafemath_spd_factor_dim(const rgsafemath_spd_factor *factor);
 double rgsafemath_spd_factor_shift(const rgsafemath_spd_factor *factor);
@@ -818,6 +952,8 @@ int32_t rgsafemath_binary128_gemv(const rgsafemath_binary128_t *a, size_t m, siz
  * C is overwritten. A null opts pointer is the default. */
 int32_t rgsafemath_binary128_gemm(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b,
     rgsafemath_binary128_t *c, size_t m, size_t n, size_t k, const rgsafemath_binary128_opts_t *opts);
+int32_t rgsafemath_binary128_gemm_ozaki2(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b,
+    rgsafemath_binary128_t *c, size_t m, size_t n, size_t k, const rgsafemath_binary128_opts_t *opts);
 uint32_t rgsafemath_binary128_selected_tier(uint32_t requested);
 int32_t rgsafemath_binary128_from_f64(double x, rgsafemath_binary128_t *out);
 int32_t rgsafemath_binary128_to_f64(const rgsafemath_binary128_t *x, double *out);
@@ -903,6 +1039,144 @@ int32_t rgsafemath_fma_residual_bound_cm(size_t m, size_t k, size_t n, const dou
 int32_t rgsafemath_inverse_residual_bound(size_t n, const double *a, const double *z,
     double *out_r_inf, double *out_z_inf, double *out_inv_error);
 
+typedef struct {
+    uint64_t count;
+    double w_sum;
+    double w_sum2;
+    double mean;
+    double m2;
+} rgsafemath_weighted_welford_t;
+
+typedef struct {
+    size_t block_size;
+    size_t n_blocks;
+    double mean;
+    double variance;
+    double se;
+    double se_uncertainty;
+} rgsafemath_blocking_level_t;
+
+typedef struct {
+    size_t burn_in;
+    size_t n_eff;
+    double mean;
+    double variance;
+    double se;
+} rgsafemath_equilibration_t;
+
+int32_t rgsafemath_weighted_welford_stats(const double *xs, const double *ws, size_t n,
+    rgsafemath_weighted_welford_t *out);
+int32_t rgsafemath_weighted_chan_merge(const rgsafemath_weighted_welford_t *a,
+    const rgsafemath_weighted_welford_t *b, rgsafemath_weighted_welford_t *out);
+int32_t rgsafemath_flyvbjerg_petersen_blocking(const double *xs, size_t n,
+    rgsafemath_blocking_level_t *out_levels, size_t cap, size_t *out_len);
+int32_t rgsafemath_flyvbjerg_petersen_weighted_blocking(const double *xs, const double *ws,
+    size_t n, rgsafemath_blocking_level_t *out_levels, size_t cap, size_t *out_len);
+int32_t rgsafemath_flyvbjerg_petersen_certified_se(const double *xs, size_t n,
+    rgsafemath_blocking_level_t *out);
+int32_t rgsafemath_suffix_scatter_equilibration(const double *xs, size_t n,
+    rgsafemath_equilibration_t *out);
+int32_t rgsafemath_mser_equilibration(const double *xs, size_t n, size_t max_discard,
+    rgsafemath_equilibration_t *out);
+int32_t rgsafemath_l1_distance_certified(const double *x, const double *y, size_t n, double *out);
+int32_t rgsafemath_lp_norm_certified(const double *x, size_t n, double p, double *out);
+int32_t rgsafemath_lp_distance_certified(const double *x, const double *y, size_t n, double p,
+    double *out);
+
+typedef struct {
+    uint64_t count;
+    double mean_x;
+    double mean_y;
+    double m2_x;
+    double m2_y;
+    double c_xy;
+} rgsafemath_pebay_cov_t;
+
+double rgsafemath_entropy_bits_certified(const double *weights, size_t n, int32_t miller_madow);
+rgsafemath_pebay_cov_t rgsafemath_pebay_cov_init(void);
+void rgsafemath_pebay_cov_push(rgsafemath_pebay_cov_t *state, double x, double y);
+int32_t rgsafemath_pebay_cov_merge(const rgsafemath_pebay_cov_t *a,
+    const rgsafemath_pebay_cov_t *b, rgsafemath_pebay_cov_t *out);
+int32_t rgsafemath_pebay_cov_stats(const double *x, const double *y, size_t n,
+    rgsafemath_pebay_cov_t *out);
+double rgsafemath_pebay_cov_pearson_r(const rgsafemath_pebay_cov_t *state);
+double rgsafemath_lag1_autocorr_certified(const double *xs, size_t n);
+double rgsafemath_brier_score_certified(const double *probs, const double *outcomes, size_t n);
+double rgsafemath_log_loss_certified(const double *probs, const double *outcomes, size_t n,
+    double eps);
+
+typedef struct {
+    double signed_volume;
+    double volume;
+    double singular_values[3];
+    double condition_number;
+    uint32_t rank;
+    uint32_t reserved;
+} rgsafemath_cell_geometry_t;
+
+typedef struct {
+    double h[9];
+    double volume;
+    double singular_values[3];
+    double condition_number;
+    uint32_t rank;
+    uint32_t reserved;
+} rgsafemath_triclinic_cell_t;
+
+double rgsafemath_sin_deg_certified(double deg);
+double rgsafemath_cos_deg_certified(double deg);
+int32_t rgsafemath_sincos_deg_certified(double deg, double *s_out, double *c_out);
+int32_t rgsafemath_cell_geometry_certified(const double *h, double tol,
+    rgsafemath_cell_geometry_t *out);
+int32_t rgsafemath_triclinic_cell_certified(double a, double b, double c, double alpha_deg,
+    double beta_deg, double gamma_deg, rgsafemath_triclinic_cell_t *out);
+
+double rgsafemath_schur_rank1_residual_certified(double diag_orig, const double *c_row, size_t len);
+int32_t rgsafemath_schur_rank1_update_certified(
+    const double *diag_orig, const double *kernel_col, double *c_mat, double *d2,
+    size_t n, size_t stride, size_t step, size_t pivot, double *out_log_gain);
+int32_t rgsafemath_dpp_greedy_map_certified(
+    const double *kernel, size_t n, int32_t order, size_t max_select, double min_gain,
+    size_t *out_selected, double *out_gains, size_t *out_count, double *out_log_det);
+
+typedef struct {
+    double res_frob;
+    double res_spectral;
+    double orth_defect;
+    double effective_gap;
+    double sin_theta_frob;
+    double sin_theta_spectral;
+    uint32_t certified;
+    uint32_t reserved;
+} rgsafemath_cluster_subspace_bound_t;
+
+typedef struct {
+    double res_a_frob;
+    double res_b_frob;
+    double orth_u_frob;
+    double orth_v_frob;
+    double max_cs_norm_err;
+    double pair_angle_bound;
+    uint32_t certified;
+    uint32_t reserved;
+} rgsafemath_gsvd_cert_bound_t;
+
+double rgsafemath_erf_diff_certified(double a, double b);
+double rgsafemath_ewald_split_lambda_certified(double alpha, double beta, double r);
+int32_t rgsafemath_sym_matrix_exp_certified(
+    const double *a, size_t n, double *out_matrix, double *out_eigenvalues,
+    double *out_eig_bound, double *out_func_bound);
+int32_t rgsafemath_sym_matrix_sqrt_certified(
+    const double *a, size_t n, double *out_matrix, double *out_eigenvalues,
+    double *out_eig_bound, double *out_func_bound);
+int32_t rgsafemath_sym_gev_cluster_subspace_bound(
+    const double *a, const double *b, const double *x_cm, const double *lambda,
+    size_t n, size_t m, double external_gap, rgsafemath_cluster_subspace_bound_t *out);
+int32_t rgsafemath_gsvd_certified_bounds(
+    const double *a, const double *b, const double *u_mat, const double *v_mat,
+    const double *x_mat, const double *c, const double *s,
+    size_t m_a, size_t m_b, size_t n, size_t k, rgsafemath_gsvd_cert_bound_t *out);
+
 /* Subtraction-free dense GTH (I - L)(S - U), symmetric conductance LDL^T,
  * and compensated Dot2 column-major triangular solves.
  * Pass min_pivot = 0.0 for the default pivot floor (2^-960). */
@@ -923,6 +1197,42 @@ int32_t rgsafemath_gth_solve_cm(
 int32_t rgsafemath_gth_sym_solve_cm(
     const double *low, size_t p, size_t ld, const double *pivot,
     double *b, size_t nrhs, size_t ldb);
+
+/* General triplet M-matrix (N, u, v), opinion dynamics, certified interval GTH,
+ * HRA graph-Laplacian effective resistance, and certified Weiszfeld median. */
+int32_t rgsafemath_gth_triplet_solve(
+    const double *n_mat, const double *u, const double *v, const double *b,
+    size_t n, uint32_t trans, double *out_x);
+int32_t rgsafemath_gth_friedkin_johnsen_solve(
+    const double *w, const double *anchor, const double *s0,
+    size_t n, double *out_x);
+int32_t rgsafemath_gth_degroot_stationary(
+    const double *w, size_t n, double *out_pi);
+int32_t rgsafemath_gth_triplet_interval_certify(
+    const double *n_lo, const double *n_hi, const double *u,
+    const double *v_lo, const double *v_hi,
+    const double *rhs_lo, const double *rhs_hi, size_t n,
+    double *out_lo, double *out_hi, double *out_contraction, uint32_t *out_certified);
+int32_t rgsafemath_graph_laplacian_effective_resistance(
+    const double *conductances, size_t n, size_t s, size_t t, double *out_reff);
+int32_t rgsafemath_weiszfeld_geometric_median_certified(
+    const double *points, const double *weights, size_t n, size_t d,
+    size_t max_iters, double tol, double *out_median, double *out_objective,
+    double *out_subgrad_norm, double *out_step_norm, size_t *out_iters,
+    uint32_t *out_converged);
+
+/* OCP FP8 E4M3FN / IEEE FP8 E5M2 codecs and adaptive sliced Ozaki GEMM. */
+uint8_t rgsafemath_f64_to_fp8_e4m3(double x);
+double rgsafemath_fp8_e4m3_to_f64(uint8_t bits);
+uint8_t rgsafemath_f64_to_fp8_e5m2(double x);
+double rgsafemath_fp8_e5m2_to_f64(uint8_t bits);
+size_t rgsafemath_plan_ozaki_fp8_slices(double target_rel_tol, size_t k, int32_t e5m2);
+int32_t rgsafemath_ozaki_fp8_e4m3_gemm(
+    const double *a, const double *b, size_t m, size_t k, size_t n,
+    size_t slices, double *out_val, double *out_bound);
+int32_t rgsafemath_ozaki_fp8_e5m2_gemm(
+    const double *a, const double *b, size_t m, size_t k, size_t n,
+    size_t slices, double *out_val, double *out_bound);
 
 #ifdef __cplusplus
 }

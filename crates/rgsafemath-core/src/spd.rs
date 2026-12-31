@@ -42,8 +42,12 @@ use alloc::vec::Vec;
 use crate::eft::{Sum2, two_sum, unit_roundoff};
 use crate::elem::{ln_certified, pow2_normal};
 use crate::environment::in_default;
+use crate::ozaki::{
+    OZAKI_II_INT8_MODULI_20, OzakiMode, OzakiScalePolicy, ozaki2_gemm_adaptive, plan_ozaki2_moduli,
+};
+use crate::repro::ReproAcc;
 use crate::shared::for_rows;
-use crate::siam::sqrt_f64;
+use crate::siam::{frexp_exp, ldexp_f64, sqrt_f64};
 
 mod triangle;
 
@@ -934,5 +938,729 @@ fn all_finite(x: &[f64]) -> Result<(), SpdFactorError> {
     match x.iter().position(|v| !v.is_finite()) {
         Some(index) => Err(SpdFactorError::NonFinite { index }),
         None => Ok(()),
+    }
+}
+
+/// Diagnostics from [`SpdFactor::factor_ozaki_adaptive_with_stats`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OzakiCholeskyStats {
+    /// Total diagonal panels factored.
+    pub blocks_total: usize,
+    /// Trailing Schur updates completed with adaptive Ozaki Scheme II.
+    pub blocks_ozaki: usize,
+    /// Trailing Schur updates upgraded to tighter moduli or compensated `Dot2` after cancellation.
+    pub blocks_upgraded: usize,
+    /// Minimum Ozaki-II modulus count used across accepted Ozaki blocks (`0` if none).
+    pub moduli_min: usize,
+    /// Maximum Ozaki-II modulus count used across accepted Ozaki blocks (`0` if none).
+    pub moduli_max: usize,
+}
+
+impl SpdFactor {
+    /// Factors `A` of order `n` using blocked Cholesky with adaptive Ozaki Scheme II trailing
+    /// Schur updates.
+    ///
+    /// Pass `target_rel_tol <= 0.0` for full IEEE-754 binary64 accuracy (`2^-52`). When a
+    /// trailing Schur block experiences diagonal cancellation that threatens the target relative
+    /// error or pivot sign, its modulus plan is automatically tightened or upgraded to exact
+    /// compensated `Dot2`.
+    pub fn factor_ozaki_adaptive(
+        a: impl AsRef<[f64]>,
+        n: usize,
+        order: StorageOrder,
+        target_rel_tol: f64,
+    ) -> Result<Self, SpdFactorError> {
+        Self::factor_ozaki_adaptive_with_stats(a, n, order, 0.0, target_rel_tol, 0).map(|(f, _)| f)
+    }
+
+    /// Factors `A + shift I` using blocked Cholesky with adaptive Ozaki Scheme II trailing Schur
+    /// updates.
+    pub fn factor_ozaki_adaptive_with_shift(
+        a: impl AsRef<[f64]>,
+        n: usize,
+        order: StorageOrder,
+        shift: f64,
+        target_rel_tol: f64,
+    ) -> Result<Self, SpdFactorError> {
+        Self::factor_ozaki_adaptive_with_stats(a, n, order, shift, target_rel_tol, 0)
+            .map(|(f, _)| f)
+    }
+
+    /// Factors `A + shift I` using blocked Cholesky with adaptive Ozaki Scheme II trailing Schur
+    /// updates and returns block-level modulus/upgrade diagnostics.
+    ///
+    /// `block_size == 0` selects the default panel width (`64`). Matrices with `n <= block_size`
+    /// factor directly via compensated `Dot2` without Ozaki trailing blocks.
+    pub fn factor_ozaki_adaptive_with_stats(
+        a: impl AsRef<[f64]>,
+        n: usize,
+        order: StorageOrder,
+        shift: f64,
+        target_rel_tol: f64,
+        block_size: usize,
+    ) -> Result<(Self, OzakiCholeskyStats), SpdFactorError> {
+        let a_ref = a.as_ref();
+        let stored = Stored::new(a_ref, n, order)?;
+        if !shift.is_finite() || !target_rel_tol.is_finite() {
+            return Err(SpdFactorError::NonFinite { index: 0 });
+        }
+        let Some(packed_len) = packed_lower_len(n) else {
+            return Err(SpdFactorError::Shape);
+        };
+        if n == 0 {
+            return Ok((
+                Self {
+                    lower: Triangle::from_fn(0, |_, _| 0.0),
+                    shift,
+                    row_abs_sums: Vec::new(),
+                    norm: 0.0,
+                },
+                OzakiCholeskyStats::default(),
+            ));
+        }
+
+        let nb = if block_size == 0 { 64 } else { block_size };
+        if n <= nb {
+            let factor = Self::build(a_ref, n, order, shift)?;
+            return Ok((
+                factor,
+                OzakiCholeskyStats {
+                    blocks_total: 1,
+                    blocks_ozaki: 0,
+                    blocks_upgraded: 0,
+                    moduli_min: 0,
+                    moduli_max: 0,
+                },
+            ));
+        }
+
+        let full_tol = 2.0 * unit_roundoff();
+        let eff_tol = if target_rel_tol <= 0.0 {
+            full_tol
+        } else {
+            target_rel_tol.clamp(full_tol, 1e-4)
+        };
+
+        in_default(|| {
+            let mut work = vec![0.0_f64; packed_len];
+            for i in 0..n {
+                for j in 0..=i {
+                    let v = stored.at(i, j);
+                    work[packed_index(i, j)] = if i == j { v + shift } else { v };
+                }
+            }
+
+            let mut row_abs_sums = vec![0.0_f64; n];
+            for (i, row_sum) in row_abs_sums.iter_mut().enumerate() {
+                let mut sum = 0.0;
+                for j in 0..n {
+                    let v = if j <= i {
+                        work[packed_index(i, j)]
+                    } else {
+                        work[packed_index(j, i)]
+                    };
+                    sum += v.abs();
+                }
+                *row_sum = sum;
+            }
+            let norm = row_abs_sums.iter().copied().fold(0.0, f64::max);
+
+            let mut stats = OzakiCholeskyStats::default();
+            let mut k = 0;
+            while k < n {
+                let b = (n - k).min(nb);
+                let k_end = k + b;
+                let m = n - k_end;
+                stats.blocks_total += 1;
+
+                // 1. Compensated Dot2 diagonal panel factorization on `work[k..k_end, k..k_end]`.
+                for j in k..k_end {
+                    let mut sum = Sum2::from_value(work[packed_index(j, j)]);
+                    for t in k..j {
+                        let v = work[packed_index(j, t)];
+                        sum.add_prod(v, -v);
+                    }
+                    let pivot = sum.value();
+                    if !(pivot.is_finite() && pivot > 0.0) {
+                        return Err(SpdFactorError::Pivot {
+                            column: j,
+                            value: pivot,
+                        });
+                    }
+                    let diag = sqrt_f64(pivot);
+                    work[packed_index(j, j)] = diag;
+
+                    for i in (j + 1)..k_end {
+                        let mut off = Sum2::from_value(work[packed_index(i, j)]);
+                        for t in k..j {
+                            off.add_prod(work[packed_index(i, t)], -work[packed_index(j, t)]);
+                        }
+                        let val = off.value() / diag;
+                        if !val.is_finite() {
+                            return Err(SpdFactorError::NonFinite { index: i * n + j });
+                        }
+                        work[packed_index(i, j)] = val;
+                    }
+                }
+
+                if m == 0 {
+                    break;
+                }
+
+                // 2. Compensated Dot2 off-diagonal solve `L_21 L_11^T = A_21`.
+                let mut l21 = vec![0.0_f64; m * b];
+                let mut l21_t = vec![0.0_f64; b * m];
+                for r in 0..m {
+                    let row = k_end + r;
+                    for t in 0..b {
+                        let j = k + t;
+                        let mut sum = Sum2::from_value(work[packed_index(row, j)]);
+                        for s in 0..t {
+                            sum.add_prod(l21[r * b + s], -work[packed_index(j, k + s)]);
+                        }
+                        let val = sum.value() / work[packed_index(j, j)];
+                        if !val.is_finite() {
+                            return Err(SpdFactorError::NonFinite { index: row * n + j });
+                        }
+                        work[packed_index(row, j)] = val;
+                        l21[r * b + t] = val;
+                        l21_t[t * m + r] = val;
+                    }
+                }
+
+                // 3. Adaptive Ozaki Scheme II trailing Schur complement `A_22 -= L_21 L_21^T`.
+                let mut local_tol = eff_tol;
+                let mut upgraded = false;
+                let mut applied = false;
+                for _attempt in 0..2 {
+                    let plan = plan_ozaki2_moduli(local_tol, b, &OZAKI_II_INT8_MODULI_20);
+                    if !plan.feasible {
+                        break;
+                    }
+                    let g = ozaki2_gemm_adaptive(
+                        &l21,
+                        &l21_t,
+                        m,
+                        b,
+                        m,
+                        OzakiMode::Certified,
+                        OzakiScalePolicy::CauchySchwarzL2,
+                        plan,
+                    );
+                    let Some(bounds) = g.abs_bound.as_deref() else {
+                        break;
+                    };
+
+                    let mut needs_upgrade = false;
+                    let mut indeterminate_sign = false;
+                    let mut min_ratio = 1.0_f64;
+                    for r in 0..m {
+                        let before = work[packed_index(k_end + r, k_end + r)];
+                        let sub = g.value[r * m + r];
+                        let err = bounds[r * m + r];
+                        let after = before - sub;
+                        if !sub.is_finite() || !err.is_finite() {
+                            needs_upgrade = true;
+                            indeterminate_sign = true;
+                            break;
+                        }
+                        if after <= 0.0 && after + err > 0.0 {
+                            needs_upgrade = true;
+                            indeterminate_sign = true;
+                            break;
+                        }
+                        if after > 0.0 {
+                            if err > 8.0 * eff_tol * after {
+                                needs_upgrade = true;
+                            }
+                            if before > 0.0 {
+                                let ratio = (after / before).clamp(1e-8, 1.0);
+                                if ratio < min_ratio {
+                                    min_ratio = ratio;
+                                }
+                            }
+                        }
+                    }
+
+                    if !needs_upgrade {
+                        for i in 0..m {
+                            let row = k_end + i;
+                            for j in 0..=i {
+                                work[packed_index(row, k_end + j)] -= g.value[i * m + j];
+                            }
+                        }
+                        stats.blocks_ozaki += 1;
+                        stats.moduli_min = if stats.moduli_min == 0 {
+                            plan.moduli
+                        } else {
+                            stats.moduli_min.min(plan.moduli)
+                        };
+                        stats.moduli_max = stats.moduli_max.max(plan.moduli);
+                        applied = true;
+                        break;
+                    }
+
+                    if !upgraded && plan.moduli < OZAKI_II_INT8_MODULI_20.len() {
+                        upgraded = true;
+                        stats.blocks_upgraded += 1;
+                        local_tol = if indeterminate_sign {
+                            full_tol
+                        } else {
+                            (eff_tol * min_ratio * 0.25).max(full_tol)
+                        };
+                    } else {
+                        if !upgraded {
+                            stats.blocks_upgraded += 1;
+                        }
+                        break;
+                    }
+                }
+
+                if !applied {
+                    if !upgraded {
+                        stats.blocks_upgraded += 1;
+                    }
+                    for i in 0..m {
+                        let row = k_end + i;
+                        let ri = &l21[i * b..(i + 1) * b];
+                        for j in 0..=i {
+                            let rj = &l21[j * b..(j + 1) * b];
+                            let mut sum = Sum2::from_value(work[packed_index(row, k_end + j)]);
+                            for (&a_it, &a_jt) in ri.iter().zip(rj) {
+                                sum.add_prod(a_it, -a_jt);
+                            }
+                            work[packed_index(row, k_end + j)] = sum.value();
+                        }
+                    }
+                }
+
+                k = k_end;
+            }
+
+            let lower = Triangle::from_fn(n, |i, j| work[packed_index(i, j)]);
+            Ok((
+                Self {
+                    lower,
+                    shift,
+                    row_abs_sums,
+                    norm,
+                },
+                stats,
+            ))
+        })
+    }
+}
+
+/// Certified Schur diagonal residual `max(0.0, diag_orig - ||c_row||_2^2)`.
+///
+/// Uses compensated `Sum2` + FMA `TwoProd` on the fast path and automatically switches to the
+/// exact [`ReproAcc`] superaccumulator whenever cancellation or large terms threaten sign or
+/// relative accuracy. Returns `NaN` if `diag_orig < 0.0` or any entry is non-finite.
+#[must_use]
+pub fn schur_rank1_residual_certified(diag_orig: f64, c_row: &[f64]) -> f64 {
+    if !diag_orig.is_finite() || diag_orig < 0.0 {
+        return f64::NAN;
+    }
+    in_default(|| {
+        let mut sum = Sum2::from_value(diag_orig);
+        let mut abs_sum = diag_orig;
+        for &c in c_row {
+            if !c.is_finite() {
+                return f64::NAN;
+            }
+            sum.add_prod(c, -c);
+            abs_sum += c * c;
+        }
+        let val = sum.value();
+        let thresh = 64.0 * unit_roundoff() * abs_sum;
+        let exact = if !val.is_finite() || !abs_sum.is_finite() || val.abs() <= thresh {
+            let mut acc = ReproAcc::new();
+            acc.add(diag_orig);
+            for &c in c_row {
+                acc.add_prod(c, -c);
+            }
+            acc.finalize()
+        } else {
+            val
+        };
+        if !exact.is_finite() {
+            f64::NAN
+        } else if exact <= 0.0 {
+            0.0
+        } else {
+            exact
+        }
+    })
+}
+
+/// Computes `a - dot(row_i, row_j)` via `Sum2`, upgrading to exact [`ReproAcc`] on cancellation.
+fn certified_schur_dot_sub(a: f64, row_i: &[f64], row_j: &[f64]) -> f64 {
+    debug_assert_eq!(row_i.len(), row_j.len());
+    if !a.is_finite() {
+        return f64::NAN;
+    }
+    let mut sum = Sum2::from_value(a);
+    let mut abs_sum = a.abs();
+    for (&xi, &xj) in row_i.iter().zip(row_j) {
+        if !xi.is_finite() || !xj.is_finite() {
+            return f64::NAN;
+        }
+        sum.add_prod(xi, -xj);
+        abs_sum += (xi * xj).abs();
+    }
+    let val = sum.value();
+    let thresh = 64.0 * unit_roundoff() * abs_sum;
+    if !val.is_finite() || !abs_sum.is_finite() || val.abs() <= thresh {
+        let mut acc = ReproAcc::new();
+        acc.add(a);
+        for (&xi, &xj) in row_i.iter().zip(row_j) {
+            acc.add_prod(xi, -xj);
+        }
+        acc.finalize()
+    } else {
+        val
+    }
+}
+
+/// Performs one certified incremental Cholesky rank-1 Schur update step for pivot `pivot`.
+///
+/// `c_mat` is an `n x stride` row-major factor buffer whose columns `0..step` already hold the
+/// previous Cholesky factor columns. `diag_orig[i]` is the original diagonal `L_ii`,
+/// `kernel_col[i]` is `L_{i, pivot}`, and `d2[i]` holds the current non-negative Schur diagonal
+/// residual (`d2[pivot]` must be finite and strictly positive).
+///
+/// Writes column `step` of `c_mat`, sets `d2[pivot] = 0.0`, recomputes every remaining active
+/// `d2[i]` directly from `diag_orig[i]` and `c_mat[i, 0..=step]` via
+/// [`schur_rank1_residual_certified`] (eliminating cumulative subtraction drift), and returns
+/// `ln(d2_pivot)`.
+#[allow(clippy::too_many_arguments)]
+pub fn schur_rank1_update_certified(
+    diag_orig: &[f64],
+    kernel_col: &[f64],
+    c_mat: &mut [f64],
+    d2: &mut [f64],
+    n: usize,
+    stride: usize,
+    step: usize,
+    pivot: usize,
+) -> Result<f64, SpdFactorError> {
+    if diag_orig.len() != n
+        || kernel_col.len() != n
+        || d2.len() != n
+        || pivot >= n
+        || step >= stride
+        || n.checked_mul(stride) != Some(c_mat.len())
+    {
+        return Err(SpdFactorError::Shape);
+    }
+    let pivot_d2 = d2[pivot];
+    if !(pivot_d2.is_finite() && pivot_d2 > 0.0) {
+        return Err(SpdFactorError::Pivot {
+            column: pivot,
+            value: pivot_d2,
+        });
+    }
+    in_default(|| {
+        let d_p = sqrt_f64(pivot_d2);
+        let c_pivot: Vec<f64> = c_mat[pivot * stride..pivot * stride + step].to_vec();
+        for i in 0..n {
+            let row_start = i * stride;
+            if i == pivot {
+                c_mat[row_start + step] = d_p;
+                d2[i] = 0.0;
+                continue;
+            }
+            if !d2[i].is_finite() {
+                return Err(SpdFactorError::NonFinite { index: i });
+            }
+            if d2[i] <= 0.0 {
+                c_mat[row_start + step] = 0.0;
+                d2[i] = 0.0;
+                continue;
+            }
+            let num = certified_schur_dot_sub(
+                kernel_col[i],
+                &c_mat[row_start..row_start + step],
+                &c_pivot,
+            );
+            let e_i = num / d_p;
+            if !e_i.is_finite() {
+                return Err(SpdFactorError::NonFinite { index: i });
+            }
+            c_mat[row_start + step] = e_i;
+            // Exact scaled 2x2 Schur complement `(d2[i] * pivot_d2 - num^2) / pivot_d2`
+            // eliminates `sqrt` and division rounding error when `num^2 ~ d2[i] * pivot_d2`.
+            let rem = if num == 0.0 {
+                d2[i]
+            } else {
+                let d_prev = d2[i];
+                let sh = -((frexp_exp(d_prev) + frexp_exp(pivot_d2)) / 2);
+                let d_s = ldexp_f64(d_prev, sh);
+                let p_s = ldexp_f64(pivot_d2, sh);
+                let n_s = ldexp_f64(num, sh);
+                if !n_s.is_finite() {
+                    0.0
+                } else {
+                    let mut acc = ReproAcc::new();
+                    acc.add_prod(d_s, p_s);
+                    acc.add_prod(n_s, -n_s);
+                    let det = acc.finalize();
+                    if !det.is_finite() {
+                        schur_rank1_residual_certified(
+                            diag_orig[i],
+                            &c_mat[row_start..=row_start + step],
+                        )
+                    } else if det <= 0.0 {
+                        0.0
+                    } else {
+                        ldexp_f64(det / p_s, -sh)
+                    }
+                }
+            };
+            if !rem.is_finite() {
+                return Err(SpdFactorError::NonFinite { index: i });
+            }
+            d2[i] = rem;
+        }
+        Ok(ln_certified(pivot_d2))
+    })
+}
+
+/// Output of [`dpp_greedy_map_certified`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DppMapResult {
+    /// Selected item indices in greedy selection order.
+    pub selected: Vec<usize>,
+    /// Certified positive Schur diagonal residual `d^2_j` at each selected step.
+    pub gains: Vec<f64>,
+    /// Compensated `ln det(L_{S, S}) = sum_t ln(gains[t])`.
+    pub log_det: f64,
+}
+
+/// Certified greedy MAP inference for a determinantal point process (DPP) on a symmetric positive
+/// semidefinite kernel matrix `kernel` of order `n`.
+///
+/// Only the lower triangle of `kernel` is read. Stops once `max_select` items are chosen or the
+/// largest remaining Schur diagonal residual is `<= min_gain`. Ties break deterministically to the
+/// lowest index. Every rank-1 Schur update uses [`schur_rank1_update_certified`], preventing
+/// catastrophic cancellation and spurious duplicate selection on near-collinear items.
+pub fn dpp_greedy_map_certified(
+    kernel: impl AsRef<[f64]>,
+    n: usize,
+    order: StorageOrder,
+    max_select: usize,
+    min_gain: f64,
+) -> Result<DppMapResult, SpdFactorError> {
+    let stored = Stored::new(kernel.as_ref(), n, order)?;
+    if !min_gain.is_finite() || min_gain < 0.0 {
+        return Err(SpdFactorError::NonFinite { index: 0 });
+    }
+    let k_lim = max_select.min(n);
+    if k_lim == 0 {
+        return Ok(DppMapResult {
+            selected: Vec::new(),
+            gains: Vec::new(),
+            log_det: 0.0,
+        });
+    }
+
+    in_default(|| {
+        let mut diag_orig = vec![0.0_f64; n];
+        for (i, slot) in diag_orig.iter_mut().enumerate() {
+            let v = stored.at(i, i);
+            if !v.is_finite() || v < 0.0 {
+                return Err(SpdFactorError::Pivot {
+                    column: i,
+                    value: v,
+                });
+            }
+            *slot = v;
+        }
+
+        let mut d2 = diag_orig.clone();
+        let mut c_mat = vec![0.0_f64; n * k_lim];
+        let mut col = vec![0.0_f64; n];
+        let mut selected = Vec::with_capacity(k_lim);
+        let mut gains = Vec::with_capacity(k_lim);
+        let mut log_det = Sum2::new();
+
+        for step in 0..k_lim {
+            let mut best_idx = None;
+            let mut best_val = min_gain;
+            for (i, &val) in d2.iter().enumerate() {
+                if !val.is_finite() {
+                    return Err(SpdFactorError::NonFinite { index: i });
+                }
+                if val > best_val {
+                    best_val = val;
+                    best_idx = Some(i);
+                }
+            }
+            let Some(pivot) = best_idx else {
+                break;
+            };
+            if best_val <= 0.0 {
+                break;
+            }
+            selected.push(pivot);
+            gains.push(best_val);
+
+            for (i, slot) in col.iter_mut().enumerate() {
+                *slot = if i >= pivot {
+                    stored.at(i, pivot)
+                } else {
+                    stored.at(pivot, i)
+                };
+            }
+            let lg = schur_rank1_update_certified(
+                &diag_orig, &col, &mut c_mat, &mut d2, n, k_lim, step, pivot,
+            )?;
+            log_det.add(lg);
+        }
+
+        Ok(DppMapResult {
+            selected,
+            gains,
+            log_det: log_det.value(),
+        })
+    })
+}
+
+#[cfg(test)]
+mod ozaki_dpp_tests {
+    use super::*;
+
+    #[test]
+    fn schur_rank1_residual_handles_exact_and_near_duplicates() {
+        assert_eq!(schur_rank1_residual_certified(1.0, &[1.0]), 0.0);
+        // Near-duplicate with exact dyadic perturbation: 1.0 - (1.0 - 2^-40)^2 = 2*2^-40 - 2^-80.
+        let eps = ldexp_f64(1.0, -40);
+        let c = 1.0 - eps;
+        let rem = schur_rank1_residual_certified(1.0, &[c]);
+        let expected = 2.0 * eps - eps * eps;
+        assert!((rem - expected).abs() <= 4.0 * unit_roundoff() * expected);
+        // Over-subtraction clamps strictly to 0.0 (non-negative guard).
+        assert_eq!(schur_rank1_residual_certified(1.0, &[1.0 + 1e-15]), 0.0);
+        // Multi-term exact cancellation: 2.0 - (1.0^2 + 1.0^2) == 0.0.
+        assert_eq!(schur_rank1_residual_certified(2.0, &[1.0, 1.0]), 0.0);
+        assert!(schur_rank1_residual_certified(-1.0, &[0.0]).is_nan());
+        assert!(schur_rank1_residual_certified(1.0, &[f64::NAN]).is_nan());
+    }
+
+    #[test]
+    fn dpp_greedy_map_rejects_near_duplicates_and_matches_log_det() {
+        // Items 0 and 1 are identical duplicates of e_0; item 2 is orthogonal e_1;
+        // item 3 is near-duplicate e_0 + 1e-12 * e_1 (residual = 1e-24).
+        let eps = 1.0e-12;
+        let features = [[1.0, 0.0], [1.0, 0.0], [0.0, 2.0], [1.0, eps]];
+        let n = features.len();
+        let mut k_mat = vec![0.0; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                k_mat[i * n + j] =
+                    features[i][0] * features[j][0] + features[i][1] * features[j][1];
+            }
+        }
+        let res = dpp_greedy_map_certified(&k_mat, n, StorageOrder::RowMajor, 4, 1e-30).unwrap();
+        // Item 2 has gain 4.0 (selected first), then item 0 has gain 1.0 (beats item 1 & 3 by tie/order).
+        // After selecting items 2 and 0, items 1 and 3 lie strictly in span{e_0, e_1} -> exact 0 residual!
+        assert_eq!(res.selected, vec![2, 0]);
+        assert!((res.gains[0] - 4.0).abs() <= 4.0 * unit_roundoff());
+        assert!((res.gains[1] - 1.0).abs() <= 4.0 * unit_roundoff());
+        assert!((res.log_det - ln_certified(4.0)).abs() <= 4.0 * unit_roundoff());
+
+        // 3D near-duplicate with exact dyadic residual 2^-40 / (1 + 2^-40) ~ 9.095e-13 is recovered to < 4 ULP.
+        let eps = ldexp_f64(1.0, -20);
+        let eps2 = eps * eps;
+        let feat3 = [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [1.0, 0.0, eps]];
+        let mut k3 = vec![0.0; 9];
+        for i in 0..3 {
+            for j in 0..3 {
+                k3[i * 3 + j] = feat3[i][0] * feat3[j][0]
+                    + feat3[i][1] * feat3[j][1]
+                    + feat3[i][2] * feat3[j][2];
+            }
+        }
+        let r3 = dpp_greedy_map_certified(&k3, 3, StorageOrder::RowMajor, 3, 0.0).unwrap();
+        assert_eq!(r3.selected, vec![1, 2, 0]);
+        // Item 2 has L_22 = 1 + 2^-40 (> 1.0), selected second; item 0 then has exact residual eps2 / (1 + eps2).
+        let expected_gain = eps2 / (1.0 + eps2);
+        assert!((r3.gains[2] - expected_gain).abs() <= 4.0 * unit_roundoff() * expected_gain);
+    }
+
+    #[test]
+    fn factor_ozaki_adaptive_matches_dot2_cholesky_and_upgrades_on_cancellation() {
+        // Well-conditioned multi-block SPD matrix (n = 24, block_size = 8 -> 3 blocks).
+        let n = 24;
+        let mut a = vec![0.0; n * n];
+        for i in 0..n {
+            for j in 0..=i {
+                let d = (i - j) as f64;
+                let v = if i == j {
+                    4.0 + 0.1 * (i as f64)
+                } else {
+                    0.25 / (1.0 + d * d)
+                };
+                a[i * n + j] = v;
+                a[j * n + i] = v;
+            }
+        }
+        let ref_f = SpdFactor::factor(&a, n, StorageOrder::RowMajor).unwrap();
+        let (oz_f, stats) = SpdFactor::factor_ozaki_adaptive_with_stats(
+            &a,
+            n,
+            StorageOrder::RowMajor,
+            0.0,
+            1e-12,
+            8,
+        )
+        .unwrap();
+        assert_eq!(stats.blocks_total, 3);
+        assert_eq!(stats.blocks_ozaki, 2);
+        assert!(stats.moduli_min >= 1 && stats.moduli_min <= stats.moduli_max);
+        assert!((oz_f.log_det() - ref_f.log_det()).abs() <= 1e-11 * ref_f.log_det().abs().max(1.0));
+
+        // Solve check against reference.
+        let b: Vec<f64> = (0..n).map(|i| 1.0 + 0.3 * (i as f64)).collect();
+        let mut x_ref = b.clone();
+        let mut x_oz = b;
+        ref_f.solve(&mut x_ref, 1, StorageOrder::ColMajor).unwrap();
+        oz_f.solve(&mut x_oz, 1, StorageOrder::ColMajor).unwrap();
+        for (&xr, &xo) in x_ref.iter().zip(&x_oz) {
+            assert!((xr - xo).abs() <= 1e-10 * xr.abs().max(1.0));
+        }
+
+        // Strongly cancelling rank-deficient-plus-tiny-shift SPD matrix forces adaptive upgrade.
+        let mut ill = vec![0.0; n * n];
+        for i in 0..n {
+            for j in 0..=i {
+                let mut v = 0.0;
+                for r in 0..4 {
+                    let fi = ((i + 1) * (r + 1)) as f64 / (n as f64);
+                    let fj = ((j + 1) * (r + 1)) as f64 / (n as f64);
+                    v += fi * fj;
+                }
+                if i == j {
+                    v += 1e-11;
+                }
+                ill[i * n + j] = v;
+                ill[j * n + i] = v;
+            }
+        }
+        let ref_ill = SpdFactor::factor(&ill, n, StorageOrder::RowMajor).unwrap();
+        let (oz_ill, stats_ill) = SpdFactor::factor_ozaki_adaptive_with_stats(
+            &ill,
+            n,
+            StorageOrder::RowMajor,
+            0.0,
+            1e-9,
+            8,
+        )
+        .unwrap();
+        assert!(stats_ill.blocks_upgraded >= 1);
+        assert!(
+            (oz_ill.log_det() - ref_ill.log_det()).abs() <= 1e-5 * ref_ill.log_det().abs().max(1.0)
+        );
     }
 }

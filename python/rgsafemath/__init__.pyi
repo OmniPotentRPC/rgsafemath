@@ -76,6 +76,15 @@ def cosh_certified(x: float) -> float:
 def cospi_certified(x: float) -> float:
     """``cos(pi * x)``, exactly zero for ``x`` halfway between two integers."""
 
+def sin_deg_certified(deg: float) -> float:
+    """Certified sine of ``deg`` in degrees with exact quadrant and 30-degree reduction."""
+
+def cos_deg_certified(deg: float) -> float:
+    """Certified cosine of ``deg`` in degrees with exact quadrant and 30-degree reduction."""
+
+def sincos_deg_certified(deg: float) -> tuple[float, float]:
+    """Certified ``(sin_deg, cos_deg)`` of ``deg`` in degrees from one exact reduction."""
+
 def erf_certified(x: float) -> float:
     """Error function ``erf(x)``."""
 
@@ -329,6 +338,18 @@ def ln_certified_slice(
 def ln_fast_slice(xs: ArrayLike, *, out: NDArray[np.float64] | None = None) -> NDArray[np.float64]:
     """``ln_fast`` of each element of ``xs``."""
 
+def log1mexp_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``log1mexp`` of each element of ``xs``."""
+
+def log_sigmoid_slice(
+    xs: ArrayLike, *, out: NDArray[np.floating[Any]] | None = None
+) -> NDArray[np.floating[Any]]:
+    """``log(1 / (1 + exp(-x)))`` of each element of ``xs``, keeping relative precision in both
+    tails.
+    """
+
 def phi1_certified_slice(
     xs: ArrayLike, *, out: NDArray[np.float64] | None = None
 ) -> NDArray[np.float64]:
@@ -338,6 +359,11 @@ def phi2_certified_slice(
     xs: ArrayLike, *, out: NDArray[np.float64] | None = None
 ) -> NDArray[np.float64]:
     """``phi2_certified`` of each element of ``xs``."""
+
+def sigmoid_slice(
+    xs: ArrayLike, *, out: NDArray[np.floating[Any]] | None = None
+) -> NDArray[np.floating[Any]]:
+    """``1 / (1 + exp(-x))`` of each element of ``xs``, with the dtypes of ``log_sigmoid_slice``."""
 
 def sin_certified_slice(
     xs: ArrayLike, *, out: NDArray[np.float64] | None = None
@@ -390,6 +416,23 @@ def blue_norm2(x: ArrayLike) -> float:
 def blue_norm2_rows(x: ArrayLike, *, out: NDArray[np.float64] | None = None) -> NDArray[np.float64]:
     """Euclidean length of each row of ``x``, that is along its last axis."""
 
+def blue_norm2_tuned(
+    x: ArrayLike,
+    twosum_prefix: int = 256,
+    norm_tail: int = 1,
+    *,
+    share: int = 0,
+    proof: int = 0,
+    merge: int = 0,
+    workers: int = 0,
+    parallel_from: int = 16384,
+    block_elems: int = 0,
+    prefetch_bytes: int = 0,
+    prefetch: int = 0,
+    lane_split: int = 0,
+) -> float:
+    """Certified Euclidean length of ``x`` with a selectable schedule and tail."""
+
 def comp_clenshaw(coeffs: ArrayLike, x: float) -> tuple[float, float]:
     """Value at ``x`` of the Chebyshev series with the coefficients ``coeffs``, that of ``T_0``
     first.
@@ -404,6 +447,48 @@ def dot2(x: ArrayLike, y: ArrayLike) -> float:
 def dot2_dekker(x: ArrayLike, y: ArrayLike) -> float:
     """Compensated dot product of ``x`` and ``y`` without a fused multiply-add."""
 
+def dot2_rows(
+    x: ArrayLike, y: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Compensated ``dot2`` of each matching row of ``x`` and ``y``."""
+
+def dot2_tuned(
+    x: ArrayLike,
+    y: ArrayLike,
+    twosum_prefix: int = 256,
+    norm_tail: int = 1,
+    *,
+    share: int = 0,
+    proof: int = 0,
+    merge: int = 0,
+    workers: int = 0,
+    parallel_from: int = 16384,
+    block_elems: int = 0,
+    prefetch_bytes: int = 0,
+    prefetch: int = 0,
+    lane_split: int = 0,
+) -> float:
+    """Certified dot product of ``x`` and ``y`` with a selectable schedule and tail."""
+
+def dot2_tuned_floor(
+    x: ArrayLike,
+    y: ArrayLike,
+    twosum_prefix: int = 256,
+    norm_tail: int = 1,
+    *,
+    share: int = 0,
+    proof: int = 0,
+    merge: int = 0,
+    workers: int = 0,
+    parallel_from: int = 16384,
+    block_elems: int = 0,
+    prefetch_bytes: int = 0,
+    prefetch: int = 0,
+    lane_split: int = 0,
+    product_floor: int = 3,
+) -> float:
+    """Certified dot product of ``x`` and ``y`` with a selectable schedule and product floor."""
+
 def dot_bf16(a: ArrayLike, b: ArrayLike) -> float:
     """Compensated dot product of bfloat16 numbers, given by their bits or as bfloat16 arrays."""
 
@@ -415,6 +500,26 @@ def dot_k(x: ArrayLike, y: ArrayLike, k: int = 3) -> float:
 
 def exact_dot(x: ArrayLike, y: ArrayLike) -> float:
     """Exact dot product of ``x`` and ``y``, rounded once to the nearest number."""
+
+def exact_dot3(a: ArrayLike, b: ArrayLike, c: ArrayLike) -> float:
+    """Exact 3-factor dot product of ``a``, ``b``, and ``c``, rounded once to the nearest number."""
+
+def entropy_bits_certified(weights: ArrayLike, miller_madow: bool = False) -> float:
+    """Rank-invariant certified Shannon entropy in bits, with optional Miller-Madow correction."""
+
+def pebay_cov_stats(
+    x: ArrayLike, y: ArrayLike
+) -> tuple[int, float, float, float, float, float, float]:
+    """Cancellation-free two-pass Pebay covariance and Pearson correlation of ``x`` and ``y``."""
+
+def lag1_autocorr_certified(xs: ArrayLike) -> float:
+    """Certified lag-1 autocorrelation computed via cancellation-free Pebay covariance."""
+
+def brier_score_certified(probs: ArrayLike, outcomes: ArrayLike) -> float:
+    """Rank-invariant certified Brier score ``sum((p - y)**2) / n``."""
+
+def log_loss_certified(probs: ArrayLike, outcomes: ArrayLike, eps: float = 1e-15) -> float:
+    """Rank-invariant certified binary log-loss with optional probability clipping."""
 
 def exact_sum(values: ArrayLike) -> float:
     """Exact sum of ``values``, rounded once to the nearest number."""
@@ -431,11 +536,42 @@ def fast_acc_sum(xs: ArrayLike) -> float:
 def log_sum_exp_certified(xs: ArrayLike) -> float:
     """``ln(sum(exp(xs)))`` without overflow."""
 
+def log_softmax_rows(
+    values: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Certified log-softmax of each row of ``values`` along the last axis."""
+
+def log_sum_exp_rows(
+    values: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Certified ``log_sum_exp_certified`` of each row of ``values`` along the last axis."""
+
+def mean2(values: ArrayLike) -> float:
+    """Mean of ``values`` with one rounding of the ``sum2`` pair over the count."""
+
+def mean2_by(values: ArrayLike, count: float) -> float:
+    """Mean of ``values`` divided by an explicit ``count``. A zero count returns NaN."""
+
+def mean2_rows(
+    values: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Compensated ``mean2`` of each row of ``values`` along the last axis."""
+
 def one_minus_sum(probs: ArrayLike) -> float:
     """``1 - sum(probs)`` with a compensated sum, which keeps the digits of a small difference."""
 
 def repro_dot(x: ArrayLike, y: ArrayLike) -> float:
     """Exact dot product of ``x`` and ``y``, rounded once to the nearest number."""
+
+def repro_dot_rows(
+    x: ArrayLike, y: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Exact ``repro_dot`` of each matching row of ``x`` and ``y``."""
+
+def repro_dot_rows_broadcast(
+    rows: ArrayLike, partner: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Exact ``repro_dot`` of each row of ``rows`` with a 1-D vector ``partner``."""
 
 def repro_sum(xs: ArrayLike) -> float:
     """Exact sum of ``xs``, rounded once to the nearest number."""
@@ -449,6 +585,11 @@ def repro_sum_f16(arr: ArrayLike) -> float:
 def sum2(values: ArrayLike) -> float:
     """Compensated sum of ``values``: as accurate as in twice the precision, rounded at the end."""
 
+def sum2_rows(
+    values: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Compensated ``sum2`` of each row of ``values`` along the last axis."""
+
 def sum_bf16(bits: ArrayLike) -> float:
     """Compensated sum of bfloat16 numbers, given by their bits or as a bfloat16 array."""
 
@@ -460,6 +601,44 @@ def sum_k(values: ArrayLike, k: int = 3) -> float:
 
 def welford_stats(xs: ArrayLike) -> tuple[int, float, float, float, float]:
     """Number, mean and variances of ``xs`` without the cancellation of the textbook formula."""
+
+def weighted_welford_stats(
+    xs: ArrayLike, ws: ArrayLike
+) -> tuple[int, float, float, float, float, float, float, float, float]:
+    """Weighted count, weight sums, mean, variances, effective sample size and standard error of
+    ``xs`` with non-negative weights ``ws``.
+    """
+
+def weighted_chan_merge(
+    a_count: int,
+    a_w_sum: float,
+    a_w_sum2: float,
+    a_mean: float,
+    a_m2: float,
+    b_count: int,
+    b_w_sum: float,
+    b_w_sum2: float,
+    b_mean: float,
+    b_m2: float,
+) -> tuple[int, float, float, float, float]:
+    """Merges two weighted Welford states into those of their combined sample."""
+
+def flyvbjerg_petersen_certified_se(xs: ArrayLike) -> tuple[int, int, float, float, float, float]:
+    """Certified Flyvbjerg-Petersen blocking plateau estimate for the time series ``xs``."""
+
+def suffix_scatter_equilibration(xs: ArrayLike) -> tuple[int, int, float, float, float]:
+    """Burn-in index and stationary tail statistics of ``xs`` minimizing suffix standard error."""
+
+def l1_distance_certified(x: ArrayLike, y: ArrayLike) -> float:
+    """Rank-invariant L1 distance ``sum(abs(x - y))`` without cancellation."""
+
+def lp_norm_certified(x: ArrayLike, p: float) -> float:
+    """Overflow- and underflow-free rank-invariant Lp norm of ``x`` for ``p > 0``."""
+
+def lp_distance_certified(x: ArrayLike, y: ArrayLike, p: float) -> float:
+    """Overflow- and underflow-free rank-invariant Lp distance between ``x`` and ``y`` for
+    ``p > 0``.
+    """
 
 # Products of matrices
 
@@ -525,6 +704,21 @@ def ozaki2_gemm(
     a: ArrayLike, b: ArrayLike, certified: bool = True
 ) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
     """Product of the matrices ``a`` and ``b`` through integers modulo several primes."""
+
+def plan_ozaki_fp8_slices(target_rel_tol: float, k: int, e5m2: bool = False) -> int:
+    """Minimum exact FP8 slice count guaranteeing relative quantization error at most
+    ``target_rel_tol`` across inner dimension ``k``.
+    """
+
+def ozaki_fp8_e4m3_gemm(
+    a: ArrayLike, b: ArrayLike, slices: int = 14, certified: bool = True
+) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
+    """Product of the matrices ``a`` and ``b`` via adaptive OCP FP8 E4M3-sliced Ozaki summation."""
+
+def ozaki_fp8_e5m2_gemm(
+    a: ArrayLike, b: ArrayLike, slices: int = 18, certified: bool = True
+) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
+    """Product of the matrices ``a`` and ``b`` via adaptive IEEE FP8 E5M2-sliced Ozaki summation."""
 
 # The choice of the algorithm of `exact_gemm`
 
@@ -611,8 +805,31 @@ def spd_solve_refine(
 ) -> tuple[NDArray[np.float64], int, float]:
     """Solution ``x`` of ``a @ x = b`` for a symmetric positive definite ``(n, n)`` matrix ``a``."""
 
+def schur_rank1_residual_certified(diag_orig: float, c_row: ArrayLike) -> float:
+    """Certified Schur diagonal residual ``max(0.0, diag_orig - ||c_row||_2^2)``."""
+
+def dpp_greedy_map_certified(
+    kernel: ArrayLike, max_select: int, min_gain: float = 0.0
+) -> tuple[list[int], NDArray[np.float64], float]:
+    """Certified greedy MAP selection for a determinantal point process kernel ``kernel``."""
+
+def spd_factor_ozaki_adaptive(
+    a: ArrayLike, shift: float = 0.0, target_rel_tol: float = 0.0, block_size: int = 0
+) -> tuple[NDArray[np.float64], float, tuple[int, int, int, int, int]]:
+    """Blocked Cholesky factor of ``a + shift * I`` with adaptive Ozaki Scheme II Schur updates."""
+
 def subspace_angles_rad(q_a: ArrayLike, q_b: ArrayLike) -> NDArray[np.float64]:
     """Angles in radians between the spaces that the columns of ``q_a`` and of ``q_b`` span."""
+
+def cell_geometry_certified(
+    h: ArrayLike, tol: float = 0.0
+) -> tuple[float, float, NDArray[np.float64], float, int]:
+    """Certified 3x3 lattice cell determinant, volume, singular values, condition, and rank."""
+
+def triclinic_cell_certified(
+    a: float, b: float, c: float, alpha_deg: float, beta_deg: float, gamma_deg: float
+) -> tuple[NDArray[np.float64], float, NDArray[np.float64], float, int]:
+    """Certified 3x3 triclinic cell matrix and geometry from lengths and angles in degrees."""
 
 def sym_gev_b_orthonormalize(b: ArrayLike, x: ArrayLike) -> tuple[NDArray[np.float64], float]:
     """Makes the columns of ``x`` orthonormal in the inner product ``v @ b @ w``."""
@@ -647,6 +864,92 @@ def sym_gev_subset_refine_block2(
 ) -> GevRefineReport:
     """``sym_gev_subset_refine`` for a ``b`` that has the matrix ``s11`` twice on its diagonal."""
 
+def erf_diff_certified(a: float, b: float) -> float:
+    """Cancellation-free certified difference ``erf(a) - erf(b)``."""
+
+def ewald_split_lambda_certified(alpha: float, beta: float, r: float) -> float:
+    """Certified Ewald Coulomb splitting ``(erf(alpha * r) - erf(beta * r)) / r``."""
+
+def sym_matrix_exp_certified(
+    a: ArrayLike,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float, float]:
+    """Certified symmetric matrix exponential ``exp(a)`` with eigenvalue and error bounds."""
+
+def sym_matrix_sqrt_certified(
+    a: ArrayLike,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float, float]:
+    """Certified symmetric positive semidefinite matrix square root ``a ** 0.5``."""
+
+def sym_gev_subset_refine_compact_wy(
+    a: ArrayLike, b: ArrayLike, x: ArrayLike, lam: ArrayLike, max_iters: int = 4, tol: float = 1e-13
+) -> GevRefineReport:
+    """Compact-WY block subset eigenvector refinement for ``a @ x = lam * b @ x``."""
+
+def sym_gev_cluster_subspace_bound(
+    a: ArrayLike, b: ArrayLike, x: ArrayLike, lam: ArrayLike, external_gap: float
+) -> tuple[float, float, float, float, float, float, bool]:
+    """Certified Davis-Kahan ``sin Theta`` bound for an approximate invariant subspace ``x``."""
+
+def gsvd_certified_bounds(
+    a: ArrayLike,
+    b: ArrayLike,
+    u: ArrayLike,
+    v: ArrayLike,
+    x: ArrayLike,
+    c: ArrayLike,
+    s: ArrayLike,
+) -> tuple[float, float, float, float, float, float, bool]:
+    """Certified residual, orthogonality, and angle perturbation bounds for a GSVD."""
+
+def gth_triplet_solve(
+    n_mat: ArrayLike,
+    u: ArrayLike,
+    v: ArrayLike,
+    b: ArrayLike,
+    trans: bool = False,
+    *,
+    out: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64]:
+    """Subtraction-free GTH solve for a triplet M-matrix ``(n_mat, u, v)``."""
+
+def gth_friedkin_johnsen_solve(
+    w: ArrayLike,
+    anchor: ArrayLike,
+    s0: ArrayLike,
+    *,
+    out: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64]:
+    """Subtraction-free Friedkin-Johnsen opinion dynamics equilibrium solve."""
+
+def gth_degroot_stationary(
+    w: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Subtraction-free GTH stationary distribution ``pi`` for a transition matrix ``w``."""
+
+def gth_triplet_interval_certify(
+    n_lo: ArrayLike,
+    n_hi: ArrayLike,
+    u: ArrayLike,
+    v_lo: ArrayLike,
+    v_hi: ArrayLike,
+    rhs_lo: ArrayLike,
+    rhs_hi: ArrayLike,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float, bool]:
+    """Certified outward interval enclosure for an interval triplet M-matrix system."""
+
+def graph_laplacian_effective_resistance(
+    conductances: ArrayLike, s: int, t: int
+) -> float:
+    """High-relative-accuracy effective resistance ``R_eff(s, t)`` on an undirected graph."""
+
+def weiszfeld_geometric_median_certified(
+    points: ArrayLike,
+    weights: ArrayLike | None = None,
+    max_iters: int = 500,
+    tol: float = 1e-12,
+) -> tuple[NDArray[np.float64], float, float, float, int, bool]:
+    """Certified rank-invariant Vardi-Zhang Weiszfeld geometric median of ``points``."""
+
 # Numbers in the format binary128
 
 def binary128_add(
@@ -666,6 +969,13 @@ def binary128_format(lo: int, hi: int) -> str:
 
 def binary128_from_f64(value: float) -> tuple[int, int]:
     """The low and the high 64 bits of ``value`` in the format binary128, which holds it exactly."""
+
+def binary128_gemm_ozaki2(
+    a: ArrayLike, b: ArrayLike, threads: int = 1, *, out: NDArray[np.uint64] | None = None
+) -> NDArray[np.uint64]:
+    """Matrix product of the binary128 arrays ``a`` of shape ``(m, k, 2)`` and ``b`` of shape
+    ``(k, n, 2)`` via Ozaki Scheme II CRT over 15-bit primes.
+    """
 
 def binary128_parse(text: str) -> tuple[int, int]:
     """The binary128 number nearest to the decimal or hexadecimal number ``text``."""
@@ -757,17 +1067,22 @@ __all__ = [
     "binary128_dot",
     "binary128_format",
     "binary128_from_f64",
+    "binary128_gemm_ozaki2",
     "binary128_parse",
     "binary128_sum",
     "blue_norm2",
     "blue_norm2_rows",
+    "blue_norm2_tuned",
+    "brier_score_certified",
     "cbrt_certified",
+    "cell_geometry_certified",
     "centered_crt_gemm_i64",
     "chan_merge",
     "comp_clenshaw",
     "comp_horner",
     "cos_certified",
     "cos_certified_slice",
+    "cos_deg_certified",
     "cosh_certified",
     "cosh_certified_slice",
     "cospi_certified",
@@ -782,12 +1097,18 @@ __all__ = [
     "dlpack_sum2",
     "dot2",
     "dot2_dekker",
+    "dot2_rows",
+    "dot2_tuned",
+    "dot2_tuned_floor",
     "dot_bf16",
     "dot_f16",
     "dot_k",
+    "dpp_greedy_map_certified",
+    "entropy_bits_certified",
     "erf_certified",
     "erf_certified_slice",
     "erf_certified_slice_parallel",
+    "erf_diff_certified",
     "erfc_certified",
     "erfc_certified_slice",
     "erfc_certified_slice_parallel",
@@ -796,7 +1117,9 @@ __all__ = [
     "erfcx_deriv_certified",
     "erfcx_deriv_certified_slice",
     "erfcx_deriv_slice",
+    "ewald_split_lambda_certified",
     "exact_dot",
+    "exact_dot3",
     "exact_fma",
     "exact_gemm",
     "exact_sum",
@@ -808,6 +1131,7 @@ __all__ = [
     "expm1_certified_slice_parallel",
     "fab_sum",
     "fast_acc_sum",
+    "flyvbjerg_petersen_certified_se",
     "gemm_bf16",
     "gemm_dot2",
     "gemm_exact_residual",
@@ -819,10 +1143,18 @@ __all__ = [
     "gram_upper_f64_simd",
     "gram_upper_ozaki_ii",
     "gram_upper_u64",
+    "graph_laplacian_effective_resistance",
+    "gsvd_certified_bounds",
+    "gth_degroot_stationary",
+    "gth_friedkin_johnsen_solve",
+    "gth_triplet_interval_certify",
+    "gth_triplet_solve",
     "half_minus_atan_over_pi",
     "hardware_topology",
     "hypot_certified",
     "kahan_triangle_area",
+    "l1_distance_certified",
+    "lag1_autocorr_certified",
     "lambert_w0_certified",
     "lambert_wm1_certified",
     "ldexp_f64",
@@ -835,31 +1167,51 @@ __all__ = [
     "ln_fast_slice",
     "log10_certified",
     "log1mexp",
+    "log1mexp_slice",
     "log2_certified",
     "log_add_exp_certified",
+    "log_loss_certified",
+    "log_sigmoid_slice",
     "log_sinh_positive",
+    "log_softmax_rows",
     "log_sum_exp_certified",
+    "log_sum_exp_rows",
+    "lp_distance_certified",
+    "lp_norm_certified",
+    "mean2",
+    "mean2_by",
+    "mean2_rows",
     "mgs2_reorthogonalize",
     "ogita_aishima_sygev_refine",
     "one_minus_sum",
     "ozaki2_dot",
     "ozaki2_gemm",
+    "ozaki_fp8_e4m3_gemm",
+    "ozaki_fp8_e5m2_gemm",
+    "pebay_cov_stats",
     "phi1_certified",
     "phi1_certified_slice",
     "phi2_certified",
     "phi2_certified_slice",
+    "plan_ozaki_fp8_slices",
     "pow_certified",
     "repro_dot",
+    "repro_dot_rows",
+    "repro_dot_rows_broadcast",
     "repro_sum",
     "repro_sum_bf16",
     "repro_sum_f16",
     "robust_complex_div",
     "ruiz_equilibrate",
     "safe_givens",
+    "schur_rank1_residual_certified",
+    "sigmoid_slice",
     "sin_certified",
     "sin_certified_slice",
+    "sin_deg_certified",
     "sincos_certified",
     "sincos_certified_slice",
+    "sincos_deg_certified",
     "sincospi_certified",
     "sincospi_certified_slice",
     "sinh_certified",
@@ -870,21 +1222,32 @@ __all__ = [
     "sinpi_certified",
     "sinpi_certified_slice",
     "solve_quadratic_real",
+    "spd_factor_ozaki_adaptive",
     "spd_solve_refine",
     "subspace_angles_rad",
+    "suffix_scatter_equilibration",
     "sum2",
+    "sum2_rows",
     "sum_bf16",
     "sum_f16",
     "sum_k",
     "sym_gev_b_orthonormalize",
+    "sym_gev_cluster_subspace_bound",
     "sym_gev_exact_rayleigh",
     "sym_gev_exact_residual",
     "sym_gev_subset_refine",
     "sym_gev_subset_refine_block2",
+    "sym_gev_subset_refine_compact_wy",
+    "sym_matrix_exp_certified",
+    "sym_matrix_sqrt_certified",
     "tan_certified",
     "tanh_certified",
     "tanh_certified_slice",
+    "triclinic_cell_certified",
     "unit_roundoff",
     "verify_no_fp_contraction",
+    "weighted_chan_merge",
+    "weighted_welford_stats",
+    "weiszfeld_geometric_median_certified",
     "welford_stats",
 ]

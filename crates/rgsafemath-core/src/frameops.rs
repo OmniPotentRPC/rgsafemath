@@ -1050,6 +1050,217 @@ fn split_product(factors: [f64; 3]) -> [f64; 4] {
     parts
 }
 
+/// Certified 3x3 cell geometry summary (exact determinant, singular values, condition number, rank).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellGeometry {
+    /// Exact signed cell determinant `det(H) = a . (b x c)` via full-range 3-factor accumulation.
+    pub signed_volume: f64,
+    /// Exact cell volume `|det(H)|`.
+    pub volume: f64,
+    /// Descending singular values `[sigma_max, sigma_mid, sigma_min]`.
+    pub singular_values: [f64; 3],
+    /// Condition number `sigma_max / sigma_min` (`+inf` when singular, `NaN` on invalid inputs).
+    pub condition_number: f64,
+    /// Certified numerical rank in `0..=3`.
+    pub rank: u32,
+    /// Zero-padded alignment field for C ABI wire compatibility.
+    pub reserved: u32,
+}
+
+/// Certified crystallographic triclinic cell matrix and geometry from `(a, b, c, alpha, beta, gamma)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TriclinicCell {
+    /// Row-major 3x3 cell matrix `[ax, ay, az, bx, by, bz, cx, cy, cz]` with `a` along `+x`
+    /// and `b` in the `xy` plane.
+    pub h: [f64; 9],
+    /// Exact cell volume `|det(H)|`.
+    pub volume: f64,
+    /// Descending singular values `[sigma_max, sigma_mid, sigma_min]`.
+    pub singular_values: [f64; 3],
+    /// Condition number `sigma_max / sigma_min` (`+inf` when singular, `NaN` on invalid inputs).
+    pub condition_number: f64,
+    /// Certified numerical rank in `0..=3`.
+    pub rank: u32,
+    /// Zero-padded alignment field for C ABI wire compatibility.
+    pub reserved: u32,
+}
+
+impl TriclinicCell {
+    /// Return the 3x3 cell matrix as row vectors `[a_vec, b_vec, c_vec]`.
+    #[inline]
+    #[must_use]
+    pub const fn rows(&self) -> [[f64; 3]; 3] {
+        [
+            [self.h[0], self.h[1], self.h[2]],
+            [self.h[3], self.h[4], self.h[5]],
+            [self.h[6], self.h[7], self.h[8]],
+        ]
+    }
+}
+
+/// Compute exact signed determinant, volume, singular values, condition number, and numerical
+/// rank of a 3x3 lattice cell matrix `h` (`[a_vec, b_vec, c_vec]`).
+///
+/// The triple scalar product `det(H)` is accumulated in [`crate::repro::ExactTripleAcc`] so
+/// extreme aspect-ratio and near-coplanar cells suffer zero intermediate cancellation or overflow.
+/// Pass `tol <= 0.0` for the default relative singular-value rank threshold `8 * eps * sigma_max`.
+#[must_use]
+pub fn cell_geometry_certified(h: &[[f64; 3]; 3], tol: f64) -> CellGeometry {
+    use crate::repro::ExactTripleAcc;
+
+    let all_finite = h.iter().flatten().all(|v| v.is_finite());
+    if !all_finite || tol.is_nan() || tol < 0.0 {
+        return CellGeometry {
+            signed_volume: f64::NAN,
+            volume: f64::NAN,
+            singular_values: [f64::NAN; 3],
+            condition_number: f64::NAN,
+            rank: 0,
+            reserved: 0,
+        };
+    }
+
+    let mut det = ExactTripleAcc::new();
+    det.add_prod3(h[0][0], h[1][1], h[2][2]);
+    det.add_prod3(h[0][1], h[1][2], h[2][0]);
+    det.add_prod3(h[0][2], h[1][0], h[2][1]);
+    det.add_prod3(-h[0][2], h[1][1], h[2][0]);
+    det.add_prod3(-h[0][1], h[1][0], h[2][2]);
+    det.add_prod3(-h[0][0], h[1][2], h[2][1]);
+    let signed_volume = det.finalize();
+    let volume = signed_volume.abs();
+
+    let sv = frame_singular_values(h);
+    let condition_number = if sv[0] == 0.0 || sv[2] == 0.0 {
+        f64::INFINITY
+    } else {
+        sv[0] / sv[2]
+    };
+    let thresh = if tol > 0.0 {
+        tol
+    } else {
+        8.0 * f64::EPSILON * sv[0]
+    };
+    let rank = if sv[0] == 0.0 {
+        0
+    } else {
+        sv.iter().filter(|&&s| s > thresh).count() as u32
+    };
+
+    CellGeometry {
+        signed_volume,
+        volume,
+        singular_values: sv,
+        condition_number,
+        rank,
+        reserved: 0,
+    }
+}
+
+/// Construct a certified crystallographic triclinic 3x3 cell matrix from lengths `(a, b, c)` and
+/// inter-axial angles `(alpha_deg, beta_deg, gamma_deg)` in degrees.
+///
+/// Uses exact-quadrant double-double degree trigonometry and the factored half-perimeter identity
+/// `4 sin(s) sin(s - alpha) sin(s - beta) sin(s - gamma)` for `c_z`, eliminating catastrophic
+/// cancellation near flat / near-singular triclinic cells while preserving exact zeros for
+/// orthorhombic and hexagonal cells (`90`, `60`, `120` degrees).
+#[must_use]
+pub fn triclinic_cell_certified(
+    a: f64,
+    b: f64,
+    c: f64,
+    alpha_deg: f64,
+    beta_deg: f64,
+    gamma_deg: f64,
+) -> TriclinicCell {
+    use crate::special::{dd_add, dd_div, dd_mul, dd_sqrt, sincos_deg_dd};
+
+    let invalid = || TriclinicCell {
+        h: [f64::NAN; 9],
+        volume: f64::NAN,
+        singular_values: [f64::NAN; 3],
+        condition_number: f64::NAN,
+        rank: 0,
+        reserved: 0,
+    };
+
+    if !(a >= 0.0 && b >= 0.0 && c >= 0.0 && a.is_finite() && b.is_finite() && c.is_finite()) {
+        return invalid();
+    }
+    if !(alpha_deg > 0.0
+        && alpha_deg < 180.0
+        && beta_deg > 0.0
+        && beta_deg < 180.0
+        && gamma_deg > 0.0
+        && gamma_deg < 180.0)
+    {
+        return invalid();
+    }
+
+    // Exact single-rounded half-perimeter factors:
+    //   s = (alpha + beta + gamma) / 2,  180 - s = (360 - alpha - beta - gamma) / 2,
+    //   s - alpha = (beta + gamma - alpha) / 2, etc.
+    let s = 0.5 * repro_sum(&[alpha_deg, beta_deg, gamma_deg]);
+    let s_comp = 0.5 * repro_sum(&[360.0, -alpha_deg, -beta_deg, -gamma_deg]);
+    let s_ma = 0.5 * repro_sum(&[beta_deg, gamma_deg, -alpha_deg]);
+    let s_mb = 0.5 * repro_sum(&[alpha_deg, gamma_deg, -beta_deg]);
+    let s_mc = 0.5 * repro_sum(&[alpha_deg, beta_deg, -gamma_deg]);
+    if !(s > 0.0 && s_comp >= 0.0 && s_ma >= 0.0 && s_mb >= 0.0 && s_mc >= 0.0) {
+        return invalid();
+    }
+
+    let (_, ca) = sincos_deg_dd(alpha_deg);
+    let (_, cb) = sincos_deg_dd(beta_deg);
+    let (sg, cg) = sincos_deg_dd(gamma_deg);
+
+    let bx_dd = dd_mul((b, 0.0), cg);
+    let by_dd = dd_mul((b, 0.0), sg);
+    let cx_dd = dd_mul((c, 0.0), cb);
+    let cb_cg = dd_mul(cb, cg);
+    let cy_num = dd_add(ca, (-cb_cg.0, -cb_cg.1));
+    let cy_dd = dd_div(dd_mul((c, 0.0), cy_num), sg);
+
+    let cz = if alpha_deg == 90.0 && beta_deg == 90.0 {
+        c
+    } else if s_comp == 0.0 || s_ma == 0.0 || s_mb == 0.0 || s_mc == 0.0 {
+        0.0
+    } else {
+        // sin(s) = sin(180 - s) when s > 90; using s_comp preserves all 53 bits as s -> 180.
+        let (sin_s, _) = if s > 90.0 {
+            sincos_deg_dd(s_comp)
+        } else {
+            sincos_deg_dd(s)
+        };
+        let (sin_ma, _) = sincos_deg_dd(s_ma);
+        let (sin_mb, _) = sincos_deg_dd(s_mb);
+        let (sin_mc, _) = sincos_deg_dd(s_mc);
+        let prod = dd_mul(dd_mul(sin_s, sin_ma), dd_mul(sin_mb, sin_mc));
+        let root = dd_sqrt(prod);
+        let omega = (2.0 * root.0, 2.0 * root.1);
+        let cz_dd = dd_div(dd_mul((c, 0.0), omega), sg);
+        let v = cz_dd.0 + cz_dd.1;
+        if v < 0.0 { 0.0 } else { v }
+    };
+
+    let bx = bx_dd.0 + bx_dd.1;
+    let by = by_dd.0 + by_dd.1;
+    let cx = cx_dd.0 + cx_dd.1;
+    let cy = cy_dd.0 + cy_dd.1;
+    let rows = [[a, 0.0, 0.0], [bx, by, 0.0], [cx, cy, cz]];
+    let geom = cell_geometry_certified(&rows, 0.0);
+
+    TriclinicCell {
+        h: [a, 0.0, 0.0, bx, by, 0.0, cx, cy, cz],
+        volume: geom.volume,
+        singular_values: geom.singular_values,
+        condition_number: geom.condition_number,
+        rank: geom.rank,
+        reserved: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1710,5 +1921,84 @@ mod tests {
             let mut out = [[0.0; 3]; 8];
             frame_rotate(&r, &identity, zero, zero, &mut out);
         }));
+    }
+
+    #[test]
+    fn deg_trig_exact_quadrants_and_crystallographic_angles() {
+        use crate::special::{cos_deg_certified, sin_deg_certified, sincos_deg_certified};
+
+        assert_eq!(sin_deg_certified(0.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(sin_deg_certified(-0.0).to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(cos_deg_certified(0.0), 1.0);
+        assert_eq!(sin_deg_certified(30.0), 0.5);
+        assert_eq!(sin_deg_certified(-30.0), -0.5);
+        assert_eq!(cos_deg_certified(60.0), 0.5);
+        assert_eq!(sin_deg_certified(90.0), 1.0);
+        assert_eq!(cos_deg_certified(90.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(cos_deg_certified(120.0), -0.5);
+        assert_eq!(sin_deg_certified(150.0), 0.5);
+        assert_eq!(sin_deg_certified(180.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(cos_deg_certified(180.0), -1.0);
+        assert_eq!(cos_deg_certified(240.0), -0.5);
+        assert_eq!(sin_deg_certified(270.0), -1.0);
+        assert_eq!(cos_deg_certified(270.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(cos_deg_certified(300.0), 0.5);
+        assert_eq!(sin_deg_certified(360.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(cos_deg_certified(360.0), 1.0);
+        assert_eq!(sincos_deg_certified(120.0).1, -0.5);
+        assert!(sin_deg_certified(f64::INFINITY).is_nan());
+        assert!(cos_deg_certified(f64::NAN).is_nan());
+
+        // Huge degree multiple of 360: 360 * 2^60 must reduce exactly to 0 deg.
+        let huge = ldexp_f64(360.0, 60);
+        assert_eq!(sin_deg_certified(huge), 0.0);
+        assert_eq!(cos_deg_certified(huge), 1.0);
+    }
+
+    #[test]
+    fn triclinic_cell_and_geometry_certified_exact_and_near_flat() {
+        // Orthorhombic cell: exact diagonal matrix and volume.
+        let ortho = triclinic_cell_certified(3.0, 4.0, 5.0, 90.0, 90.0, 90.0);
+        assert_eq!(
+            ortho.rows(),
+            [[3.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 5.0]]
+        );
+        assert_eq!(ortho.volume, 60.0);
+        assert_eq!(ortho.rank, 3);
+        assert!((ortho.singular_values[0] - 5.0).abs() <= 1e-14);
+        assert!((ortho.singular_values[2] - 3.0).abs() <= 1e-14);
+
+        // Hexagonal cell (90, 90, 120): exact bx = -a/2, cx = cy = 0, cz = c.
+        let hex = triclinic_cell_certified(4.0, 4.0, 6.0, 90.0, 90.0, 120.0);
+        assert_eq!(hex.h[3], -2.0);
+        assert_eq!(hex.h[6], 0.0);
+        assert_eq!(hex.h[7], 0.0);
+        assert_eq!(hex.h[8], 6.0);
+        assert_eq!(hex.rank, 3);
+        let expected_v = 4.0 * 4.0 * 6.0 * sqrt_f64(0.75);
+        assert!((hex.volume - expected_v).abs() <= 1e-13);
+
+        // Near-flat triclinic cell: alpha = beta = gamma = 120 - 1e-8 deg.
+        // Naive 1 - 3 cos^2 + 2 cos^3 loses > 8 digits; factored half-perimeter stays full precision.
+        let eps = 1e-8;
+        let flat = triclinic_cell_certified(1.0, 1.0, 1.0, 120.0 - eps, 120.0 - eps, 120.0 - eps);
+        assert!(flat.h[8] > 0.0 && flat.h[8].is_finite());
+        assert!(flat.volume > 0.0 && flat.volume.is_finite());
+        // Asymptotic volume for alpha=beta=gamma=120-eps: sqrt(3*pi*eps/180) * (3/2)^0.5 ...
+        // Specifically 2*sqrt(sin(1.5*eps_rad) * sin(60 deg)^3) ~= 2 * sqrt(1.5*eps_rad * (3*sqrt(3)/8)).
+        let eps_rad = eps * (core::f64::consts::PI / 180.0);
+        let asymp = 2.0 * sqrt_f64(1.5 * eps_rad * 0.75 * sqrt_f64(0.75));
+        assert!((flat.volume - asymp).abs() / asymp < 1e-6);
+
+        // ExactTripleAcc det(H) handles extreme cancellation: [[1e8, 1, 0], [1e8, 1+1e-8, 0], [0, 0, 1]].
+        let cancel_h = [[1e8, 1.0, 0.0], [1e8, 1.0 + 1e-8, 0.0], [0.0, 0.0, 1.0]];
+        let cg = cell_geometry_certified(&cancel_h, 0.0);
+        assert!((cg.signed_volume - 1.0).abs() <= 1e-7);
+        assert_eq!(cg.rank, 2); // sigma_min / sigma_max ~ 1e-16 < 8*eps
+
+        // Impossible angles (sum > 360) -> NaN and rank 0.
+        let bad = triclinic_cell_certified(1.0, 1.0, 1.0, 130.0, 130.0, 130.0);
+        assert!(bad.volume.is_nan());
+        assert_eq!(bad.rank, 0);
     }
 }

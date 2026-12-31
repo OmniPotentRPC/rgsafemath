@@ -1718,6 +1718,130 @@ fma_dispatch! {
     pub fn sincospi_certified(x: f64) -> (f64, f64) => sincospi_inline;
 }
 
+/// Exact `2^exp mod 360` for exact degree-angle reduction of huge binary64 integers (`|deg| >= 2^52`).
+#[inline]
+fn mod_pow2_360(mut exp: u32) -> u64 {
+    let mut base = 2_u64;
+    let mut acc = 1_u64;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            acc = (acc * base) % 360;
+        }
+        base = (base * base) % 360;
+        exp >>= 1;
+    }
+    acc
+}
+
+/// Reduce any finite degree angle to `(quadrant in 0..4, remainder in [-45, 45])` exactly.
+#[inline(always)]
+fn reduce_deg_exact(deg: f64) -> (u8, f64) {
+    const TWO52: f64 = 4_503_599_627_370_496.0;
+    if abs_f64(deg) < TWO52 {
+        let q = floor_f64(deg / 90.0 + 0.5);
+        let r = fma_f64(-q, 90.0, deg);
+        let quad = (q as i64).rem_euclid(4) as u8;
+        (quad, r)
+    } else {
+        let (neg, ma, ea) = crate::cert::decode_f64(deg);
+        let mut rem = ((ma % 360) * mod_pow2_360(ea as u32)) % 360;
+        if neg && rem != 0 {
+            rem = 360 - rem;
+        }
+        let q = (rem + 45) / 90;
+        let quad = (q & 3) as u8;
+        let r = (rem as i64 - (q as i64) * 90) as f64;
+        (quad, r)
+    }
+}
+
+/// Double-double `(sin(deg * pi / 180), cos(deg * pi / 180))` with exact quadrant symmetry
+/// and exact `{0, +-0.5, +-1}` at every multiple of `30` and `90` degrees.
+#[inline(always)]
+pub(crate) fn sincos_deg_dd(deg: f64) -> ((f64, f64), (f64, f64)) {
+    if !deg.is_finite() {
+        let nan = if deg.is_nan() {
+            quiet_nan(deg)
+        } else {
+            f64::NAN
+        };
+        return ((nan, 0.0), (nan, 0.0));
+    }
+    if deg == 0.0 {
+        return ((deg, deg), (1.0, 0.0));
+    }
+    let (quad, r) = reduce_deg_exact(deg);
+    let (sin_r, cos_r) = if r == 0.0 {
+        ((0.0, 0.0), (1.0, 0.0))
+    } else if r == 30.0 {
+        ((0.5, 0.0), dd_sqrt((0.75, 0.0)))
+    } else if r == -30.0 {
+        ((-0.5, 0.0), dd_sqrt((0.75, 0.0)))
+    } else if abs_f64(r) < 1e-100 {
+        let pi_dd = (f64::from_bits(TRIG_D1_HI[0]), f64::from_bits(TRIG_D1_LO[0]));
+        let (q_hi, q_lo) = dd_div(pi_dd, (180.0, 0.0));
+        let s = copysign_f64(mul_tiny(q_hi, q_lo, abs_f64(r)), r);
+        ((s, 0.0), (1.0, 0.0))
+    } else {
+        let x0 = r / 180.0;
+        let x1 = fma_f64(-x0, 180.0, r) / 180.0;
+        let x = fast_two_sum(x0, x1);
+        let (w, w_lo) = dd_mul(x, x);
+        let (s_hi, s_lo) = trig_sum_dd(0.0, x, trig_series(w, w_lo, f64::from_bits(0)));
+        let (c_hi, c_lo) = trig_sum_dd(1.0, (w, w_lo), trig_series(w, w_lo, f64::from_bits(1)));
+        (fast_two_sum(s_hi, s_lo), fast_two_sum(c_hi, c_lo))
+    };
+
+    let neg = |(h, l): (f64, f64)| -> (f64, f64) {
+        if h == 0.0 && l == 0.0 {
+            (0.0, 0.0)
+        } else {
+            (-h, -l)
+        }
+    };
+    match quad {
+        0 => (sin_r, cos_r),
+        1 => (cos_r, neg(sin_r)),
+        2 => (neg(sin_r), neg(cos_r)),
+        _ => (neg(cos_r), sin_r),
+    }
+}
+
+#[inline(always)]
+fn sin_deg_inline(deg: f64) -> f64 {
+    let ((s_hi, s_lo), _) = sincos_deg_dd(deg);
+    s_hi + s_lo
+}
+
+#[inline(always)]
+fn cos_deg_inline(deg: f64) -> f64 {
+    let (_, (c_hi, c_lo)) = sincos_deg_dd(deg);
+    c_hi + c_lo
+}
+
+#[inline(always)]
+fn sincos_deg_inline(deg: f64) -> (f64, f64) {
+    let ((s_hi, s_lo), (c_hi, c_lo)) = sincos_deg_dd(deg);
+    (s_hi + s_lo, c_hi + c_lo)
+}
+
+fma_dispatch! {
+    /// Certified sine of an angle in degrees with exact quadrant reduction and exact
+    /// `{0, +-0.5, +-1}` at every multiple of `30` and `90` degrees.
+    pub fn sin_deg_certified(deg: f64) -> f64 => sin_deg_inline;
+}
+
+fma_dispatch! {
+    /// Certified cosine of an angle in degrees with exact quadrant reduction and exact
+    /// `{0, +-0.5, +-1}` at every multiple of `30` and `90` degrees.
+    pub fn cos_deg_certified(deg: f64) -> f64 => cos_deg_inline;
+}
+
+fma_dispatch! {
+    /// Certified `(sin_deg, cos_deg)` from a single exact quadrant reduction.
+    pub fn sincos_deg_certified(deg: f64) -> (f64, f64) => sincos_deg_inline;
+}
+
 // ============================================================================
 // 4b. sinhc_pair: (sinh(x)/x, (x*cosh(x) - sinh(x))/x^3)
 // ============================================================================
@@ -1898,6 +2022,13 @@ pub fn log_sum_exp_certified(xs: &[f64]) -> f64 {
     if xs.is_empty() {
         return f64::NEG_INFINITY;
     }
+    if xs.len() >= 16 {
+        // A NaN near the start costs no more than the look at it.
+        if xs[..16].iter().any(|x| x.is_nan()) {
+            return f64::NAN;
+        }
+        return log_sum_exp_vectors(xs);
+    }
     let mut max_idx = 0usize;
     let mut max_val = xs[0];
     if max_val.is_nan() {
@@ -1915,31 +2046,6 @@ pub fn log_sum_exp_certified(xs: &[f64]) -> f64 {
     if max_val.is_infinite() {
         return max_val;
     }
-    if xs.len() >= 16 {
-        let mut d_buf = [0.0_f64; 256];
-        let mut e_buf = [0.0_f64; 256];
-        let mut acc = Sum2::new();
-        let mut offset = 0usize;
-        while offset < xs.len() {
-            let chunk_n = (xs.len() - offset).min(256);
-            let mut has_any = false;
-            for k in 0..chunk_n {
-                let d = xs[offset + k] - max_val;
-                if offset + k == max_idx || d <= -746.0 {
-                    d_buf[k] = -1000.0;
-                } else {
-                    d_buf[k] = d;
-                    has_any = true;
-                }
-            }
-            if has_any {
-                exp_certified_slice(&d_buf[..chunk_n], &mut e_buf[..chunk_n]);
-                acc.step(sum2(&e_buf[..chunk_n]));
-            }
-            offset += chunk_n;
-        }
-        return max_val + ln1p_certified(acc.value());
-    }
     let mut acc = Sum2::new();
     for (i, &v) in xs.iter().enumerate() {
         if i == max_idx {
@@ -1951,6 +2057,296 @@ pub fn log_sum_exp_certified(xs: &[f64]) -> f64 {
         }
     }
     max_val + ln1p_certified(acc.value())
+}
+
+/// [`log_sum_exp_certified`] of 16 values or more, of which the first 16 are not NaN.
+///
+/// The frame of the blocks comes after the test of the others.
+#[inline(never)]
+fn log_sum_exp_vectors(xs: &[f64]) -> f64 {
+    match first_max(xs) {
+        None => f64::NAN,
+        Some(at) if xs.len() <= 32 => log_sum_exp_blocks::<32>(xs, at),
+        Some(at) if xs.len() <= 64 => log_sum_exp_blocks::<64>(xs, at),
+        Some(at) => log_sum_exp_blocks::<256>(xs, at),
+    }
+}
+
+/// [`log_sum_exp_vectors`] in blocks of 256.
+///
+/// A slice of at most `N` values is one block, so it can take a smaller frame. `at` is the
+/// place of the maximum.
+#[inline(never)]
+fn log_sum_exp_blocks<const N: usize>(xs: &[f64], at: usize) -> f64 {
+    let max = xs[at];
+    if max.is_infinite() {
+        return max;
+    }
+    let mut acc = Sum2::new();
+    let mut shifted = [0.0; N];
+    let mut terms = [0.0; N];
+    for (part, xs) in xs.chunks(N).enumerate() {
+        let (shifted, terms) = (&mut shifted[..xs.len()], &mut terms[..xs.len()]);
+        if shift(xs, max, at.checked_sub(N * part), shifted) {
+            exp_certified_slice(shifted, terms);
+            acc.step(sum2(terms));
+        }
+    }
+    max + ln1p_certified(acc.value())
+}
+
+/// A function whose loops the compiler puts into vectors, for AVX2 as well.
+macro_rules! in_vectors {
+    ($(#[$meta:meta])* fn $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty $body:block) => {
+        $(#[$meta])*
+        fn $name($($arg: $ty),+) -> $ret {
+            #[inline(always)]
+            fn plain($($arg: $ty),+) -> $ret $body
+            #[cfg(all(feature = "std", target_arch = "x86_64"))]
+            {
+                #[target_feature(enable = "avx2")]
+                fn with_avx2($($arg: $ty),+) -> $ret {
+                    plain($($arg),+)
+                }
+                if std::is_x86_feature_detected!("avx2") {
+                    // Safety: the CPU has AVX2.
+                    return unsafe { with_avx2($($arg),+) };
+                }
+            }
+            plain($($arg),+)
+        }
+    };
+}
+
+/// The two scans of [`log_sum_exp_certified`] in vectors of eight.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+mod scans_avx512 {
+    use core::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn load(xs: &[f64; 8]) -> __m512d {
+        // Safety: the array has eight values.
+        unsafe { _mm512_loadu_pd(xs.as_ptr()) }
+    }
+
+    /// The values of a slice shorter than eight, and `rest` in the other lanes.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn load_part(xs: &[f64], rest: __m512d) -> __m512d {
+        let lanes = (1 << xs.len().min(7)) - 1;
+        // Safety: the mask leaves out every lane past the end of `xs`.
+        unsafe { _mm512_mask_loadu_pd(rest, lanes, xs.as_ptr()) }
+    }
+
+    /// See [`super::first_max`].
+    #[target_feature(enable = "avx512f")]
+    pub(super) fn first_max(xs: &[f64]) -> Option<usize> {
+        let low = _mm512_set1_pd(f64::NEG_INFINITY);
+        let (mut first, mut top) = (0, f64::NEG_INFINITY);
+        for (part, xs) in xs.chunks(256).enumerate() {
+            let (xs, rest) = xs.as_chunks::<8>();
+            let (fours, few) = xs.as_chunks::<4>();
+            let mut max = [low; 4];
+            for xs in fours {
+                let x = [load(&xs[0]), load(&xs[1]), load(&xs[2]), load(&xs[3])];
+                let nan = _mm512_cmp_pd_mask::<_CMP_UNORD_Q>(x[0], x[1])
+                    | _mm512_cmp_pd_mask::<_CMP_UNORD_Q>(x[2], x[3]);
+                if nan != 0 {
+                    return None;
+                }
+                for (max, x) in max.iter_mut().zip(x) {
+                    *max = _mm512_max_pd(x, *max);
+                }
+            }
+            let [mut a, b, c, d] = max;
+            a = _mm512_max_pd(_mm512_max_pd(a, b), _mm512_max_pd(c, d));
+            let mut nan = 0;
+            for xs in few {
+                let x = load(xs);
+                nan |= _mm512_cmp_pd_mask::<_CMP_UNORD_Q>(x, x);
+                a = _mm512_max_pd(x, a);
+            }
+            if !rest.is_empty() {
+                let x = load_part(rest, low);
+                nan |= _mm512_cmp_pd_mask::<_CMP_UNORD_Q>(x, x);
+                a = _mm512_max_pd(x, a);
+            }
+            if nan != 0 {
+                return None;
+            }
+            let max = _mm512_reduce_max_pd(a);
+            if max > top {
+                (first, top) = (256 * part, max);
+            }
+        }
+        let top = _mm512_set1_pd(top);
+        let (eights, rest) = xs[first..].as_chunks::<8>();
+        for (i, xs) in eights.iter().enumerate() {
+            let found = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(load(xs), top);
+            if found != 0 {
+                return Some(first + 8 * i + found.trailing_zeros() as usize);
+            }
+        }
+        let x = load_part(rest, _mm512_set1_pd(f64::NAN));
+        let found = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(x, top);
+        (found != 0).then(|| first + 8 * eights.len() + found.trailing_zeros() as usize)
+    }
+
+    /// See [`super::shift`].
+    #[target_feature(enable = "avx512f")]
+    pub(super) fn shift(xs: &[f64], max: f64, at: Option<usize>, out: &mut [f64]) -> bool {
+        let (max, least) = (_mm512_set1_pd(max), _mm512_set1_pd(-746.0));
+        let sink = _mm512_set1_pd(-1000.0);
+        let mut left = 0;
+        let (xs, xs_rest) = xs.as_chunks::<8>();
+        let (outs, out_rest) = out.as_chunks_mut::<8>();
+        for (xs, out) in xs.iter().zip(outs) {
+            let d = _mm512_sub_pd(load(xs), max);
+            let keep = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(d, least);
+            // Safety: the array has eight values.
+            unsafe { _mm512_storeu_pd(out.as_mut_ptr(), _mm512_mask_blend_pd(keep, sink, d)) };
+            left += keep.count_ones();
+        }
+        let d = _mm512_sub_pd(load_part(xs_rest, _mm512_set1_pd(f64::NEG_INFINITY)), max);
+        let keep = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(d, least);
+        let lanes = (1 << out_rest.len().min(7)) - 1;
+        // Safety: the mask leaves out every lane past the end of `out`.
+        unsafe {
+            let d = _mm512_mask_blend_pd(keep, sink, d);
+            _mm512_mask_storeu_pd(out_rest.as_mut_ptr(), lanes, d);
+        }
+        left += keep.count_ones();
+        if let Some(out) = at.and_then(|at| out.get_mut(at)) {
+            // The distance of the maximum is zero, so it was counted.
+            *out = -1000.0;
+            left -= 1;
+        }
+        left != 0
+    }
+}
+
+/// The place of the first of the largest values. `None` with a NaN after the first 16 values,
+/// which the caller has tested.
+#[inline]
+fn first_max(xs: &[f64]) -> Option<usize> {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("avx512f") {
+        // Safety: the CPU has AVX-512F.
+        return unsafe { scans_avx512::first_max(xs) };
+    }
+    if xs.len() >= 64 {
+        return first_max_long(xs);
+    }
+    let (tested, rest) = xs.split_at(16);
+    let (mut at, mut max) = (0, xs[0]);
+    for (i, &x) in tested.iter().enumerate() {
+        if x > max {
+            (at, max) = (i, x);
+        }
+    }
+    for (i, &x) in (16..).zip(rest) {
+        if x.is_nan() {
+            return None;
+        }
+        if x > max {
+            (at, max) = (i, x);
+        }
+    }
+    Some(at)
+}
+
+in_vectors! {
+    /// [`first_max`] of a slice that repays the setup.
+    fn first_max_long(xs: &[f64]) -> Option<usize> {
+        let (mut first, mut top) = (0, f64::NEG_INFINITY);
+        for (part, xs) in xs.chunks(256).enumerate() {
+            let nans = |xs: &[f64]| xs.iter().fold(0, |any, x| any | u64::from(x.is_nan()));
+            if xs.chunks(32).any(|xs| nans(xs) != 0) {
+                return None;
+            }
+            let mut max = [f64::NEG_INFINITY; 16];
+            let mut step = |xs: &[f64]| {
+                for (max, &x) in max.iter_mut().zip(xs) {
+                    *max = if x > *max { x } else { *max };
+                }
+            };
+            let (lanes, rest) = xs.as_chunks::<16>();
+            lanes.iter().for_each(|xs| step(xs));
+            step(rest);
+            let max = max.into_iter().fold(top, f64::max);
+            if max > top {
+                (first, top) = (256 * part, max);
+            }
+        }
+        let at = xs[first..].iter().position(|&x| x == top)?;
+        Some(first + at)
+    }
+}
+
+/// `out = xs - max`, with -1000 for a term that underflows and for the entry `at`, if it is
+/// one of these. Returns whether another term is left.
+#[inline]
+fn shift(xs: &[f64], max: f64, at: Option<usize>, out: &mut [f64]) -> bool {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("avx512f") {
+        // Safety: the CPU has AVX-512F.
+        return unsafe { scans_avx512::shift(xs, max, at, out) };
+    }
+    shift_loop(xs, max, at, out)
+}
+
+in_vectors! {
+    /// [`shift`] one value at a time.
+    fn shift_loop(xs: &[f64], max: f64, at: Option<usize>, out: &mut [f64]) -> bool {
+        for (out, x) in out.iter_mut().zip(xs) {
+            let d = x - max;
+            *out = if d <= -746.0 { -1000.0 } else { d };
+        }
+        if let Some(out) = at.and_then(|at| out.get_mut(at)) {
+            *out = -1000.0;
+        }
+        out.iter().fold(0, |any, &d| any | u64::from(d > -746.0)) != 0
+    }
+}
+
+/// One [`log_sum_exp_certified`] per row of a C-contiguous `rows × width` matrix.
+///
+/// An empty width writes negative infinity.
+pub fn log_sum_exp_rows(data: &[f64], width: usize, out: &mut [f64]) {
+    if width == 0 {
+        out.fill(f64::NEG_INFINITY);
+        return;
+    }
+    assert_eq!(
+        data.len(),
+        out.len() * width,
+        "log_sum_exp_rows: length mismatch"
+    );
+    for (slot, row) in out.iter_mut().zip(data.chunks_exact(width)) {
+        *slot = log_sum_exp_certified(row);
+    }
+}
+
+/// Log-softmax along the last axis, one row at a time inside this kernel.
+///
+/// `data` and `out` have the same length. `width` is the reduced axis.
+pub fn log_softmax_rows(data: &[f64], width: usize, out: &mut [f64]) {
+    assert_eq!(data.len(), out.len(), "log_softmax_rows: length mismatch");
+    if width == 0 {
+        return;
+    }
+    assert_eq!(
+        data.len() % width,
+        0,
+        "log_softmax_rows: width does not divide the buffer"
+    );
+    for (out, row) in out.chunks_exact_mut(width).zip(data.chunks_exact(width)) {
+        let total = log_sum_exp_certified(row);
+        for (out, x) in out.iter_mut().zip(row) {
+            *out = x - total;
+        }
+    }
 }
 
 // ============================================================================
@@ -2053,10 +2449,285 @@ pub fn sincospi_certified_slice(xs: &[f64], s_out: &mut [f64], c_out: &mut [f64]
     map_slice::<SinCosPi, 2>(xs, [s_out, c_out]);
 }
 
+/// 12-point Gauss-Legendre positive nodes and weights on `[-1, 1]`, verified to 120 bits.
+const GL12_NODES: [f64; 6] = [
+    0.981_560_634_246_719_3,
+    0.904_117_256_370_474_9,
+    0.769_902_674_194_304_7,
+    0.587_317_954_286_617_5,
+    0.367_831_498_998_180_2,
+    0.125_233_408_511_468_9,
+];
+
+const GL12_WEIGHTS: [f64; 6] = [
+    0.047_175_336_386_511_83,
+    0.106_939_325_995_318_43,
+    0.160_078_328_543_346_23,
+    0.203_167_426_723_065_92,
+    0.233_492_536_538_354_8,
+    0.249_147_045_813_402_78,
+];
+
+/// Double-double split of `2 / sqrt(pi)`.
+const FRAC_2_SQRT_PI_HI: f64 = core::f64::consts::FRAC_2_SQRT_PI;
+const FRAC_2_SQRT_PI_LO: f64 = 1.474_514_954_580_286e-17;
+
+/// Evaluates `(2 / sqrt(pi)) * half_width * sum_k w_k * [exp(-(m + h x_k)^2) + exp(-(m - h x_k)^2)]`
+/// with exact midpoint exponent reduction so subnormal tails (`m <= 27.2`) do not underflow early.
+///
+/// Requires `m >= 0`, `half_width >= 0`, and `2 * m * half_width + half_width^2 <= 2.5`.
+fn erf_gl12_integral(m_hi: f64, m_lo: f64, h_hi: f64, h_lo: f64) -> f64 {
+    let (m2_hi, m2_lo) = two_prod_fma(m_hi, m_hi);
+    let (ms_hi, ms_lo) = two_sum(m2_hi, m2_lo + 2.0 * m_hi * m_lo);
+    if ms_hi > 750.0 {
+        return 0.0;
+    }
+    let k_pow = (ms_hi / crate::elem::LN2_HI) as i32;
+    let kf = k_pow as f64;
+    let (kl_hi, kl_lo) = two_prod_fma(kf, crate::elem::LN2_HI);
+    let rem = (ms_hi - kl_hi) + (ms_lo - kl_lo - kf * crate::elem::LN2_LO);
+
+    let mut q_sum = Sum2::new();
+    for (&xk, &wk) in GL12_NODES.iter().zip(&GL12_WEIGHTS) {
+        let u = h_hi * xk;
+        let two_m_u = 2.0 * m_hi * u;
+        let u2 = u * u;
+        let e_plus = exp_certified(-(two_m_u + u2 + rem));
+        let e_minus = exp_certified((two_m_u - u2) - rem);
+        q_sum.add(wk * (e_plus + e_minus));
+    }
+    let q = q_sum.value();
+    let (c_hi, c_lo) = dd_mul((FRAC_2_SQRT_PI_HI, FRAC_2_SQRT_PI_LO), (h_hi, h_lo));
+    let (p_hi, p_lo) = dd_mul((c_hi, c_lo), (q, 0.0));
+    crate::siam::ldexp_f64(p_hi + p_lo, -k_pow)
+}
+
+/// Cancellation-free certified difference `erf(a) - erf(b)`.
+///
+/// Avoids catastrophic cancellation both in the same-sign tail regime (`|a|, |b| >= 6`, where
+/// naive `erf(a)` and `erf(b)` both round to `+-1`) and for near-coincident arguments (`a ~ b`),
+/// using strictly positive 12-point Gauss-Legendre quadrature with exact midpoint exponent
+/// splitting when `|a^2 - b^2| <= 2` and certified `erfc` / `erf` differences otherwise.
+#[must_use]
+pub fn erf_diff_certified(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        return quiet_nan(a);
+    }
+    if b.is_nan() {
+        return quiet_nan(b);
+    }
+    if a == b {
+        return 0.0;
+    }
+    if a.is_infinite() {
+        if a > 0.0 {
+            if b == f64::NEG_INFINITY {
+                return 2.0;
+            }
+            return if b >= 0.0 {
+                erfc_certified(b)
+            } else {
+                (1.0 + erf_certified(-b)).min(2.0)
+            };
+        }
+        if b == f64::INFINITY {
+            return -2.0;
+        }
+        return -erf_diff_certified(f64::INFINITY, -b);
+    }
+    if b.is_infinite() {
+        return -erf_diff_certified(b, a);
+    }
+    if a > 0.0 && b < 0.0 {
+        return (erf_certified(a) + erf_certified(-b)).min(2.0);
+    }
+    if a < 0.0 && b > 0.0 {
+        return -(erf_certified(-a) + erf_certified(b)).min(2.0);
+    }
+    if b == 0.0 {
+        return erf_certified(a);
+    }
+    if a == 0.0 {
+        return -erf_certified(b);
+    }
+
+    // Both `a` and `b` are finite, nonzero, and have the same sign.
+    // Reduce to `0 < lo < hi` with odd symmetry `erf(-x) = -erf(x)`.
+    let (lo, hi, sign) = if a > 0.0 {
+        if a > b { (b, a, 1.0) } else { (a, b, -1.0) }
+    } else {
+        let aa = -a;
+        let bb = -b;
+        if aa > bb {
+            (bb, aa, -1.0)
+        } else {
+            (aa, bb, 1.0)
+        }
+    };
+
+    if lo > 27.3 {
+        return 0.0;
+    }
+
+    let (d_hi, d_lo) = two_sum(hi, -lo);
+    let (s_hi, s_lo) = two_sum(hi, lo);
+    let delta_sq = d_hi * s_hi;
+    let mag = if delta_sq <= 2.0 {
+        erf_gl12_integral(0.5 * s_hi, 0.5 * s_lo, 0.5 * d_hi, 0.5 * d_lo)
+    } else if lo >= 0.5 {
+        erfc_certified(lo) - erfc_certified(hi)
+    } else {
+        erf_certified(hi) - erf_certified(lo)
+    };
+    sign * mag
+}
+
+/// Certified Ewald range-separated Coulomb splitting kernel `[erf(alpha * r) - erf(beta * r)] / r`.
+///
+/// Smoothly removes both the `r -> 0` removable `0 / 0` singularity (exact limit
+/// `(2 / sqrt(pi)) * (alpha - beta)`) and tail/near-coincident cancellation (`alpha ~ beta` or
+/// large `alpha * r, beta * r`), preserving even symmetry in `r`.
+#[must_use]
+pub fn ewald_split_lambda_certified(alpha: f64, beta: f64, r: f64) -> f64 {
+    if !alpha.is_finite() || !beta.is_finite() || r.is_nan() {
+        return f64::NAN;
+    }
+    if alpha == beta {
+        return 0.0;
+    }
+    let ar = abs_f64(r);
+    if ar.is_infinite() {
+        return 0.0;
+    }
+    let (d_hi, d_lo) = two_sum(alpha, -beta);
+    if ar == 0.0 {
+        let (p_hi, p_lo) = dd_mul((FRAC_2_SQRT_PI_HI, FRAC_2_SQRT_PI_LO), (d_hi, d_lo));
+        return p_hi + p_lo;
+    }
+
+    let (s_hi, s_lo) = two_sum(alpha, beta);
+    let sign_ab = if d_hi >= 0.0 { 1.0 } else { -1.0 };
+    let abs_d_hi = abs_f64(d_hi);
+    let abs_d_lo = sign_ab * d_lo;
+    let abs_s_hi = abs_f64(s_hi);
+    let abs_s_lo = if s_hi >= 0.0 { s_lo } else { -s_lo };
+
+    // Use the denominator-free positive integral whenever `r * (alpha - beta)` and `r * (alpha + beta)`
+    // satisfy `|r^2 * (alpha^2 - beta^2)| <= 2.0` and `alpha`, `beta` have the same sign (or `r` is
+    // small enough that the full integrand stays within `<= 2.0` of the midpoint).
+    let ar_d = ar * abs_d_hi;
+    let ar_s = ar * abs_s_hi;
+    let same_sign_or_zero = (alpha >= 0.0 && beta >= 0.0) || (alpha <= 0.0 && beta <= 0.0);
+    let use_integral = if same_sign_or_zero {
+        ar_d.is_finite() && ar_s.is_finite() && (ar_d * ar_s) <= 2.0
+    } else {
+        let max_ab = abs_f64(alpha).max(abs_f64(beta));
+        let bound = ar * max_ab;
+        bound.is_finite() && bound <= 1.25
+    };
+
+    if use_integral {
+        // `(2 / sqrt(pi)) * (alpha - beta) * 0.5 * int_{-1}^1 exp(-r^2 * (m + h * xi)^2) dxi`
+        // where `m = 0.5 * (alpha + beta)`, `h = 0.5 * (alpha - beta)`.
+        let (rm_hi, rm_lo) = two_prod_fma(ar, 0.5 * abs_s_hi);
+        let rm_err = rm_lo + ar * (0.5 * abs_s_lo);
+        let rh = fma_f64(ar, 0.5 * abs_d_hi, ar * (0.5 * abs_d_lo));
+        let (m2_hi, m2_lo) = two_prod_fma(rm_hi, rm_hi);
+        let (ms_hi, ms_lo) = two_sum(m2_hi, m2_lo + 2.0 * rm_hi * rm_err);
+        if ms_hi > 750.0 {
+            return 0.0;
+        }
+        let k_pow = (ms_hi / crate::elem::LN2_HI) as i32;
+        let kf = k_pow as f64;
+        let (kl_hi, kl_lo) = two_prod_fma(kf, crate::elem::LN2_HI);
+        let rem = (ms_hi - kl_hi) + (ms_lo - kl_lo - kf * crate::elem::LN2_LO);
+
+        let mut q_sum = Sum2::new();
+        for (&xk, &wk) in GL12_NODES.iter().zip(&GL12_WEIGHTS) {
+            let u = rh * xk;
+            let two_m_u = 2.0 * rm_hi * u;
+            let u2 = u * u;
+            let e_plus = exp_certified(-(two_m_u + u2 + rem));
+            let e_minus = exp_certified((two_m_u - u2) - rem);
+            q_sum.add(wk * (e_plus + e_minus));
+        }
+        let half_q = 0.5 * q_sum.value();
+        let (c_hi, c_lo) = dd_mul((FRAC_2_SQRT_PI_HI, FRAC_2_SQRT_PI_LO), (d_hi, d_lo));
+        let (p_hi, p_lo) = dd_mul((c_hi, c_lo), (half_q, 0.0));
+        return crate::siam::ldexp_f64(p_hi + p_lo, -k_pow);
+    }
+
+    let ar_a = alpha * ar;
+    let ar_b = beta * ar;
+    erf_diff_certified(ar_a, ar_b) / ar
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::lanes::check_limits;
+
+    /// One value at a time, with the terms in the blocks of [`log_sum_exp_certified`].
+    fn log_sum_exp_scan(xs: &[f64]) -> f64 {
+        let (mut at, mut max) = (0, f64::NEG_INFINITY);
+        for (i, &x) in xs.iter().enumerate() {
+            if x.is_nan() {
+                return f64::NAN;
+            }
+            if x > max {
+                (at, max) = (i, x);
+            }
+        }
+        if max.is_infinite() {
+            return max;
+        }
+        let mut acc = Sum2::new();
+        let term = |(i, x): (usize, &f64)| match x - max {
+            d if i != at && d > -746.0 => exp_certified(d),
+            _ => 0.0,
+        };
+        let terms: alloc::vec::Vec<f64> = xs.iter().enumerate().map(term).collect();
+        for block in terms.chunks(if xs.len() < 16 { 1 } else { 256 }) {
+            if block.iter().any(|&term| term != 0.0) {
+                acc.step(sum2(block));
+            }
+        }
+        max + ln1p_certified(acc.value())
+    }
+
+    #[test]
+    fn log_sum_exp_matches_a_scalar_scan() {
+        let odd = [
+            0.0,
+            -0.0,
+            7.0,
+            7.0,
+            -739.5,
+            -800.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for n in (0..70).chain([255, 256, 257, 272, 1000]) {
+            let xs: alloc::vec::Vec<f64> = (0..n).map(|i| ((i * 17) % 101) as f64 * 0.05).collect();
+            for (seed, odd) in (0..).zip(odd) {
+                for zero in [false, true] {
+                    let mut xs = if zero {
+                        alloc::vec![-0.0; n]
+                    } else {
+                        xs.clone()
+                    };
+                    for place in [n / 2, (seed * 31) % n.max(1), n.saturating_sub(1)] {
+                        if let Some(x) = xs.get_mut(place) {
+                            *x = odd;
+                        }
+                        let (got, want) = (log_sum_exp_certified(&xs), log_sum_exp_scan(&xs));
+                        assert_eq!(got.to_bits(), want.to_bits(), "{n} {odd} {place} {zero}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn lanes_cover_their_intervals() {
@@ -2716,5 +3387,56 @@ mod tests {
         assert_eq!(sinpi_certified(x), sinpi_certified(0.125));
         assert_eq!(cospi_certified(x), cospi_certified(0.125));
         assert!(sinpi_certified(f64::INFINITY).is_nan() && cospi_certified(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn erf_diff_and_ewald_split_lambda_cancellation_free() {
+        assert_eq!(erf_diff_certified(3.0, 3.0), 0.0);
+        assert_eq!(erf_diff_certified(f64::INFINITY, f64::INFINITY), 0.0);
+        assert_eq!(erf_diff_certified(f64::INFINITY, f64::NEG_INFINITY), 2.0);
+        assert_eq!(erf_diff_certified(f64::NEG_INFINITY, f64::INFINITY), -2.0);
+        assert!(erf_diff_certified(f64::NAN, 1.0).is_nan());
+
+        // Odd & antisymmetry.
+        let d_pos = erf_diff_certified(4.2, 3.9);
+        assert_eq!(erf_diff_certified(3.9, 4.2), -d_pos);
+        assert_eq!(erf_diff_certified(-4.2, -3.9), -d_pos);
+
+        // Large same-sign tail where naive `erf(10) - erf(10 - 1e-10)` is identically 0.0.
+        let a = 10.0;
+        let b = 10.0 - 1.0e-10;
+        let exact_approx =
+            core::f64::consts::FRAC_2_SQRT_PI * (a - b) * exp_certified(-0.25 * (a + b) * (a + b));
+        let got = erf_diff_certified(a, b);
+        assert!(got > 0.0, "got={got:e}");
+        assert!(
+            (got - exact_approx).abs() <= 1.0e-13 * exact_approx,
+            "got={got:e} expected={exact_approx:e}"
+        );
+
+        // Separated tail agrees with `erfc(b) - erfc(a)`.
+        let sep = erf_diff_certified(5.0, 3.0);
+        let ref_sep = erfc_certified(3.0) - erfc_certified(5.0);
+        assert!((sep - ref_sep).abs() <= 4.0 * f64::EPSILON * ref_sep);
+
+        // Subnormal tail does not prematurely underflow.
+        let sub = erf_diff_certified(26.8, 26.79);
+        assert!(sub > 0.0 && sub.is_finite(), "sub={sub:e}");
+
+        // Ewald split lambda: exact removable singularity at r = 0 and tiny r.
+        let lim = core::f64::consts::FRAC_2_SQRT_PI * (1.7 - 0.5);
+        assert!((ewald_split_lambda_certified(1.7, 0.5, 0.0) - lim).abs() <= 4.0 * f64::EPSILON);
+        assert!(
+            (ewald_split_lambda_certified(1.7, 0.5, 1.0e-150) - lim).abs() <= 4.0 * f64::EPSILON
+        );
+        // Even in r.
+        let lam_r = ewald_split_lambda_certified(2.5, 0.7, 1.3);
+        assert_eq!(ewald_split_lambda_certified(2.5, 0.7, -1.3), lam_r);
+        // Tail cancellation eliminated in Ewald split.
+        let lam_tail = ewald_split_lambda_certified(10.0, 10.0 - 1.0e-10, 1.0);
+        assert!(
+            (lam_tail - exact_approx).abs() <= 1.0e-13 * exact_approx,
+            "lam_tail={lam_tail:e} expected={exact_approx:e}"
+        );
     }
 }

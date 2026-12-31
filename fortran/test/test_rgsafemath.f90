@@ -100,6 +100,18 @@ program test_rgsafemath
     error stop "atan_certified failed"
   end if
 
+  if (abs(asin_certified(0.5_wp) - asin(0.5_wp)) > 1.0e-15_wp) then
+    error stop "asin_certified failed"
+  end if
+
+  if (abs(acos_certified(0.5_wp) - acos(0.5_wp)) > 1.0e-15_wp) then
+    error stop "acos_certified failed"
+  end if
+
+  if (abs(atan2_certified(1.0_wp, 1.0_wp) - atan2(1.0_wp, 1.0_wp)) > 1.0e-15_wp) then
+    error stop "atan2_certified failed"
+  end if
+
   if (abs(one_minus_sum([1.0_wp - 2.0_wp**(-20), 2.0_wp**(-21)]) - 2.0_wp**(-21)) > 0.0_wp) then
     error stop "one_minus_sum failed"
   end if
@@ -254,6 +266,34 @@ program test_rgsafemath
 
   if (abs(blue_norm2([3.0e305_wp, 4.0e305_wp]) / 5.0e305_wp - 1.0_wp) > 1.0e-15_wp) then
     error stop "blue_norm2 failed"
+  end if
+  if (transfer(blue_norm2_tuned([3.0e305_wp, 4.0e305_wp]), 0_int64) /= &
+      transfer(blue_norm2([3.0e305_wp, 4.0e305_wp]), 0_int64)) then
+    error stop "blue_norm2_tuned failed"
+  end if
+  if (transfer(blue_norm2_tuned([3.0_wp, 4.0_wp], 2048, 0), 0_int64) /= &
+      transfer(blue_norm2([3.0_wp, 4.0_wp]), 0_int64)) then
+    error stop "blue_norm2_tuned options failed"
+  end if
+  if (transfer(dot2_tuned([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp], 2048, 0), 0_int64) /= &
+      transfer(dot2([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp]), 0_int64)) then
+    error stop "dot2_tuned failed"
+  end if
+  if (transfer(dot2_tuned([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp], proof=2), 0_int64) /= &
+      transfer(dot2([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp]), 0_int64)) then
+    error stop "dot2_tuned proof failed"
+  end if
+  if (transfer(dot2_tuned_floor([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp]), 0_int64) /= &
+      transfer(dot2_tuned([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp]), 0_int64)) then
+    error stop "dot2_tuned_floor failed"
+  end if
+  if (transfer(dot2_tuned_floor([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp], product_floor=5), 0_int64) /= &
+      transfer(dot2([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp]), 0_int64)) then
+    error stop "dot2_tuned_floor bits failed"
+  end if
+  if (transfer(blue_norm2_tuned([3.0_wp, 4.0_wp], share=1, proof=1), 0_int64) /= &
+      transfer(blue_norm2([3.0_wp, 4.0_wp]), 0_int64)) then
+    error stop "blue_norm2_tuned schedule failed"
   end if
 
   call safe_givens(3.0e305_wp, 4.0e305_wp, gc, gs, gr)

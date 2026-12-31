@@ -1137,7 +1137,7 @@ fn resident_order(g: &GridLayout) -> bool {
     g.order() == GridOrder::RowMajor || g.order() == GridOrder::Blocked || g.curve_bricks()
 }
 
-#[cfg(all(feature = "par", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "par", any(not(target_arch = "wasm32"), test)))]
 pub(super) fn launch_workers(g: &GridLayout, opts: StencilOptions, scalars: usize) -> bool {
     if !opts.parallel(scalars) {
         return false;

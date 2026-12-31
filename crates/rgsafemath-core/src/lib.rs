@@ -18,8 +18,15 @@
 //! They leave that environment as it is. All other functions need the default one.
 
 #![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(
+    all(target_arch = "nvptx64", feature = "nvptx-kernel"),
+    feature(abi_ptx, stdarch_nvptx)
+)]
 
 extern crate alloc;
+
+#[cfg(all(target_arch = "nvptx64", feature = "nvptx-kernel"))]
+mod device;
 
 #[cfg(feature = "std")]
 mod parallel;
@@ -52,6 +59,8 @@ pub mod frameops;
 pub mod goal_cert;
 pub mod gth_dense;
 pub mod half;
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+mod half_gemm;
 pub mod hwtopo;
 pub mod hyperbolic;
 mod interval_elementary;
@@ -71,10 +80,13 @@ mod quick;
 mod quick_tables;
 pub mod repro;
 pub mod residual_bounds;
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+mod residue_u8;
 mod scan;
 mod shared;
 mod short_rows;
 pub mod siam;
+pub mod sigmoid;
 pub mod simpson;
 pub mod spd;
 pub mod special;
@@ -114,16 +126,20 @@ pub use double_double::{dd_axpy, dd_divide, dd_dot};
 pub use eft::{
     Neumaier, Sum2, add_scaled_sum2, add_slice_sum2, col_sums_colmajor, col_sums_nonneg_colmajor,
     csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq, exact_fma_ro, fast_two_sum,
-    gemm_dot2, gemm_dot2_colmajor, gemv_dot2, gemv_dot2_colmajor, gemv_sum2_colmajor,
-    row_sums_add_colmajor, row_sums_colmajor, sum_k, sum_plain, sum2, sum2_seq, two_prod,
-    two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
+    gemm_dot2, gemm_dot2_colmajor, gemv_dot2, gemv_dot2_colmajor, gemv_sum2_colmajor, mean2,
+    mean2_by, mean2_rows, row_sums_add_colmajor, row_sums_colmajor, sum_k, sum_plain, sum2,
+    sum2_acc, sum2_rows, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
+    verify_no_fp_contraction,
 };
 pub use eig_cert::{
-    ExactGevError, GevRefineReport, ogita_aishima_sygev_refine,
+    ClusterSubspaceBound, ExactGevError, GevRefineReport, GsvdCertBound, SymMatrixFnResult,
+    TRIPLE_LIMBS, gsvd_certified_bounds, ogita_aishima_sygev_refine,
     ogita_aishima_sygev_refine_colmajor, spd_solve_refine, spd_solve_refine_colmajor,
-    sym_gev_b_orthonormalize_colmajor, sym_gev_exact_rayleigh, sym_gev_exact_residual,
-    sym_gev_exact_residual_colmajor, sym_gev_subset_refine, sym_gev_subset_refine_block2_colmajor,
-    sym_gev_subset_refine_colmajor,
+    sym_gev_b_orthonormalize_colmajor, sym_gev_cluster_subspace_bound, sym_gev_exact_rayleigh,
+    sym_gev_exact_residual, sym_gev_exact_residual_colmajor, sym_gev_subset_refine,
+    sym_gev_subset_refine_block2_colmajor, sym_gev_subset_refine_colmajor,
+    sym_gev_subset_refine_compact_wy, sym_gev_subset_refine_compact_wy_colmajor,
+    sym_matrix_exp_certified, sym_matrix_sqrt_certified,
 };
 pub use elem::{
     ATAN_POLY_REL_BOUND, ELEM_CERTIFIED_MAX_ULP, EXP_POLY_REL_BOUND, EXPM1_POLY_REL_BOUND,
@@ -141,20 +157,25 @@ pub use erfcx_moments::{
     erfcx_moments_certified,
 };
 pub use exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_colmajor};
+pub use frameops::{
+    CellGeometry, TriclinicCell, cell_geometry_certified, triclinic_cell_certified,
+};
 pub use goal_cert::{
     GoalCertError, GoalCertGpBounds, GoalCertRefineResult, GoalCertResult, goal_cert_gp_posterior,
     goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine, goal_cert_pcg_refine_colmajor,
 };
 pub use gth_dense::{
     CUDA_GTH_ENTRY_POINTS, CUDA_GTH_KERNELS_SRC, GTH_CANONICAL_BLOCK, GTH_DEFAULT_MIN_PIVOT,
-    GthBatchWork, GthConfig, GthError, GthWork, equilibrate_pow2, gth_block_half,
+    GthBatchWork, GthConfig, GthError, GthIntervalSolution, GthTripletFactor, GthWork,
+    equilibrate_pow2, graph_laplacian_effective_resistance, gth_block_half, gth_degroot_stationary,
     gth_eliminate_batched_4, gth_eliminate_batched_4_with_scratch, gth_eliminate_batched_8,
-    gth_eliminate_batched_8_with_scratch, gth_eliminate_front, gth_front_rounding_count,
-    gth_solve_batched_4, gth_solve_batched_8, gth_solve_colmajor, gth_sym_eliminate_batched_4,
-    gth_sym_eliminate_batched_4_with_scratch, gth_sym_eliminate_batched_8,
-    gth_sym_eliminate_batched_8_with_scratch, gth_sym_eliminate_front,
+    gth_eliminate_batched_8_with_scratch, gth_eliminate_front, gth_friedkin_johnsen_solve,
+    gth_front_rounding_count, gth_solve_batched_4, gth_solve_batched_8, gth_solve_colmajor,
+    gth_sym_eliminate_batched_4, gth_sym_eliminate_batched_4_with_scratch,
+    gth_sym_eliminate_batched_8, gth_sym_eliminate_batched_8_with_scratch, gth_sym_eliminate_front,
     gth_sym_front_rounding_count, gth_sym_solve_batched_4, gth_sym_solve_batched_8,
-    gth_sym_solve_colmajor,
+    gth_sym_solve_colmajor, gth_triplet_factor, gth_triplet_interval_certify, gth_triplet_solve,
+    gth_triplet_solve_transpose,
 };
 pub use half::{
     bf16_to_f64, dot_bf16_certified, dot_f16_certified, f16_to_f64, f64_to_bf16, f64_to_f16,
@@ -182,62 +203,81 @@ pub use lanes::batched::{
 pub use logdet_moment::{logdet_moment_bounds, logdet_moment_from_spectrum};
 pub use opt::{
     Boundary, DEFAULT_CHUNK_ELEMS, DEFAULT_PARALLEL_THRESHOLD, DEFAULT_STENCIL_CHUNK_CELLS,
-    GridLayout, GridNeighbors, GridOrder, MAX_STENCIL_STEPS, MemoryWalk, PrefetchDistance,
-    StencilBody, StencilMemory, StencilOptions, StencilTable, StencilThreads, VectorLayout,
-    WalkOptions, angle_rad_plain, dot_plain_masked, dot_plain_par, dot_plain_simd,
-    dot_plain_unguarded3, dot_plain_walk, hilbert2, hilbert2_cell, hilbert3, hilbert3_cell,
-    l1_stream_elems, l1d_bytes, morton2, morton2_cell, morton3, morton3_cell, norm2_plain,
-    norm2_plain_masked, norm2_plain_par, norm2_plain_unguarded3, norm2_plain_walk, peano2,
-    peano2_cell, peano3, peano3_cell, place_local,
+    DEFAULT_TWOSUM_PREFIX, GridLayout, GridNeighbors, GridOrder, LONG_TWOSUM_PREFIX,
+    MAX_STENCIL_STEPS, MemoryWalk, PrefetchDistance, ProductFloor, ReduceLaneSplit, ReduceMerge,
+    ReduceNormTail, ReduceOptions, ReducePrefetch, ReduceProof, ReduceShare, StencilBody,
+    StencilMemory, StencilOptions, StencilTable, StencilThreads, VectorLayout, WalkOptions,
+    angle_rad_plain, blue_norm2_with, dot_plain_masked, dot_plain_par, dot_plain_simd,
+    dot_plain_unguarded3, dot_plain_walk, dot2_with, hilbert2, hilbert2_cell, hilbert3,
+    hilbert3_cell, l1_stream_elems, l1d_bytes, morton2, morton2_cell, morton3, morton3_cell,
+    norm2_plain, norm2_plain_masked, norm2_plain_par, norm2_plain_unguarded3, norm2_plain_walk,
+    peano2, peano2_cell, peano3, peano3_cell, place_local,
 };
 pub use ordered::{OrderedError, OrderedF64, OrderedOp};
 pub use ozaki::{
-    F64_EXACT_INTEGER_MAX, MAX_CRT_CHUNK, OZAKI_II_INT8_MODULI, OZAKI_II_INT8_MODULI_20,
-    OzakiAccuracyPlan, OzakiCsShift, OzakiError, OzakiGemm, OzakiMode, OzakiScalePolicy,
+    F64_EXACT_INTEGER_MAX, MAX_CRT_CHUNK, OZAKI_II_FP8_E4M3_MODULI, OZAKI_II_INT8_MODULI,
+    OZAKI_II_INT8_MODULI_20, OzakiAccuracyPlan, OzakiCsShift, OzakiError, OzakiGemm, OzakiMode,
+    OzakiScalePolicy, f64_to_fp8_e4m3, f64_to_fp8_e5m2, fp8_e4m3_to_f64, fp8_e5m2_to_f64,
     gram_upper_f32, gram_upper_f64, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
-    ozaki2_certified_cs_shift, ozaki2_dot, ozaki2_gemm, ozaki2_gemm_adaptive, ozaki2_gemm_colmajor,
-    ozaki2_gemm_into, ozaki2_gemm_into_colmajor, ozaki2_sqrt_half_product_lo, plan_ozaki2_moduli,
-    u64_values_fit_f64,
+    ozaki_fp8_e4m3_gemm, ozaki_fp8_e5m2_gemm, ozaki2_certified_cs_shift, ozaki2_dot, ozaki2_gemm,
+    ozaki2_gemm_adaptive, ozaki2_gemm_colmajor, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
+    ozaki2_sqrt_half_product_lo, plan_ozaki_fp8_slices, plan_ozaki2_moduli, u64_values_fit_f64,
 };
 pub use partial::{
     PartialSum, SumDigits, merge_partial_sums, repro_sum_columns, round_partial_sums,
 };
 pub use power::{cbrt_certified, hypot_certified, pow_certified};
-pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};
+pub use repro::{
+    EXACT_TRIPLE_ACC_WIRE_BYTES, ExactTripleAcc, REPRO_ACC_WIRE_BYTES, REPRO_LIMBS, ReproAcc,
+    exact_dot3, repro_dot, repro_dot_rows, repro_sum,
+};
 pub use residual_bounds::{
     InverseResidualBound, ResidualBoundError, ResidualDims, fma_residual_bound_colmajor,
     inverse_residual_bound, row_abs_upper_colmajor,
 };
 pub use short_rows::dot2_rows;
 pub use siam::{
-    WelfordState, acos_certified, acute_angle_rad, acute_angle_rad_with_norms, angle_rad,
-    angle_rad_with_norms, asin_certified, asinc_certified, asinc_deriv_certified, atan2_certified,
-    blue_norm2, blue_norm2_rows, chan_merge, comp_clenshaw, comp_horner, exact_sum_sign, fab_sum,
-    fast_acc_sum, fused_norm_dot, fused_norm_dot_parallel, kahan_triangle_area, ldexp_f64,
-    log_sinh_positive, log1mexp, mgs2_reorthogonalize, robust_complex_div, ruiz_equilibrate,
-    ruiz_equilibrate_colmajor, ruiz_equilibrate_with_iters, ruiz_equilibrate_with_iters_colmajor,
-    safe_givens, solve_quadratic_real, subspace_angles_rad, welford_stats,
+    BlockingLevel, EquilibrationResult, WeightedWelfordState, WeiszfeldResult, WelfordState,
+    acos_certified, acute_angle_rad, acute_angle_rad_with_norms, angle_rad, angle_rad_with_norms,
+    asin_certified, asinc_certified, asinc_deriv_certified, atan2_certified, blue_norm2,
+    blue_norm2_rows, chan_merge, comp_clenshaw, comp_horner, exact_sum_sign, fab_sum, fast_acc_sum,
+    flyvbjerg_petersen_blocking, flyvbjerg_petersen_certified_se,
+    flyvbjerg_petersen_weighted_blocking, fused_norm_dot, fused_norm_dot_parallel,
+    kahan_triangle_area, l1_distance_certified, ldexp_f64, log_sinh_positive, log1mexp,
+    log1mexp_slice, lp_distance_certified, lp_norm_certified, mgs2_reorthogonalize,
+    mser_equilibration, robust_complex_div, ruiz_equilibrate, ruiz_equilibrate_colmajor,
+    ruiz_equilibrate_with_iters, ruiz_equilibrate_with_iters_colmajor, safe_givens,
+    solve_quadratic_real, subspace_angles_rad, suffix_scatter_equilibration, weighted_chan_merge,
+    weighted_welford_stats, weiszfeld_geometric_median_certified, welford_stats,
+};
+pub use sigmoid::{
+    log_sigmoid_certified, log_sigmoid_certified_slice, log_sigmoid_f32_slice, sigmoid_certified,
+    sigmoid_certified_slice, sigmoid_f32_slice,
 };
 pub use simpson::{SimpsonError, simpson_sum_certified, simpson_weights_certified};
 pub use spd::{
-    CUDA_PACKED_SPD_ENTRY_POINTS, CUDA_PACKED_SPD_KERNELS_SRC, SpdFactor, SpdFactorError,
-    StorageOrder, packed_lower_len, packed_trsm_dot2, proves_noise_floor,
-    proves_noise_floor_packed, proves_positive_definite, proves_positive_definite_packed,
+    CUDA_PACKED_SPD_ENTRY_POINTS, CUDA_PACKED_SPD_KERNELS_SRC, DppMapResult, OzakiCholeskyStats,
+    SpdFactor, SpdFactorError, StorageOrder, dpp_greedy_map_certified, packed_lower_len,
+    packed_trsm_dot2, proves_noise_floor, proves_noise_floor_packed, proves_positive_definite,
+    proves_positive_definite_packed, schur_rank1_residual_certified, schur_rank1_update_certified,
 };
 pub use special::{
-    ERFCX_MOBIUS_REL_BOUND, cospi_certified, cospi_certified_slice, erf_certified,
-    erf_certified_slice, erf_certified_slice_parallel, erfc_certified, erfc_certified_slice,
-    erfc_certified_slice_parallel, erfcx_certified, erfcx_certified_slice, erfcx_deriv,
-    erfcx_deriv_certified, erfcx_deriv_certified_slice, erfcx_deriv_slice, lambert_w0_certified,
-    lambert_wm1_certified, log_add_exp_certified, log_sum_exp_certified, phi1_certified,
-    phi1_certified_slice, phi2_certified, phi2_certified_slice, sincospi_certified,
-    sincospi_certified_slice, sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
+    ERFCX_MOBIUS_REL_BOUND, cos_deg_certified, cospi_certified, cospi_certified_slice,
+    erf_certified, erf_certified_slice, erf_certified_slice_parallel, erf_diff_certified,
+    erfc_certified, erfc_certified_slice, erfc_certified_slice_parallel, erfcx_certified,
+    erfcx_certified_slice, erfcx_deriv, erfcx_deriv_certified, erfcx_deriv_certified_slice,
+    erfcx_deriv_slice, ewald_split_lambda_certified, lambert_w0_certified, lambert_wm1_certified,
+    log_add_exp_certified, log_softmax_rows, log_sum_exp_certified, log_sum_exp_rows,
+    phi1_certified, phi1_certified_slice, phi2_certified, phi2_certified_slice, sin_deg_certified,
+    sincos_deg_certified, sincospi_certified, sincospi_certified_slice, sinhc_pair_certified,
+    sinpi_certified, sinpi_certified_slice,
 };
 pub use statistics::{
-    beta_inc_certified, beta_quantile_certified, gamma_inc_certified, ln_beta_certified,
-    ln_gamma_certified, normal_cdf_certified, normal_isf_certified, normal_pdf_certified,
-    normal_quantile_certified, normal_sf_certified, student_t_cdf_certified,
-    student_t_quantile_certified, student_t_sf_certified,
+    PebayCovState, beta_inc_certified, beta_quantile_certified, brier_score_certified,
+    entropy_bits_certified, gamma_inc_certified, lag1_autocorr_certified, ln_beta_certified,
+    ln_gamma_certified, log_loss_certified, normal_cdf_certified, normal_isf_certified,
+    normal_pdf_certified, normal_quantile_certified, normal_sf_certified, pebay_cov_stats,
+    student_t_cdf_certified, student_t_quantile_certified, student_t_sf_certified,
 };
 pub use tuned_profiles::{
     A100_SM80_PROFILE, ARM_NEON_PROFILE, CpuTunedProfile, GpuTunedProfile, PORTABLE_PROFILE,

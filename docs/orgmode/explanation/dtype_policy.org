@@ -9,7 +9,9 @@ What comes back depends on the op.
 * Wide results stay float64
 
 =sum2=, =repro_sum=, =dot2=, and =repro_dot= return float64.
-=log_sum_exp= returns float64.
+=mean2=, =mean2_by=, =mean2_dim=, =sum2_dim=, and =dot2_dim= return float64.
+=log_sum_exp=, =log_sum_exp_dim=, and =log_softmax_dim= return float64.
+=log1mexp= does too.
 =ozaki2_matmul= and =gemm_exact_residual= return float64.
 A float16 or bfloat16 input is not cast back.
 =1000 * float16(65504)= is =65504000= in float64.
@@ -19,6 +21,7 @@ Casting the sum back would hide the certified total.
 * Special functions round once
 
 =erfcx=, =erfcx_deriv=, and =lambert_w0= compute in float64.
+=log_sigmoid= and =sigmoid= do too.
 They then round once to the input dtype.
 =erfcx(-3.25)= is finite in float64 and infinite in float16.
 The float16 result is that one rounding.
@@ -52,12 +55,15 @@ The error is =TypeError=.
 * CUDA kernels and CPU-only ops
 
 =sum2=, =repro_sum=, =dot2=, and =repro_dot= have CUDA kernels.
+=sum2_dim=, =mean2=, =mean2_by=, =mean2_dim=, and =dot2_dim= do too.
+So do =log_sum_exp_dim= and =log_softmax_dim=.
 =erfcx= and =erfcx_deriv= have CUDA kernels too.
-A non-float64 CUDA tensor on those six raises =TypeError= before library lookup.
+A non-float64 CUDA tensor on one of those raises =TypeError= before library
+lookup.
 The message says the CUDA kernel requires float64.
-=lambert_w0= and =log_sum_exp= are CPU-only.
+=lambert_w0=, =log_sum_exp=, =log_sigmoid=, and =sigmoid= are CPU-only.
 =ozaki2_matmul= and =gemm_exact_residual= are CPU-only too.
-Any CUDA tensor on those four raises =DeviceContractError=.
+Any CUDA tensor on a CPU-only op raises =DeviceContractError=.
 That error is raised before the dtype check, including for float64.
 =DTYPE_POLICY= records =float64_only= or =cpu_only= for that split.
 There is no host copy on either path.

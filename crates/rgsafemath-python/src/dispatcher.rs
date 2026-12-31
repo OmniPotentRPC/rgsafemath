@@ -146,7 +146,10 @@ pub fn dispatcher_reset() {
 /// 'bayesian_lcb'
 #[pyfunction]
 #[pyo3(signature = (policy, beta=0.25))]
-pub fn dispatcher_set_policy(policy: &str, beta: f64) -> PyResult<()> {
+pub fn dispatcher_set_policy(
+    policy: &str,
+    #[pyo3(from_py_with = crate::arguments::arg_f64_beta)] beta: f64,
+) -> PyResult<()> {
     let beta = nonnegative(beta, "beta")?;
     let analytical = DispatchPolicy::AnalyticalOnly;
     let bayesian = DispatchPolicy::BayesianLcb { beta };

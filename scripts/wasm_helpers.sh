@@ -25,7 +25,7 @@ rgs_pick_lfortran() {
   for candidate in "${LFORTRAN:-}" "${HOME}/.local/lfortran/bin/lfortran" \
       "$(command -v lfortran 2>/dev/null || true)" /usr/bin/lfortran; do
     if [[ -n "${candidate}" && -x "${candidate}" ]]; then
-      if "${candidate}" --print-targets 2>/dev/null | grep -q 'wasm32'; then
+      if grep -q 'wasm32' < <("${candidate}" --print-targets 2>/dev/null); then
         printf '%s\n' "${candidate}"
         return 0
       fi

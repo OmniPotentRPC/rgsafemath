@@ -27,12 +27,18 @@
 )]
 
 use crate::cert::decode_f64;
-use crate::eft::{fma_f64, unit_roundoff};
+use crate::eft::{Sum2, fma_f64, unit_roundoff};
+use crate::elem::exp_certified;
 use crate::environment::in_default;
 use crate::exact::{
     DenseResidualError, FULL_BASE, FULL_LIMBS, add_shifted, gemm_exact_residual, round_signed,
 };
+use crate::power::hypot_certified;
+use crate::repro::ReproAcc;
+use crate::residual_bounds::inverse_residual_bound;
 use crate::siam::{blue_norm2, ldexp_f64, sqrt_f64};
+use crate::spd::{SpdFactor as DenseSpdFactor, StorageOrder};
+use crate::wide_sum::exact_weighted_dot;
 use alloc::{vec, vec::Vec};
 
 mod factor;
@@ -45,10 +51,10 @@ pub(crate) use skew::{add_skew, is_symmetric};
 
 /// Limbs of the signed superaccumulator for a product of three binary64 values.
 ///
-/// `100 * 64 = 6400` bits. With [`TRIPLE_BASE`] this covers every finite
+/// `100 * 64 = 6400` bits. With `TRIPLE_BASE` this covers every finite
 /// `a * b * c`, including three subnormals and three `f64::MAX` values, and
 /// leaves more than 100 bits of headroom above the largest product.
-pub(crate) const TRIPLE_LIMBS: usize = 100;
+pub const TRIPLE_LIMBS: usize = 100;
 
 /// Lowest bit of [`TRIPLE_LIMBS`], `3 * (-1074)`.
 pub(crate) const TRIPLE_BASE: i32 = -3222;
@@ -226,7 +232,7 @@ fn add_exact_triple_exp(acc: &mut [u64; TRIPLE_LIMBS], a: f64, b: f64, c: f64, e
 }
 
 #[inline]
-fn add_f64_triple(acc: &mut [u64; TRIPLE_LIMBS], x: f64) {
+pub(crate) fn add_f64_triple(acc: &mut [u64; TRIPLE_LIMBS], x: f64) {
     if x == 0.0 {
         return;
     }
@@ -2635,18 +2641,31 @@ fn refine_spd_columns_from_residuals(
     nrhs: usize,
     dx: &mut [f64],
     y: &mut [f64],
-) -> Result<(), ExactGevError> {
+) -> Result<f64, ExactGevError> {
+    let mut max_rel_step = 0.0_f64;
     for col in 0..nrhs {
         let start = col * n;
         solve_spd(factor, &residuals_cm[start..start + n], dx, y)?;
+        let mut dx_inf = 0.0_f64;
+        let mut x_inf = 0.0_f64;
         for i in 0..n {
             x_cm[start + i] += dx[i];
+            dx_inf = dx_inf.max(dx[i].abs());
+            x_inf = x_inf.max(x_cm[start + i].abs());
         }
+        let col_rel = if dx_inf == 0.0 {
+            0.0
+        } else if x_inf > 0.0 {
+            dx_inf / x_inf
+        } else {
+            f64::INFINITY
+        };
+        max_rel_step = max_rel_step.max(col_rel);
     }
     if !all_finite(x_cm) {
         return Err(ExactGevError::NonFinite);
     }
-    Ok(())
+    Ok(max_rel_step)
 }
 
 /// Equilibrated Cholesky solve of `A X = B` plus exact-residual iterative refinement.
@@ -2698,8 +2717,13 @@ pub fn spd_solve_refine_colmajor(
         let mut backward =
             spd_residual_and_backward(a, a_t, b_cm, x_cm, n, nrhs, &mut residuals_cm)?;
         let mut iters = 0_usize;
-        while iters < max_iters && !(backward <= tol) {
-            refine_spd_columns_from_residuals(
+        let mut rel_step = f64::INFINITY;
+        // Cholesky is already normwise backward-stable (~u), so stopping on
+        // backward error alone skips forward-error refinement on ill-conditioned
+        // systems. Refine while the residual is non-zero and either the backward
+        // error or the relative correction step exceeds `tol`.
+        while iters < max_iters && (!(backward <= tol) || (backward > 0.0 && rel_step > tol)) {
+            rel_step = refine_spd_columns_from_residuals(
                 x_cm,
                 &residuals_cm,
                 &factor,
@@ -2738,6 +2762,816 @@ pub fn spd_solve_refine(
     let solved = spd_solve_refine_colmajor(a, &b_cm, &mut x_cm, n, nrhs, max_iters, tol)?;
     write_row_major(&x_cm, n, nrhs, x);
     Ok(solved)
+}
+
+/// Exact inner product `x^T M y` for symmetric `M` (`n x n`) via [`ReproAcc`].
+fn accum_bilinear(mat: &[f64], x: &[f64], y: &[f64], n: usize) -> f64 {
+    let mut acc = ReproAcc::new();
+    for i in 0..n {
+        let row = &mat[i * n..(i + 1) * n];
+        let xi = x[i];
+        if xi == 0.0 {
+            continue;
+        }
+        let mut row_acc = ReproAcc::new();
+        for j in 0..n {
+            row_acc.add_prod(row[j], y[j]);
+        }
+        acc.add_prod(xi, row_acc.finalize());
+    }
+    acc.finalize()
+}
+
+/// Classical cyclic Jacobi eigendecomposition of a symmetric `n x n` matrix `a` (row-major).
+///
+/// Returns `(q_cm, eigenvalues)` sorted in ascending order of eigenvalue, where column `k` of
+/// `q_cm` (`q_cm[k * n..(k + 1) * n]`) is the unit eigenvector for `eigenvalues[k]`.
+fn jacobi_sym_eig(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>), ExactGevError> {
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if n == 1 {
+        return Ok((vec![1.0], vec![a[0]]));
+    }
+    let mut w = vec![0.0_f64; n * n];
+    let mut max_abs = 0.0_f64;
+    for i in 0..n {
+        for j in 0..=i {
+            let v = 0.5 * (a[i * n + j] + a[j * n + i]);
+            if !v.is_finite() {
+                return Err(ExactGevError::NonFinite);
+            }
+            w[i * n + j] = v;
+            w[j * n + i] = v;
+            let av = v.abs();
+            if av > max_abs {
+                max_abs = av;
+            }
+        }
+    }
+    let mut q_cm = vec![0.0_f64; n * n];
+    for i in 0..n {
+        q_cm[i * n + i] = 1.0;
+    }
+    if max_abs == 0.0 {
+        return Ok((q_cm, vec![0.0; n]));
+    }
+
+    let tol = 4.0 * unit_roundoff() * max_abs;
+    for _sweep in 0..64 {
+        let mut off_max = 0.0_f64;
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = w[p * n + q];
+                let abs_apq = apq.abs();
+                if abs_apq > off_max {
+                    off_max = abs_apq;
+                }
+                if abs_apq <= tol {
+                    continue;
+                }
+                let app = w[p * n + p];
+                let aqq = w[q * n + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + hypot_certified(1.0, tau))
+                } else {
+                    -1.0 / (-tau + hypot_certified(1.0, tau))
+                };
+                let c = 1.0 / hypot_certified(1.0, t);
+                let s = t * c;
+
+                w[p * n + p] = app - t * apq;
+                w[q * n + q] = aqq + t * apq;
+                w[p * n + q] = 0.0;
+                w[q * n + p] = 0.0;
+                for r in 0..n {
+                    if r == p || r == q {
+                        continue;
+                    }
+                    let arp = w[r * n + p];
+                    let arq = w[r * n + q];
+                    let nrp = c * arp - s * arq;
+                    let nrq = s * arp + c * arq;
+                    w[r * n + p] = nrp;
+                    w[p * n + r] = nrp;
+                    w[r * n + q] = nrq;
+                    w[q * n + r] = nrq;
+                }
+                for r in 0..n {
+                    let qp = q_cm[p * n + r];
+                    let qq = q_cm[q * n + r];
+                    q_cm[p * n + r] = c * qp - s * qq;
+                    q_cm[q * n + r] = s * qp + c * qq;
+                }
+            }
+        }
+        if off_max <= tol {
+            break;
+        }
+    }
+
+    let mut pairs: Vec<(usize, f64)> = (0..n).map(|i| (i, w[i * n + i])).collect();
+    pairs.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut q_sorted = vec![0.0_f64; n * n];
+    let mut lam = vec![0.0_f64; n];
+    for (dst, &(src, val)) in pairs.iter().enumerate() {
+        lam[dst] = val;
+        q_sorted[dst * n..(dst + 1) * n].copy_from_slice(&q_cm[src * n..(src + 1) * n]);
+    }
+    Ok((q_sorted, lam))
+}
+
+/// Output of [`sym_matrix_exp_certified`] and [`sym_matrix_sqrt_certified`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SymMatrixFnResult {
+    /// Certified symmetric `n x n` matrix function value in row-major order.
+    pub matrix: Vec<f64>,
+    /// Certified eigenvalues of `A` in ascending order.
+    pub eigenvalues: Vec<f64>,
+    /// Maximum certified eigenvalue error radius `max_i min(weyl[i], kato_temple[i])`.
+    pub eig_bound: f64,
+    /// Outward operator-norm forward error bound on `||M - f(A)||_2`.
+    pub func_bound: f64,
+}
+
+fn sym_matrix_fn_impl(
+    a: &[f64],
+    n: usize,
+    is_sqrt: bool,
+) -> Result<SymMatrixFnResult, ExactGevError> {
+    let nn = square_len(n)?;
+    if a.len() != nn {
+        return Err(ExactGevError::Shape);
+    }
+    if !all_finite(a) {
+        return Err(ExactGevError::NonFinite);
+    }
+    if n == 0 {
+        return Ok(SymMatrixFnResult {
+            matrix: Vec::new(),
+            eigenvalues: Vec::new(),
+            eig_bound: 0.0,
+            func_bound: 0.0,
+        });
+    }
+    if n == 1 {
+        let lam = a[0];
+        let val = if is_sqrt {
+            if lam < 0.0 {
+                return Err(ExactGevError::NonPositiveOverlap);
+            }
+            sqrt_f64(lam)
+        } else {
+            let e = exp_certified(lam);
+            if !e.is_finite() {
+                return Err(ExactGevError::NonFinite);
+            }
+            e
+        };
+        return Ok(SymMatrixFnResult {
+            matrix: vec![val],
+            eigenvalues: vec![lam],
+            eig_bound: 0.0,
+            func_bound: mul_up(unit_roundoff(), val.abs()),
+        });
+    }
+
+    in_default(|| {
+        let mut a_sym = vec![0.0_f64; nn];
+        for i in 0..n {
+            for j in 0..=i {
+                let v = 0.5 * (a[i * n + j] + a[j * n + i]);
+                a_sym[i * n + j] = v;
+                a_sym[j * n + i] = v;
+            }
+        }
+        let (mut q_cm, mut lam) = jacobi_sym_eig(&a_sym, n)?;
+        let eye = identity(n);
+        let report =
+            ogita_aishima_sygev_refine_colmajor(&a_sym, &eye, &mut q_cm, &mut lam, n, 4, 1.0e-15)?;
+
+        let mut f_vals = vec![0.0_f64; n];
+        let mut eig_bound = 0.0_f64;
+        let mut max_df = 0.0_f64;
+        let mut max_f = 0.0_f64;
+        let u = unit_roundoff();
+
+        for i in 0..n {
+            let delta = report.weyl_eig_bounds[i].min(report.kato_temple_bounds[i]);
+            if delta > eig_bound {
+                eig_bound = delta;
+            }
+            let li = lam[i];
+            if is_sqrt {
+                if li < 0.0 {
+                    return Err(ExactGevError::NonPositiveOverlap);
+                }
+                let fi = sqrt_f64(li);
+                f_vals[i] = fi;
+                if fi > max_f {
+                    max_f = fi;
+                }
+                let lo_l = sub_down(li, delta).max(0.0);
+                let hi_l = add_up(li, delta);
+                let df_hi = next_up(sqrt_f64(hi_l)) - fi;
+                let df_lo = fi - next_down(sqrt_f64(lo_l));
+                let df = add_up(next_up(df_hi.max(df_lo).max(0.0)), mul_up(2.0 * u, fi));
+                if df > max_df {
+                    max_df = df;
+                }
+            } else {
+                let fi = exp_certified(li);
+                if !fi.is_finite() {
+                    return Err(ExactGevError::NonFinite);
+                }
+                f_vals[i] = fi;
+                if fi > max_f {
+                    max_f = fi;
+                }
+                let hi_l = add_up(li, delta);
+                let exp_hi = exp_certified(hi_l);
+                let df = if exp_hi.is_finite() {
+                    add_up(next_up((exp_hi - fi).abs()), mul_up(2.0 * u, fi))
+                } else {
+                    f64::INFINITY
+                };
+                if df > max_df {
+                    max_df = df;
+                }
+            }
+        }
+
+        // Reconstruct `M = Q diag(f_vals) Q^T` with exact single-rounding weighted dot products.
+        let mut q_rows = vec![0.0_f64; nn];
+        for i in 0..n {
+            for k in 0..n {
+                q_rows[i * n + k] = q_cm[k * n + i];
+            }
+        }
+        let mut out = vec![0.0_f64; nn];
+        for i in 0..n {
+            let ri = &q_rows[i * n..(i + 1) * n];
+            for j in 0..=i {
+                let rj = &q_rows[j * n..(j + 1) * n];
+                let val = exact_weighted_dot(ri, rj, &f_vals);
+                if !val.is_finite() {
+                    return Err(ExactGevError::NonFinite);
+                }
+                out[i * n + j] = val;
+                out[j * n + i] = val;
+            }
+        }
+
+        let orth_n = mul_up(n as f64, report.max_b_orth_err);
+        let orth_term = mul_up(mul_up(add_up(2.0, orth_n), orth_n), max_f);
+        let recon_term = mul_up(mul_up(n as f64, u), max_f);
+        let func_bound = add_up(add_up(max_df, orth_term), recon_term);
+
+        Ok(SymMatrixFnResult {
+            matrix: out,
+            eigenvalues: lam,
+            eig_bound,
+            func_bound,
+        })
+    })
+}
+
+/// Certified symmetric matrix exponential `exp(A)` built on [`ogita_aishima_sygev_refine_colmajor`],
+/// [`exp_certified`], and exact weighted inner-product reconstruction.
+pub fn sym_matrix_exp_certified(a: &[f64], n: usize) -> Result<SymMatrixFnResult, ExactGevError> {
+    sym_matrix_fn_impl(a, n, false)
+}
+
+/// Certified symmetric positive semidefinite matrix square root `A^{1/2}`.
+///
+/// Returns [`ExactGevError::NonPositiveOverlap`] if any refined eigenvalue of `A` is negative.
+pub fn sym_matrix_sqrt_certified(a: &[f64], n: usize) -> Result<SymMatrixFnResult, ExactGevError> {
+    sym_matrix_fn_impl(a, n, true)
+}
+
+/// Two-pass Compact-WY / CholeskyQR2 `B`-orthonormalization of column-major `x_cm` (`n x m`).
+///
+/// Forms the exact `m x m` Gram matrix `G = X^T B X`, computes its compensated Cholesky factor
+/// `L_G`, and applies the block triangular transform `X <- X L_G^{-T}` in level-3 block form.
+/// Falls back to [`sym_gev_b_orthonormalize_colmajor`] if `G` fails Cholesky.
+fn compact_wy_b_orthonormalize(
+    b: &[f64],
+    x_cm: &mut [f64],
+    n: usize,
+    m: usize,
+) -> Result<f64, ExactGevError> {
+    if m == 0 {
+        return Ok(0.0);
+    }
+    if m == 1 {
+        return sym_gev_b_orthonormalize_colmajor(b, x_cm, n, 1);
+    }
+    for pass in 0..2 {
+        let mut g = vec![0.0_f64; m * m];
+        for i in 0..m {
+            let xi = &x_cm[i * n..(i + 1) * n];
+            for j in 0..=i {
+                let xj = &x_cm[j * n..(j + 1) * n];
+                let val = accum_bilinear(b, xi, xj, n);
+                g[i * m + j] = val;
+                g[j * m + i] = val;
+            }
+        }
+        let Ok(chol) = DenseSpdFactor::factor(&g, m, StorageOrder::RowMajor) else {
+            return sym_gev_b_orthonormalize_colmajor(b, x_cm, n, m);
+        };
+        // Solve `L_G * y_row = x_row` for every row `r in 0..n` -> `X_new = X * L_G^{-T}`.
+        let mut row = vec![0.0_f64; m];
+        for r in 0..n {
+            for j in 0..m {
+                row[j] = x_cm[j * n + r];
+            }
+            if chol.forward(&mut row, 1, StorageOrder::ColMajor).is_err() {
+                return sym_gev_b_orthonormalize_colmajor(b, x_cm, n, m);
+            }
+            for j in 0..m {
+                x_cm[j * n + r] = row[j];
+            }
+        }
+        if pass == 0 {
+            let err = column_gram_err(b, x_cm, n, m);
+            if err <= 8.0 * unit_roundoff() {
+                return Ok(err);
+            }
+        }
+    }
+    Ok(column_gram_err(b, x_cm, n, m))
+}
+
+/// Exact `m x m` Rayleigh-Ritz rotation `X <- X * U` inside the current `B`-orthonormal subspace.
+fn rayleigh_ritz_rotate_colmajor(
+    a: &[f64],
+    x_cm: &mut [f64],
+    lambda: &mut [f64],
+    n: usize,
+    m: usize,
+) -> Result<(), ExactGevError> {
+    if m <= 1 {
+        return Ok(());
+    }
+    let mut s = vec![0.0_f64; m * m];
+    for i in 0..m {
+        let xi = &x_cm[i * n..(i + 1) * n];
+        for j in 0..=i {
+            let xj = &x_cm[j * n..(j + 1) * n];
+            let val = accum_bilinear(a, xi, xj, n);
+            s[i * m + j] = val;
+            s[j * m + i] = val;
+        }
+    }
+    let (u_cm, mu) = jacobi_sym_eig(&s, m)?;
+    let mut next = vec![0.0_f64; n * m];
+    for col in 0..m {
+        let u_col = &u_cm[col * m..(col + 1) * m];
+        for r in 0..n {
+            let mut sum = Sum2::new();
+            for t in 0..m {
+                sum.add_prod(x_cm[t * n + r], u_col[t]);
+            }
+            next[col * n + r] = sum.value();
+        }
+    }
+    x_cm.copy_from_slice(&next);
+    lambda.copy_from_slice(&mu);
+    Ok(())
+}
+
+/// Column-major Compact-WY block subset eigenvector refinement for `A X = B X diag(lambda)`.
+///
+/// Alternates level-3 Compact-WY / CholeskyQR2 `B`-orthonormalization, exact `m x m`
+/// Rayleigh-Ritz intra-cluster rotation, and bordered Newton orthogonal-complement updates.
+/// Avoids small-denominator intra-cluster oscillation on tightly clustered eigenvalues.
+#[allow(clippy::too_many_arguments)]
+pub fn sym_gev_subset_refine_compact_wy_colmajor(
+    a: &[f64],
+    b: &[f64],
+    x_cm: &mut [f64],
+    lambda: &mut [f64],
+    n: usize,
+    m: usize,
+    max_iters: usize,
+    tol: f64,
+) -> Result<GevRefineReport, ExactGevError> {
+    in_default(|| {
+        check_pair(a, b, n)?;
+        check_tol(tol)?;
+        checked_columns(x_cm, lambda, n, m)?;
+        if m == 0 {
+            return Ok(empty_report());
+        }
+        if n == 0 {
+            return Err(ExactGevError::NonPositiveOverlap);
+        }
+        let factor = factor_spd(b, n)?;
+        let mut ws = RefineWorkspace::new(n)?;
+        let kind = OverlapKind::Dense { b, factor: &factor };
+        prepare_scale(&mut ws, kind);
+
+        let mut orth_err = compact_wy_b_orthonormalize(b, x_cm, n, m)?;
+        if m > 1 {
+            rayleigh_ritz_rotate_colmajor(a, x_cm, lambda, n, m)?;
+        }
+
+        let mut iters_used = 0_usize;
+        let limit = normalization_tol();
+        for iter in 0..max_iters {
+            let mut all_conv = true;
+            for k in 0..m {
+                load_column(&mut ws, x_cm, k, n);
+                let (lam_k, _, _) = rayleigh_forms(a, kind, &ws.column, n)?;
+                lambda[k] = lam_k;
+                let view = measure_column(a, kind, &mut ws, lam_k, n);
+                if !converged_metric(view, tol, limit) {
+                    all_conv = false;
+                }
+            }
+            if all_conv {
+                break;
+            }
+            iters_used = iter + 1;
+            for k in 0..m {
+                load_column(&mut ws, x_cm, k, n);
+                let _ = refine_column(a, kind, &mut ws, &mut lambda[k], n, 1, tol)?;
+                store_column(&ws, x_cm, k, n);
+            }
+            orth_err = compact_wy_b_orthonormalize(b, x_cm, n, m)?;
+            if m > 1 {
+                rayleigh_ritz_rotate_colmajor(a, x_cm, lambda, n, m)?;
+            }
+        }
+
+        finish_report(
+            a, kind, x_cm, lambda, n, m, iters_used, orth_err, tol, &mut ws,
+        )
+    })
+}
+
+/// Row-major wrapper around [`sym_gev_subset_refine_compact_wy_colmajor`].
+#[allow(clippy::too_many_arguments)]
+pub fn sym_gev_subset_refine_compact_wy(
+    a: &[f64],
+    b: &[f64],
+    x: &mut [f64],
+    lambda: &mut [f64],
+    n: usize,
+    m: usize,
+    max_iters: usize,
+    tol: f64,
+) -> Result<GevRefineReport, ExactGevError> {
+    let nm = n.checked_mul(m).ok_or(ExactGevError::Shape)?;
+    if x.len() != nm || lambda.len() != m {
+        return Err(ExactGevError::Shape);
+    }
+    let mut x_cm = row_major_to_col(x, n, m);
+    let report =
+        sym_gev_subset_refine_compact_wy_colmajor(a, b, &mut x_cm, lambda, n, m, max_iters, tol)?;
+    write_row_major(&x_cm, n, m, x);
+    Ok(report)
+}
+
+/// Certified Davis-Kahan `sin Theta` subspace bound for an approximate `m`-dimensional cluster.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClusterSubspaceBound {
+    /// Outward upper bound on `||R||_{B^{-1}, F}` where `R = A X - B X diag(lambda)`.
+    pub res_frob: f64,
+    /// Outward upper bound on `||R||_{B^{-1}, 2}` (`<= res_frob`).
+    pub res_spectral: f64,
+    /// Outward upper bound on `||X^T B X - I_m||_F`.
+    pub orth_defect: f64,
+    /// Outward lower bound on the effective external gap `external_gap - max_k weyl_k`.
+    pub effective_gap: f64,
+    /// Certified Davis-Kahan upper bound on `||sin Theta_B(X, X_*)||_F` (`Inf` if uncertified).
+    pub sin_theta_frob: f64,
+    /// Certified Davis-Kahan upper bound on `||sin Theta_B(X, X_*)||_2` (`Inf` if uncertified).
+    pub sin_theta_spectral: f64,
+    /// `1` if `B` is proved SPD, `orth_defect < 1`, and `effective_gap > 0`; `0` otherwise.
+    pub certified: u32,
+    /// Reserved alignment padding (always `0`).
+    pub reserved: u32,
+}
+
+/// Computes a certified generalized Davis-Kahan `sin Theta` subspace bound for an `m`-column
+/// approximate invariant subspace `x_cm` (`n x m`, column-major) with cluster eigenvalues
+/// `lambda[0..m]` separated from the rest of the spectrum by at least `external_gap > 0`.
+pub fn sym_gev_cluster_subspace_bound(
+    a: &[f64],
+    b: &[f64],
+    x_cm: &[f64],
+    lambda: &[f64],
+    n: usize,
+    m: usize,
+    external_gap: f64,
+) -> Result<ClusterSubspaceBound, ExactGevError> {
+    in_default(|| {
+        check_pair(a, b, n)?;
+        checked_columns(x_cm, lambda, n, m)?;
+        if !(external_gap.is_finite() && external_gap > 0.0) {
+            return Err(ExactGevError::NonFinite);
+        }
+        if m == 0 {
+            return Ok(ClusterSubspaceBound {
+                res_frob: 0.0,
+                res_spectral: 0.0,
+                orth_defect: 0.0,
+                effective_gap: external_gap,
+                sin_theta_frob: 0.0,
+                sin_theta_spectral: 0.0,
+                certified: 1,
+                reserved: 0,
+            });
+        }
+        let factor = factor_spd(b, n)?;
+        let mut ws = RefineWorkspace::new(n)?;
+        let kind = OverlapKind::Dense { b, factor: &factor };
+        prepare_scale(&mut ws, kind);
+        let radii = Radii::new(a, n, b, &factor);
+
+        let mut res_sq_sum = 0.0_f64;
+        let mut max_weyl = 0.0_f64;
+        for k in 0..m {
+            load_column(&mut ws, x_cm, k, n);
+            let (_, _, xbx) = rayleigh_forms(a, kind, &ws.column, n)?;
+            let _ = measure_column(a, kind, &mut ws, lambda[k], n);
+            let weyl_k = radii.radius(&ws.column, lambda[k], [&ws.residual, &ws.lost], xbx);
+            if weyl_k > max_weyl {
+                max_weyl = weyl_k;
+            }
+            let rk_up = mul_up(weyl_k, next_up(sqrt_f64(xbx)));
+            res_sq_sum = add_up(res_sq_sum, mul_up(rk_up, rk_up));
+        }
+        let res_frob = if res_sq_sum.is_finite() {
+            next_up(sqrt_f64(res_sq_sum))
+        } else {
+            f64::INFINITY
+        };
+        let res_spectral = res_frob;
+
+        // Exact outward upper bound on `||X^T B X - I_m||_F`.
+        let u = unit_roundoff();
+        let mut orth_sq = 0.0_f64;
+        for i in 0..m {
+            let xi = &x_cm[i * n..(i + 1) * n];
+            for j in 0..m {
+                let xj = &x_cm[j * n..(j + 1) * n];
+                let gij = accum_bilinear(b, xi, xj, n);
+                let delta = if i == j { 1.0 } else { 0.0 };
+                let diff = add_up((gij - delta).abs(), mul_up(2.0 * u, gij.abs() + delta));
+                orth_sq = add_up(orth_sq, mul_up(diff, diff));
+            }
+        }
+        let orth_defect = if orth_sq.is_finite() {
+            next_up(sqrt_f64(orth_sq))
+        } else {
+            f64::INFINITY
+        };
+
+        let effective_gap = sub_down(external_gap, max_weyl);
+        if res_frob.is_finite() && orth_defect < 1.0 && effective_gap > 0.0 {
+            let scale_lo = next_down(sqrt_f64(sub_down(1.0, orth_defect)));
+            let denom = next_down(scale_lo * effective_gap);
+            if denom > 0.0 && denom.is_finite() {
+                let sin_f = div_up(res_frob, denom);
+                let sin_2 = div_up(res_spectral, denom);
+                return Ok(ClusterSubspaceBound {
+                    res_frob,
+                    res_spectral,
+                    orth_defect,
+                    effective_gap,
+                    sin_theta_frob: sin_f,
+                    sin_theta_spectral: sin_2,
+                    certified: 1,
+                    reserved: 0,
+                });
+            }
+        }
+
+        Ok(ClusterSubspaceBound {
+            res_frob,
+            res_spectral,
+            orth_defect,
+            effective_gap,
+            sin_theta_frob: f64::INFINITY,
+            sin_theta_spectral: f64::INFINITY,
+            certified: 0,
+            reserved: 0,
+        })
+    })
+}
+
+/// Certified a posteriori residual and angle perturbation bounds for a GSVD
+/// `A X = U diag(c)`, `B X = V diag(s)` with `U^T U = I_k`, `V^T V = I_k`, `c_i^2 + s_i^2 = 1`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GsvdCertBound {
+    /// Outward upper bound on `||A X - U diag(c)||_F`.
+    pub res_a_frob: f64,
+    /// Outward upper bound on `||B X - V diag(s)||_F`.
+    pub res_b_frob: f64,
+    /// Outward upper bound on `||U^T U - I_k||_F`.
+    pub orth_u_frob: f64,
+    /// Outward upper bound on `||V^T V - I_k||_F`.
+    pub orth_v_frob: f64,
+    /// Outward upper bound on `max_i |c_i^2 + s_i^2 - 1|`.
+    pub max_cs_norm_err: f64,
+    /// Certified upper bound on generalized singular angle-pair perturbation (`Inf` if uncertified).
+    pub pair_angle_bound: f64,
+    /// `1` if `U`, `V` are nearly orthonormal (`< 0.5`) and `X` is certified nonsingular; `0` otherwise.
+    pub certified: u32,
+    /// Reserved alignment padding (always `0`).
+    pub reserved: u32,
+}
+
+fn outward_frob_upper(entries: &[f64]) -> f64 {
+    let u = unit_roundoff();
+    let eta = f64::from_bits(1);
+    let mut sum_sq = 0.0_f64;
+    for &v in entries {
+        if !v.is_finite() {
+            return f64::INFINITY;
+        }
+        let mag = add_up(v.abs(), add_up(mul_up(u, v.abs()), eta));
+        sum_sq = add_up(sum_sq, mul_up(mag, mag));
+    }
+    if sum_sq.is_finite() {
+        next_up(sqrt_f64(sum_sq))
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// Computes certified a posteriori residual, orthogonality, normalization, and generalized
+/// singular angle-pair perturbation bounds for approximate GSVD factors `(u, v, x, c, s)`.
+///
+/// Matrices are row-major: `a` is `m_a x n`, `b` is `m_b x n`, `u` is `m_a x k`, `v` is `m_b x k`,
+/// `x` is `n x k`, and `c`, `s` have length `k`.
+#[allow(clippy::too_many_arguments)]
+pub fn gsvd_certified_bounds(
+    a: &[f64],
+    b: &[f64],
+    u_mat: &[f64],
+    v_mat: &[f64],
+    x_mat: &[f64],
+    c: &[f64],
+    s: &[f64],
+    m_a: usize,
+    m_b: usize,
+    n: usize,
+    k: usize,
+) -> Result<GsvdCertBound, ExactGevError> {
+    if a.len() != m_a.checked_mul(n).ok_or(ExactGevError::Shape)?
+        || b.len() != m_b.checked_mul(n).ok_or(ExactGevError::Shape)?
+        || u_mat.len() != m_a.checked_mul(k).ok_or(ExactGevError::Shape)?
+        || v_mat.len() != m_b.checked_mul(k).ok_or(ExactGevError::Shape)?
+        || x_mat.len() != n.checked_mul(k).ok_or(ExactGevError::Shape)?
+        || c.len() != k
+        || s.len() != k
+    {
+        return Err(ExactGevError::Shape);
+    }
+    if !all_finite(a)
+        || !all_finite(b)
+        || !all_finite(u_mat)
+        || !all_finite(v_mat)
+        || !all_finite(x_mat)
+        || !all_finite(c)
+        || !all_finite(s)
+    {
+        return Err(ExactGevError::NonFinite);
+    }
+    if k == 0 {
+        return Ok(GsvdCertBound {
+            res_a_frob: 0.0,
+            res_b_frob: 0.0,
+            orth_u_frob: 0.0,
+            orth_v_frob: 0.0,
+            max_cs_norm_err: 0.0,
+            pair_angle_bound: 0.0,
+            certified: 1,
+            reserved: 0,
+        });
+    }
+
+    in_default(|| {
+        // Exact single-rounding residuals `R_A = A X - U diag(c)` and `R_B = B X - V diag(s)`.
+        let mut uc = vec![0.0_f64; m_a * k];
+        for i in 0..m_a {
+            for j in 0..k {
+                uc[i * k + j] = u_mat[i * k + j] * c[j];
+            }
+        }
+        let mut r_a = vec![0.0_f64; m_a * k];
+        gemm_exact_residual(a, x_mat, &uc, m_a, n, k, &mut r_a).map_err(map_dense)?;
+        // Add outward bound for `U_ij * c_j` rounding error into `r_a` Frobenius bound.
+        let eps = unit_roundoff();
+        let mut uc_err_sq = 0.0_f64;
+        for &v in &uc {
+            let e = mul_up(eps, v.abs());
+            uc_err_sq = add_up(uc_err_sq, mul_up(e, e));
+        }
+        let res_a_frob = add_up(outward_frob_upper(&r_a), next_up(sqrt_f64(uc_err_sq)));
+
+        let mut vs = vec![0.0_f64; m_b * k];
+        for i in 0..m_b {
+            for j in 0..k {
+                vs[i * k + j] = v_mat[i * k + j] * s[j];
+            }
+        }
+        let mut r_b = vec![0.0_f64; m_b * k];
+        gemm_exact_residual(b, x_mat, &vs, m_b, n, k, &mut r_b).map_err(map_dense)?;
+        let mut vs_err_sq = 0.0_f64;
+        for &v in &vs {
+            let e = mul_up(eps, v.abs());
+            vs_err_sq = add_up(vs_err_sq, mul_up(e, e));
+        }
+        let res_b_frob = add_up(outward_frob_upper(&r_b), next_up(sqrt_f64(vs_err_sq)));
+
+        // Exact orthogonality defects `||U^T U - I_k||_F` and `||V^T V - I_k||_F`.
+        let eye_k = identity(k);
+        let u_t = row_major_to_col(u_mat, m_a, k);
+        let mut e_u = vec![0.0_f64; k * k];
+        gemm_exact_residual(&u_t, u_mat, &eye_k, k, m_a, k, &mut e_u).map_err(map_dense)?;
+        let orth_u_frob = outward_frob_upper(&e_u);
+
+        let v_t = row_major_to_col(v_mat, m_b, k);
+        let mut e_v = vec![0.0_f64; k * k];
+        gemm_exact_residual(&v_t, v_mat, &eye_k, k, m_b, k, &mut e_v).map_err(map_dense)?;
+        let orth_v_frob = outward_frob_upper(&e_v);
+
+        // Exact `c_i^2 + s_i^2 - 1` normalization error via `ReproAcc`.
+        let mut max_cs_norm_err = 0.0_f64;
+        for i in 0..k {
+            let mut acc = ReproAcc::new();
+            acc.add_prod(c[i], c[i]);
+            acc.add_prod(s[i], s[i]);
+            acc.add(-1.0);
+            let e = add_up(acc.finalize().abs(), mul_up(2.0 * eps, 1.0));
+            if e > max_cs_norm_err {
+                max_cs_norm_err = e;
+            }
+        }
+
+        // Certify `sigma_min(X)` lower bound via `G_X = X^T X` and `inverse_residual_bound`.
+        let x_t = row_major_to_col(x_mat, n, k);
+        let g_x = gemm_product(&x_t, x_mat, k, n, k)?;
+        let mut sigma_min_lo = 0.0_f64;
+        if let Ok(gx_fac) = DenseSpdFactor::factor(&g_x, k, StorageOrder::RowMajor)
+            && let Ok(z_inv) = gx_fac.inverse()
+            && let Ok(inv_b) = inverse_residual_bound(k, &g_x, &z_inv)
+        {
+            // Account for rounding of `g_x` relative to exact `X^T X`: `<= k * u * ||X||_F^2`.
+            let x_frob = outward_frob_upper(x_mat);
+            let delta_gx = mul_up(mul_up(k as f64, eps), mul_up(x_frob, x_frob));
+            let g_inv_raw = add_up(inv_b.z_inf, inv_b.inv_error);
+            let prod = mul_up(delta_gx, g_inv_raw);
+            if prod < 0.5 && g_inv_raw.is_finite() && g_inv_raw > 0.0 {
+                let g_inv_up = div_up(g_inv_raw, sub_down(1.0, prod));
+                let s_inv = next_up(sqrt_f64(g_inv_up));
+                if s_inv.is_finite() && s_inv > 0.0 {
+                    sigma_min_lo = next_down(1.0 / s_inv);
+                }
+            }
+        }
+
+        if orth_u_frob < 0.5
+            && orth_v_frob < 0.5
+            && max_cs_norm_err < 0.5
+            && sigma_min_lo > 0.0
+            && res_a_frob.is_finite()
+            && res_b_frob.is_finite()
+        {
+            let res_stack = next_up(hypot_certified(res_a_frob, res_b_frob));
+            let orth_slack = add_up(add_up(orth_u_frob, orth_v_frob), max_cs_norm_err);
+            let pair_angle_bound = add_up(div_up(res_stack, sigma_min_lo), orth_slack);
+            return Ok(GsvdCertBound {
+                res_a_frob,
+                res_b_frob,
+                orth_u_frob,
+                orth_v_frob,
+                max_cs_norm_err,
+                pair_angle_bound,
+                certified: 1,
+                reserved: 0,
+            });
+        }
+
+        Ok(GsvdCertBound {
+            res_a_frob,
+            res_b_frob,
+            orth_u_frob,
+            orth_v_frob,
+            max_cs_norm_err,
+            pair_angle_bound: f64::INFINITY,
+            certified: 0,
+            reserved: 0,
+        })
+    })
 }
 
 #[cfg(test)]
@@ -3547,6 +4381,41 @@ mod tests {
             spd_solve_refine_colmajor(&[], &[], &mut [], 0, 0, 1, 0.0).unwrap(),
             (0, 0.0)
         );
+
+        // Ill-conditioned SPD (kappa = 1e10) with default tol = 1e-14:
+        // Cholesky already has ~u backward error, so forward-step refinement
+        // must still run to recover full binary64 forward accuracy.
+        let q00 = 0.6_f64;
+        let q01 = 0.8_f64;
+        let q10 = -0.8_f64;
+        let q11 = 0.6_f64;
+        let l1 = 1.0_f64;
+        let l2 = 1.0e-10_f64;
+        let c00 = q00 * q00 * l1 + q01 * q01 * l2;
+        let c01 = q00 * q10 * l1 + q01 * q11 * l2;
+        let c11 = q10 * q10 * l1 + q11 * q11 * l2;
+        let ill = [c00, c01, c01, c11];
+        let b_ill = [-1.0e-3_f64, 2.0e-3_f64];
+        let mut x_ill = [0.0; 2];
+        let (ill_iters, ill_bwd) =
+            spd_solve_refine(&ill, &b_ill, &mut x_ill, 2, 1, 4, 1e-14).unwrap();
+        assert!(ill_iters >= 1, "expected forward refinement, got iters=0");
+        assert!(ill_bwd <= 1e-14, "ill_bwd={ill_bwd}");
+        // Exact solution in binary128 for the exact binary64 entries of `ill` and `b_ill`.
+        use crate::binary128::Binary128;
+        let det = Binary128::from_f64(c00) * Binary128::from_f64(c11)
+            - Binary128::from_f64(c01) * Binary128::from_f64(c01);
+        let x0_exact = ((Binary128::from_f64(c11) * Binary128::from_f64(b_ill[0])
+            - Binary128::from_f64(c01) * Binary128::from_f64(b_ill[1]))
+            / det)
+            .to_f64();
+        let x1_exact = ((Binary128::from_f64(c00) * Binary128::from_f64(b_ill[1])
+            - Binary128::from_f64(c01) * Binary128::from_f64(b_ill[0]))
+            / det)
+            .to_f64();
+        let rel_fwd = (x_ill[0] - x0_exact).abs().max((x_ill[1] - x1_exact).abs())
+            / x0_exact.abs().max(x1_exact.abs());
+        assert!(rel_fwd <= 1e-14, "rel_fwd={rel_fwd}");
     }
 
     fn to_col_major(mat: &[f64], n: usize) -> Vec<f64> {
@@ -4001,5 +4870,102 @@ mod tests {
             report.weyl_eig_bounds[0],
             exact_error_up,
         );
+    }
+
+    #[test]
+    fn sym_matrix_exp_and_sqrt_certified_verify_identities_and_bounds() {
+        // Rotated 2x2 symmetric matrix with eigenvalues 1.0 and 4.0:
+        // Q = [[0.6, -0.8], [0.8, 0.6]], A = Q diag(1, 4) Q^T.
+        let a = [
+            0.36 + 0.64 * 4.0,
+            0.48 * (1.0 - 4.0),
+            0.48 * (1.0 - 4.0),
+            0.64 + 0.36 * 4.0,
+        ];
+        let sq = sym_matrix_sqrt_certified(&a, 2).unwrap();
+        assert!((sq.eigenvalues[0] - 1.0).abs() <= 1e-14);
+        assert!((sq.eigenvalues[1] - 4.0).abs() <= 1e-14);
+        // S * S == A
+        for i in 0..2 {
+            for j in 0..2 {
+                let s2 = sq.matrix[i * 2] * sq.matrix[j] + sq.matrix[i * 2 + 1] * sq.matrix[2 + j];
+                assert!(
+                    (s2 - a[i * 2 + j]).abs() <= 1e-13,
+                    "s2={s2} a={}",
+                    a[i * 2 + j]
+                );
+            }
+        }
+        assert!(sq.func_bound > 0.0 && sq.func_bound < 1e-11);
+
+        // Negative eigenvalue rejected by sym_matrix_sqrt_certified.
+        let neg = [-1.0, 0.0, 0.0, 2.0];
+        assert_eq!(
+            sym_matrix_sqrt_certified(&neg, 2).unwrap_err(),
+            ExactGevError::NonPositiveOverlap
+        );
+
+        // exp(A) * exp(-A) == I.
+        let neg_a: Vec<f64> = a.iter().map(|&v| -v).collect();
+        let ea = sym_matrix_exp_certified(&a, 2).unwrap();
+        let ena = sym_matrix_exp_certified(&neg_a, 2).unwrap();
+        for i in 0..2 {
+            for j in 0..2 {
+                let prod =
+                    ea.matrix[i * 2] * ena.matrix[j] + ea.matrix[i * 2 + 1] * ena.matrix[2 + j];
+                let want = if i == j { 1.0 } else { 0.0 };
+                assert!((prod - want).abs() <= 1e-12, "prod={prod} want={want}");
+            }
+        }
+    }
+
+    #[test]
+    fn compact_wy_subset_refine_and_cluster_subspace_bound_on_tight_cluster() {
+        // 3x3 diagonal pencil with a tight 2D cluster [1.0, 1.0 + 1e-9] and external mode 5.0.
+        let a = diagonal(&[1.0, 1.0 + 1.0e-9, 5.0]);
+        let b = diagonal(&[1.0, 1.0, 1.0]);
+        // Perturbed initial 2D cluster basis mixing external mode 2 by 1e-4.
+        let mut x_cm = vec![1.0, 0.2, 1.0e-4, -0.2, 1.0, -1.0e-4];
+        let mut lam = [1.0, 1.0];
+
+        // Certified Davis-Kahan bound before refinement must enclose the true sin(theta) ~ 1e-4.
+        let pre = sym_gev_cluster_subspace_bound(&a, &b, &x_cm, &lam, 3, 2, 3.5).unwrap();
+        assert_eq!(pre.certified, 1);
+        assert!(pre.sin_theta_frob >= 1.0e-4 && pre.sin_theta_frob < 1.0e-2);
+
+        let report =
+            sym_gev_subset_refine_compact_wy_colmajor(&a, &b, &mut x_cm, &mut lam, 3, 2, 6, 1e-14)
+                .unwrap();
+        assert!(report.converged, "report={report:?}");
+        assert!(report.max_b_orth_err <= 1e-14);
+        assert!((lam[0] - 1.0).abs() <= 1e-14);
+        assert!((lam[1] - (1.0 + 1.0e-9)).abs() <= 1e-14);
+
+        let post = sym_gev_cluster_subspace_bound(&a, &b, &x_cm, &lam, 3, 2, 3.5).unwrap();
+        assert_eq!(post.certified, 1);
+        assert!(post.sin_theta_frob <= 1e-13, "post={post:?}");
+    }
+
+    #[test]
+    fn gsvd_certified_bounds_certify_exact_and_perturbed_factors() {
+        // Exact 2x2 GSVD: A = diag(0.6, 0.8), B = diag(0.8, 0.6), U = V = X = I_2.
+        let a = diagonal(&[0.6, 0.8]);
+        let b = diagonal(&[0.8, 0.6]);
+        let u = eye(2);
+        let v = eye(2);
+        let x = eye(2);
+        let c = [0.6, 0.8];
+        let s = [0.8, 0.6];
+        let exact = gsvd_certified_bounds(&a, &b, &u, &v, &x, &c, &s, 2, 2, 2, 2).unwrap();
+        assert_eq!(exact.certified, 1);
+        assert!(exact.res_a_frob <= 1e-14);
+        assert!(exact.res_b_frob <= 1e-14);
+        assert!(exact.pair_angle_bound <= 1e-13);
+
+        // Perturb c[0] by 1e-6 -> certified bound must enclose 1e-6!
+        let c_bad = [0.6 + 1.0e-6, 0.8];
+        let pert = gsvd_certified_bounds(&a, &b, &u, &v, &x, &c_bad, &s, 2, 2, 2, 2).unwrap();
+        assert_eq!(pert.certified, 1);
+        assert!(pert.pair_angle_bound >= 1.0e-6 && pert.pair_angle_bound < 1.0e-4);
     }
 }

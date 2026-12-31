@@ -1214,6 +1214,11 @@ inline double log10_certified(double x) noexcept { return rgsafemath_log10_certi
 inline double exp_certified(double x) noexcept { return rgsafemath_exp_certified(x); }
 inline double expm1_certified(double x) noexcept { return rgsafemath_expm1_certified(x); }
 inline double atan_certified(double x) noexcept { return rgsafemath_atan_certified(x); }
+inline double asin_certified(double x) noexcept { return rgsafemath_asin_certified(x); }
+inline double acos_certified(double x) noexcept { return rgsafemath_acos_certified(x); }
+inline double atan2_certified(double y, double x) noexcept {
+    return rgsafemath_atan2_certified(y, x);
+}
 inline double half_minus_atan_over_pi(double t) noexcept {
     return rgsafemath_half_minus_atan_over_pi(t);
 }
@@ -2294,6 +2299,67 @@ inline std::vector<double> exact_gemm_cm(
     return out;
 }
 
+/// Choices for the tuned certified norm and dot.
+/// The codes are those of `rgsafemath_blue_norm2_tuned`.
+/// An omitted value keeps the default.
+/// The default prefix is 256 and the tail is two steps.
+struct ReduceTune {
+    std::uint32_t share = 0;
+    std::uint32_t proof = 0;
+    std::uint32_t merge = 0;
+    std::uint32_t workers = 0;
+    std::size_t parallel_from = 16384;
+    std::size_t block_elems = 0;
+    std::uint32_t prefetch_bytes = 0;
+    std::uint32_t prefetch = 0;
+    std::uint32_t lane_split = 0;
+    std::size_t twosum_prefix = 256;
+    std::uint32_t norm_tail = 1;
+};
+
+/// Certified norm under `ReduceTune`.
+/// Serial and lanes keep the bits of `blue_norm2`.
+inline double blue_norm2_tuned(
+    const double *x, std::size_t n, const ReduceTune &opts = {}) noexcept {
+    return rgsafemath_blue_norm2_tuned(
+        x, n, opts.share, opts.proof, opts.merge, opts.workers, opts.parallel_from,
+        opts.block_elems, opts.prefetch_bytes, opts.prefetch, opts.lane_split,
+        opts.twosum_prefix, opts.norm_tail);
+}
+
+/// Certified dot under `ReduceTune`.
+/// The default proof uses the proved tail.
+/// A non-default `twosum_prefix` on that proof is honored.
+/// `proof` 1 keeps the previous two-sum tail on the serial dot.
+/// `proof` 2 runs the dominating dot on the calling thread.
+/// That dot uses the proved tail and honors `twosum_prefix`.
+inline double dot2_tuned(
+    const double *x, const double *y, std::size_t n, const ReduceTune &opts = {}) noexcept {
+    return rgsafemath_dot2_tuned(
+        x, y, n, opts.share, opts.proof, opts.merge, opts.workers, opts.parallel_from,
+        opts.block_elems, opts.prefetch_bytes, opts.prefetch, opts.lane_split,
+        opts.twosum_prefix, opts.norm_tail);
+}
+
+/// Certified dot under `ReduceTune` and a product-floor code.
+/// `product_floor` 0 is the decremented-magnitude minimum.
+/// 1 compares the product and the two factors.
+/// 2 keeps a raw minimum and scans when that minimum is zero.
+/// 3 is the repaired product step, and it is the default.
+/// 4 records a lane whose sum did not keep the product.
+/// 5 xors the magnitude bits of the lane step and the product.
+/// Any other code selects the repaired step.
+/// `dot2_tuned` is unchanged.
+/// Lane and block shares stay on Knuth's two-sum.
+inline double dot2_tuned_floor(
+    const double *x, const double *y, std::size_t n, const ReduceTune &opts = {},
+    std::uint32_t product_floor = 3) noexcept {
+    return rgsafemath_dot2_tuned_floor(
+        x, y, n, opts.share, opts.proof, opts.merge, opts.workers, opts.parallel_from,
+        opts.block_elems, opts.prefetch_bytes, opts.prefetch, opts.lane_split,
+        opts.twosum_prefix, opts.norm_tail, product_floor);
+}
+
 /// Overflow-free Euclidean 2-norm (Blue 1978 / Kahan).
 /// Lengths below 8 run inline on every x86-64 unit whose CPU has FMA,
 /// including a baseline unit that did not pass `-mfma`.
@@ -2605,6 +2671,57 @@ inline void dot2_rows(
     }
 #endif
     detail::require_ok(rgsafemath_dot2_rows(x, y, rows, cols, out), what);
+}
+
+/// Mean of `values`, the compensated sum divided by the count and rounded once.
+inline double mean2(const double *values, std::size_t n) noexcept {
+    return rgsafemath_mean2(values, n);
+}
+
+/// `mean2` with an explicit divisor.
+inline double mean2_by(const double *values, std::size_t n, double count) noexcept {
+    return rgsafemath_mean2_by(values, n, count);
+}
+
+/// One compensated sum per row.
+inline void sum2_rows(const double *data, std::size_t rows, std::size_t cols, double *out) {
+    detail::require_ok(
+        rgsafemath_sum2_rows(data, rows, cols, out), "rgsafemath::sum2_rows failed");
+}
+
+/// One compensated mean per row.
+inline void mean2_rows(const double *data, std::size_t rows, std::size_t cols, double *out) {
+    detail::require_ok(
+        rgsafemath_mean2_rows(data, rows, cols, out), "rgsafemath::mean2_rows failed");
+}
+
+/// One log-sum-exp per row.
+inline void log_sum_exp_rows(const double *data, std::size_t rows, std::size_t cols, double *out) {
+    detail::require_ok(
+        rgsafemath_log_sum_exp_rows(data, rows, cols, out),
+        "rgsafemath::log_sum_exp_rows failed");
+}
+
+/// Log-softmax of each row. `out` has `rows * cols` entries.
+inline void log_softmax_rows(const double *data, std::size_t rows, std::size_t cols, double *out) {
+    detail::require_ok(
+        rgsafemath_log_softmax_rows(data, rows, cols, out),
+        "rgsafemath::log_softmax_rows failed");
+}
+
+/// One reproducible dot per row.
+inline void repro_dot_rows(
+    const double *x, const double *y, std::size_t rows, std::size_t cols, double *out) {
+    detail::require_ok(
+        rgsafemath_repro_dot_rows(x, y, rows, cols, out), "rgsafemath::repro_dot_rows failed");
+}
+
+/// `1 / (1 + exp(-x))`.
+inline double sigmoid_certified(double x) noexcept { return rgsafemath_sigmoid_certified(x); }
+
+/// `ln(1 / (1 + exp(-x)))`.
+inline double log_sigmoid_certified(double x) noexcept {
+    return rgsafemath_log_sigmoid_certified(x);
 }
 
 /// Singularity-free angle in `[0, pi]` between `x` and `y`.
@@ -3259,6 +3376,27 @@ inline void tanh_certified_slice(std::span<const double> xs, std::span<double> o
 
 static inline double blue_norm2(std::span<const double> x) noexcept {
     return blue_norm2(x.data(), x.size());
+}
+
+inline double blue_norm2_tuned(std::span<const double> x, const ReduceTune &opts = {}) noexcept {
+    return blue_norm2_tuned(x.data(), x.size(), opts);
+}
+
+inline double dot2_tuned(
+    std::span<const double> x, std::span<const double> y, const ReduceTune &opts = {}) {
+    if (x.size() != y.size()) {
+        rgsafemath::detail::fail_invalid("rgsafemath::dot2_tuned length mismatch");
+    }
+    return dot2_tuned(x.data(), y.data(), x.size(), opts);
+}
+
+inline double dot2_tuned_floor(
+    std::span<const double> x, std::span<const double> y, const ReduceTune &opts = {},
+    std::uint32_t product_floor = 3) {
+    if (x.size() != y.size()) {
+        rgsafemath::detail::fail_invalid("rgsafemath::dot2_tuned_floor length mismatch");
+    }
+    return dot2_tuned_floor(x.data(), y.data(), x.size(), opts, product_floor);
 }
 
 #if defined(__GNUC__)

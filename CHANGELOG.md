@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-31
+
 ### Added
 - `rgsafemath.hpp` has inline forms of functions in `<cmath>`.
   Rounding: `floor_inline`, `ceil_inline`, `trunc_inline` and `round_inline`.

@@ -15,11 +15,14 @@ extern "C" {
 struct AtenTensorOpaque;
 using AtenTensorHandle = AtenTensorOpaque *;
 
+int32_t aoti_torch_dtype_float32(void);
 int32_t aoti_torch_dtype_float64(void);
 int32_t aoti_torch_dtype_bfloat16(void);
 AtenTensorHandle rgs_shim_tensor(const void *data, const int64_t *sizes, int64_t rank, int32_t dtype);
-int rgs_shim_call(const char *name, AtenTensorHandle *args, int nargs, void *out, size_t out_cap,
-                  size_t *out_bytes, int32_t *out_dtype, int64_t *out_numel);
+AtenTensorHandle rgs_shim_zero_tensor(const int64_t *sizes, int64_t rank, int32_t dtype);
+int rgs_shim_call(const char *name, AtenTensorHandle *args, int nargs, const int64_t *ints,
+                  int nints, void *out, size_t out_cap, size_t *out_bytes, int32_t *out_dtype,
+                  int64_t *out_numel);
 int rgsafemath_stable_cuda_compiled(void);
 }
 
@@ -38,12 +41,14 @@ void print_hex(const char *name, const double *values, size_t n) {
     std::printf("\n");
 }
 
-int call_f64(const char *op, const char *key, AtenTensorHandle *args, int nargs, size_t expect) {
+int call_f64(const char *op, const char *key, AtenTensorHandle *args, int nargs, size_t expect,
+             const std::vector<int64_t> &ints = {}) {
     double out[16] = {};
     size_t bytes = 0;
     int32_t dtype = 0;
     int64_t numel = 0;
-    const int rc = rgs_shim_call(op, args, nargs, out, sizeof(out), &bytes, &dtype, &numel);
+    const int rc = rgs_shim_call(op, args, nargs, ints.data(), static_cast<int>(ints.size()), out,
+                                 sizeof(out), &bytes, &dtype, &numel);
     if (rc != 0) {
         std::fprintf(stderr, "%s call failed %d\n", op, rc);
         return 1;
@@ -95,7 +100,7 @@ int main() {
     size_t bytes = 0;
     int32_t dtype = 0;
     int64_t numel = 0;
-    if (rgs_shim_call("erfcx", &ex, 1, y, sizeof(y), &bytes, &dtype, &numel) != 0) {
+    if (rgs_shim_call("erfcx", &ex, 1, nullptr, 0, y, sizeof(y), &bytes, &dtype, &numel) != 0) {
         return 1;
     }
     AtenTensorHandle ey = f64_tensor(y, n3, 1);
@@ -119,6 +124,31 @@ int main() {
     aoti_torch_delete_tensor_object(mat_a);
     aoti_torch_delete_tensor_object(mat_b);
     aoti_torch_delete_tensor_object(mat_c);
+    const int64_t rows[] = {2, 3};
+    AtenTensorHandle grid = f64_tensor(k_row, rows, 2);
+    AtenTensorHandle grid_b = f64_tensor(k_row_b, rows, 2);
+    AtenTensorHandle grids[] = {grid, grid_b};
+    failed |= call_f64("sum2_dim", "sum2_rows", &grid, 1, 2, {1, 0});
+    failed |= call_f64("sum2_dim", "sum2_cols", &grid, 1, 3, {0, 1});
+    failed |= call_f64("mean2_dim", "mean2_cols", &grid, 1, 3, {-2, 0});
+    failed |= call_f64("dot2_dim", "dot2_rows", grids, 2, 2, {-1});
+    aoti_torch_delete_tensor_object(grid_b);
+    const double four = 4.0;
+    AtenTensorHandle counted[] = {grid, f64_tensor(&four, nullptr, 0)};
+    failed |= call_f64("mean2_by", "mean2_by", counted, 2, 1);
+    aoti_torch_delete_tensor_object(counted[1]);
+    aoti_torch_delete_tensor_object(grid);
+    AtenTensorHandle logits = f64_tensor(k_lse_rows, rows, 2);
+    failed |= call_f64("log_sum_exp_dim", "log_sum_exp_rows", &logits, 1, 2, {1, 1});
+    failed |= call_f64("log_softmax_dim", "log_softmax_cols", &logits, 1, 6, {0});
+    aoti_torch_delete_tensor_object(logits);
+    AtenTensorHandle single = rgs_shim_tensor(k_f32, n3, 1, aoti_torch_dtype_float32());
+    failed |= call_f64("as_float64", "as_float64", &single, 1, 3);
+    aoti_torch_delete_tensor_object(single);
+    AtenTensorHandle zeros = rgs_shim_zero_tensor(rows, 2, aoti_torch_dtype_float64());
+    failed |= call_f64("sum2_dim", "sum2_zero_rows", &zeros, 1, 2, {1, 0});
+    failed |= call_f64("as_float64", "as_float64_zero", &zeros, 1, 6);
+    aoti_torch_delete_tensor_object(zeros);
     const int64_t bf_n[] = {2};
     AtenTensorHandle bf = rgs_shim_tensor(k_bf16_one_one, bf_n, 1, aoti_torch_dtype_bfloat16());
     failed |= call_f64("sum2", "sum2_bf16", &bf, 1, 1);

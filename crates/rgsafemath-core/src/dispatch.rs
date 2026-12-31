@@ -600,6 +600,15 @@ pub(crate) fn global_dispatcher_select_for(
     arm
 }
 
+/// Counts a product that runs `arm` without a choice. Returns whether the dispatcher shall learn
+/// how long it takes, as for the first of them and for some of the others.
+#[cfg(feature = "std")]
+pub(crate) fn global_dispatcher_count(arm: ExactGemmArm) -> bool {
+    const FIRST: u64 = 16;
+    let before = GLOBAL_SELECTS[arm.index()].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    before < FIRST || before.is_multiple_of(FIRST)
+}
+
 /// Record one timed execution on the global dispatcher.
 #[cfg(feature = "std")]
 pub fn global_dispatcher_observe(arm: ExactGemmArm, phi: [f64; DIM], elapsed_ns: u128) {

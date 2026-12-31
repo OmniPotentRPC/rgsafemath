@@ -59,6 +59,8 @@ pub mod frameops;
 pub mod goal_cert;
 pub mod gth_dense;
 pub mod half;
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+mod half_gemm;
 pub mod hwtopo;
 pub mod hyperbolic;
 mod interval_elementary;

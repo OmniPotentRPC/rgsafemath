@@ -72,11 +72,12 @@ RGSAFEMATH_LANES_INLINE Pack rounded(Pack a) noexcept {
     __asm__("" : "+v"(a.v));
 #elif RGSAFEMATH_LANES_WIDTH > 1
     __asm__("" : "+x"(a.v));
-#elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__)) && \
+    defined(__SSE2__)
     __asm__("" : "+x"(a.v));
-#elif defined(__GNUC__) && defined(__aarch64__)
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
     __asm__("" : "+w"(a.v));
-#elif defined(__GNUC__)
+#elif defined(__GNUC__) || defined(__clang__)
     volatile double v = a.v;
     a.v = v;
 #endif

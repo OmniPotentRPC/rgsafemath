@@ -6,11 +6,13 @@
 // integers.
 
 #include <rgsafemath.hpp>
+#include <rgsafemath_lanes.hpp>
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 
 #define CHECK(cond)                                                                                \
@@ -65,11 +67,22 @@ const double kEdges[] = {0.0,
                          3.5,
                          0.49999999999999994,
                          0.50000000000000011,
+                         0.99999999999999989,
+                         1.4999999999999998,
+                         1.5000000000000002,
+                         2.4999999999999996,
+                         2.5000000000000004,
+                         0x1p51 - 0.5,
+                         0x1p51 - 0.25,
                          0x1p51,
                          0x1p51 + 0.5,
+                         0x1p51 + 1.5,
+                         0x1p52 - 1.5,
+                         0x1p52 - 1.0,
                          0x1p52 - 0.5,
                          0x1p52,
                          0x1p52 + 1.0,
+                         0x1p53 - 1.0,
                          0x1p53,
                          1e300,
                          5e-324,
@@ -82,11 +95,11 @@ bool whole_numbers(double x) {
     CHECK(same(rgsafemath::ceil_inline(x), std::ceil(x)));
     CHECK(same(rgsafemath::trunc_inline(x), std::trunc(x)));
     CHECK(same(rgsafemath::rint_inline(x), std::rint(x)));
-    // The value, without the sign of a zero.
-    CHECK(same(rgsafemath::floor_inline(x) + 0.0, std::floor(x) + 0.0));
-    CHECK(same(rgsafemath::round_inline(x) + 0.0, std::round(x) + 0.0));
+    CHECK(same(rgsafemath::round_inline(x), std::round(x)));
+    // These two give +0 for a zero of either sign.
+    CHECK(same(rgsafemath::floor_inline(x), std::floor(x) + 0.0));
     if (std::fabs(x) < 0x1p52)
-        CHECK(rgsafemath::round_below_2p52_inline(x) == std::round(x));
+        CHECK(same(rgsafemath::round_below_2p52_inline(x), std::round(x) + 0.0));
     if (x >= 0.0)
         CHECK(same(rgsafemath::sqrt_inline(x), std::sqrt(x)));
     if (std::isfinite(x)) {
@@ -126,6 +139,118 @@ bool rounding(Draw &draw) {
         const double d = rgsafemath::nearest_period_inline(near, period);
         CHECK(std::fabs(d) <= 0.5 * period * (1.0 + 0x1p-48));
         CHECK(std::fabs(std::remainder(near - d, period)) <= 0x1p-46);
+    }
+    return true;
+}
+
+// Each function is on its own, with arguments that nothing else reads. The compiler can fuse a
+// product only where no other use of it is left.
+#define ALONE __attribute__((noinline)) static
+namespace products {
+ALONE rgsafemath::EftPair sum_after(double a, double b, double c) {
+    return rgsafemath::two_sum_inline(a * b, c);
+}
+ALONE rgsafemath::EftPair sum_before(double a, double b, double c) {
+    return rgsafemath::two_sum_inline(c, a * b);
+}
+ALONE double round(double a, double b) { return rgsafemath::round_inline(a * b); }
+ALONE double round_square(double a) { return rgsafemath::round_inline(a * a); }
+ALONE double round_below(double a, double b) {
+    return rgsafemath::round_below_2p52_inline(rgsafemath::rounded_inline(a * b));
+}
+ALONE double rint(double a, double b) { return rgsafemath::rint_inline(a * b); }
+ALONE double floor(double a, double b) { return rgsafemath::floor_inline(a * b); }
+ALONE double nearest(double d, double period) {
+    return rgsafemath::nearest_period_inline(d, period);
+}
+ALONE double nearest_of(double a, double b, double period) {
+    return rgsafemath::nearest_period_inline(a * b, period);
+}
+
+// The macros of the file do not show the fused instructions of these functions.
+#if defined(__x86_64__) && defined(__GNUC__)
+#define FUSING __attribute__((noinline, target("fma"))) static
+FUSING rgsafemath::EftPair fusing_sum_after(double a, double b, double c) {
+    return rgsafemath::two_sum_inline(a * b, c);
+}
+FUSING rgsafemath::EftPair fusing_sum_before(double a, double b, double c) {
+    return rgsafemath::two_sum_inline(c, a * b);
+}
+FUSING rgsafemath::EftPair fusing_sum_wide(double a, double b, double c) {
+    return rgsafemath::detail::two_sum_wide(a * b, c);
+}
+FUSING double fusing_even(double a, double b) {
+    return rgsafemath::detail::nearest_even_small(a * b);
+}
+#if !defined(__SSE4_1__) // with it nearest_period_inline has a barrier only where the file can fuse
+FUSING double fusing_nearest(double a, double b, double period) {
+    return rgsafemath::nearest_period_inline(a * b, period);
+}
+#endif
+#endif
+} // namespace products
+
+// A product of the caller or of the function rounds before it enters a sum.
+bool products_round(Draw &draw) {
+    for (int turn = 0; turn < 20000; ++turn) {
+        const double a = draw(9.0), b = draw(9.0), c = draw(9.0);
+        const double p = apart(a * b), square = apart(c * c);
+        const auto want = rgsafemath::two_sum_inline(p, c);
+        const auto after = products::sum_after(a, b, c), before = products::sum_before(a, b, c);
+        CHECK(same(after.hi, want.hi) && same(after.lo, want.lo));
+        CHECK(same(before.hi, want.hi) && same(before.lo, want.lo));
+
+        // The double nearest to m / 5 times five is a half in binary64 and just beside it
+        // without the rounding.
+        const double fifth = (2.0 * draw.whole(8) + 1.0) / 10.0, half = apart(fifth * 5.0);
+        CHECK(same(products::round(fifth, 5.0), std::round(half)));
+        CHECK(same(products::round_below(fifth, 5.0), std::round(half) + 0.0));
+        CHECK(same(products::rint(fifth, 5.0), std::rint(half)));
+        CHECK(same(products::floor(a, b), std::floor(p) + 0.0));
+        CHECK(same(products::round_square(c), std::round(square)));
+
+        const double period = 1.0 + std::fabs(draw(3.0));
+        const auto wrapped = [period](double d) {
+            return apart(d - apart(period * std::floor(apart(d / period) + 0.5)));
+        };
+        CHECK(same(products::nearest(p, period), wrapped(p)));
+        CHECK(same(products::nearest_of(a, b, period), wrapped(p)));
+
+#if defined(__x86_64__) && defined(__GNUC__)
+        if (__builtin_cpu_supports("fma")) {
+            for (const auto &got :
+                 {products::fusing_sum_after(a, b, c), products::fusing_sum_before(a, b, c),
+                  products::fusing_sum_wide(a, b, c)})
+                CHECK(same(got.hi, want.hi) && same(got.lo, want.lo));
+            CHECK(products::fusing_even(fifth, 5.0) == std::nearbyint(half));
+#if !defined(__SSE4_1__)
+            CHECK(same(products::fusing_nearest(a, b, period), wrapped(p)));
+#endif
+        }
+#endif
+    }
+    return true;
+}
+
+// The scalar wrap has the bits of the pair loop in a straight cell.
+bool lanes_agree(Draw &draw) {
+    constexpr int n = 61;
+    for (int turn = 0; turn < 500; ++turn) {
+        const double edge[3] = {4.0 + std::fabs(draw(9.0)), 4.0 + std::fabs(draw(9.0)),
+                                4.0 + std::fabs(draw(9.0))};
+        const rgsafemath::lanes::Cell cell = {edge[0], edge[1], edge[2], false, 0.0,
+                                              0.0,     0.0,     0.0,     0.0,   0.0};
+        double at[3], to[3][n], d[3][n], square[n];
+        for (int k = 0; k < 3; ++k) {
+            at[k] = draw(20.0);
+            for (double &v : to[k]) v = draw(20.0);
+        }
+        rgsafemath::lanes::wrap(cell, at[0], at[1], at[2], to[0], to[1], to[2], n, d[0], d[1], d[2],
+                                square);
+        for (int i = 0; i < n; ++i) {
+            for (int k = 0; k < 3; ++k)
+                CHECK(same(products::nearest(at[k] - to[k][i], edge[k]), d[k][i]));
+        }
     }
     return true;
 }
@@ -223,5 +348,7 @@ int main() {
     if (!__builtin_cpu_supports("fma")) return 77;
 #endif
     Draw draw;
-    return rounding(draw) && exact(draw) && sums(draw) ? 0 : 1;
+    return rounding(draw) && products_round(draw) && lanes_agree(draw) && exact(draw) && sums(draw)
+               ? 0
+               : 1;
 }

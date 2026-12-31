@@ -470,6 +470,9 @@ def dot_k(x: ArrayLike, y: ArrayLike, k: int = 3) -> float:
 def exact_dot(x: ArrayLike, y: ArrayLike) -> float:
     """Exact dot product of ``x`` and ``y``, rounded once to the nearest number."""
 
+def exact_dot3(a: ArrayLike, b: ArrayLike, c: ArrayLike) -> float:
+    """Exact 3-factor dot product of ``a``, ``b``, and ``c``, rounded once to the nearest number."""
+
 def exact_sum(values: ArrayLike) -> float:
     """Exact sum of ``values``, rounded once to the nearest number."""
 
@@ -892,6 +895,7 @@ __all__ = [
     "erfcx_deriv_certified_slice",
     "erfcx_deriv_slice",
     "exact_dot",
+    "exact_dot3",
     "exact_fma",
     "exact_gemm",
     "exact_sum",

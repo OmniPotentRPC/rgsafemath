@@ -16,13 +16,14 @@ use buffers::{
     separate, status, store, store_optional, value, view, view_beside, view_mut,
 };
 use rgsafemath_core::{
-    CenterMode, DenseResidualError, DispatchPolicy, ExactGemmSelect, ExactGevError,
-    GevRefineReport, GoalCertError, GoalCertGpBounds, GoalCertRefineResult, HardwareTopology,
-    OzakiError, OzakiMode, ReproAcc, SpdFactor, SpdFactorError, StorageOrder, Sum2, TopologySource,
-    atan_certified, beta_inc_certified, beta_quantile_certified, bf16_to_f64, blue_norm2_rows,
+    CenterMode, DenseResidualError, DispatchPolicy, EXACT_TRIPLE_ACC_WIRE_BYTES, ExactGemmSelect,
+    ExactGevError, ExactTripleAcc, GevRefineReport, GoalCertError, GoalCertGpBounds,
+    GoalCertRefineResult, HardwareTopology, OzakiError, OzakiMode, REPRO_ACC_WIRE_BYTES, ReproAcc,
+    SpdFactor, SpdFactorError, StorageOrder, Sum2, TopologySource, atan_certified,
+    beta_inc_certified, beta_quantile_certified, bf16_to_f64, blue_norm2_rows,
     centered_crt_gemm_i64, cospi_certified, csr_dot2_residual, dot_bf16_certified,
     dot_f16_certified, dot_k, dot2, dot2_dekker, dot2_rows, dot2_seq, erf_certified,
-    erfc_certified, erfcx_certified, exact_fma_ro, exact_gemm_dispatch_colmajor_into,
+    erfc_certified, erfcx_certified, exact_dot3, exact_fma_ro, exact_gemm_dispatch_colmajor_into,
     exact_gemm_dispatch_into, exp_certified, expm1_certified, f16_to_f64, f64_to_bf16, f64_to_f16,
     fast_two_sum, gamma_inc_certified, gemm_bf16_certified, gemm_dot2, gemm_dot2_colmajor,
     gemm_exact_residual, gemm_exact_residual_colmajor, gemm_f16_certified, gemv_dot2,
@@ -1607,6 +1608,19 @@ pub unsafe extern "C" fn rgsafemath_repro_acc_add_prod(acc: *mut ReproAcc, a: f6
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_acc_add_prod3(
+    acc: *mut ReproAcc,
+    a: f64,
+    b: f64,
+    c: f64,
+) {
+    if acc.is_null() || !acc.is_aligned() {
+        return;
+    }
+    unsafe { (*acc).add_prod3(a, b, c) };
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_repro_acc_merge(dst: *mut ReproAcc, other: *const ReproAcc) {
     status(|| {
         let mut copy = Vec::new();
@@ -1619,6 +1633,146 @@ pub unsafe extern "C" fn rgsafemath_repro_acc_merge(dst: *mut ReproAcc, other: *
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_repro_acc_finalize(acc: *const ReproAcc) -> f64 {
     value(|| Ok(unsafe { view(acc, 1) }?[0].finalize()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_acc_to_bytes(acc: *const ReproAcc, out: *mut u8) -> i32 {
+    status(|| {
+        let mut copy = Vec::new();
+        let src =
+            unsafe { view_beside(acc, 1, &[elem_span(out, REPRO_ACC_WIRE_BYTES)?], &mut copy) }?;
+        let dst = unsafe { view_mut(out, REPRO_ACC_WIRE_BYTES) }?;
+        dst.copy_from_slice(&src[0].to_bytes());
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_acc_from_bytes(
+    bytes: *const u8,
+    out: *mut ReproAcc,
+) -> i32 {
+    status(|| {
+        let mut copy = Vec::new();
+        let raw = unsafe {
+            view_beside(
+                bytes,
+                REPRO_ACC_WIRE_BYTES,
+                &[elem_span(out, 1)?],
+                &mut copy,
+            )
+        }?;
+        let arr: &[u8; REPRO_ACC_WIRE_BYTES] = raw.try_into().map_err(|_| RGSAFEMATH_ERR_SHAPE)?;
+        unsafe { store(out, &[ReproAcc::from_bytes(arr)]) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_exact_triple_acc_init() -> ExactTripleAcc {
+    ExactTripleAcc::new()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_triple_acc_add(acc: *mut ExactTripleAcc, x: f64) {
+    if acc.is_null() || !acc.is_aligned() {
+        return;
+    }
+    unsafe { (*acc).add(x) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_triple_acc_add_prod(
+    acc: *mut ExactTripleAcc,
+    a: f64,
+    b: f64,
+) {
+    if acc.is_null() || !acc.is_aligned() {
+        return;
+    }
+    unsafe { (*acc).add_prod(a, b) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_triple_acc_add_prod3(
+    acc: *mut ExactTripleAcc,
+    a: f64,
+    b: f64,
+    c: f64,
+) {
+    if acc.is_null() || !acc.is_aligned() {
+        return;
+    }
+    unsafe { (*acc).add_prod3(a, b, c) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_triple_acc_merge(
+    dst: *mut ExactTripleAcc,
+    other: *const ExactTripleAcc,
+) {
+    status(|| {
+        let mut copy = Vec::new();
+        let other = unsafe { view_beside(other, 1, &[elem_span(dst, 1)?], &mut copy) }?;
+        unsafe { (*dst).merge(&other[0]) };
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_triple_acc_finalize(acc: *const ExactTripleAcc) -> f64 {
+    value(|| Ok(unsafe { view(acc, 1) }?[0].finalize()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_triple_acc_to_bytes(
+    acc: *const ExactTripleAcc,
+    out: *mut u8,
+) -> i32 {
+    status(|| {
+        let mut copy = Vec::new();
+        let src = unsafe {
+            view_beside(
+                acc,
+                1,
+                &[elem_span(out, EXACT_TRIPLE_ACC_WIRE_BYTES)?],
+                &mut copy,
+            )
+        }?;
+        let dst = unsafe { view_mut(out, EXACT_TRIPLE_ACC_WIRE_BYTES) }?;
+        dst.copy_from_slice(&src[0].to_bytes());
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_triple_acc_from_bytes(
+    bytes: *const u8,
+    out: *mut ExactTripleAcc,
+) -> i32 {
+    status(|| {
+        let mut copy = Vec::new();
+        let raw = unsafe {
+            view_beside(
+                bytes,
+                EXACT_TRIPLE_ACC_WIRE_BYTES,
+                &[elem_span(out, 1)?],
+                &mut copy,
+            )
+        }?;
+        let arr: &[u8; EXACT_TRIPLE_ACC_WIRE_BYTES] =
+            raw.try_into().map_err(|_| RGSAFEMATH_ERR_SHAPE)?;
+        unsafe { store(out, &[ExactTripleAcc::from_bytes(arr)]) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_dot3(
+    a: *const f64,
+    b: *const f64,
+    c: *const f64,
+    n: usize,
+) -> f64 {
+    value(|| unsafe { Ok(exact_dot3(view(a, n)?, view(b, n)?, view(c, n)?)) })
 }
 
 #[unsafe(no_mangle)]
@@ -4983,5 +5137,55 @@ mod tests {
         };
         assert_eq!(rc, RGSAFEMATH_ERR_INVALID_ARG);
         assert_eq!(nmod, 99);
+    }
+
+    #[test]
+    fn repro_acc_wire_and_exact_triple_acc_capi() {
+        let mut r1 = rgsafemath_repro_acc_init();
+        unsafe {
+            rgsafemath_repro_acc_add_prod3(&mut r1, 1e200, 1e200, 1e-300);
+            rgsafemath_repro_acc_add_prod3(&mut r1, -1e100, 1.0, 1.0);
+            rgsafemath_repro_acc_add(&mut r1, 3.5);
+        }
+        let mut buf = [0_u8; REPRO_ACC_WIRE_BYTES];
+        assert_eq!(
+            unsafe { rgsafemath_repro_acc_to_bytes(&r1, buf.as_mut_ptr()) },
+            RGSAFEMATH_OK
+        );
+        let mut r2 = rgsafemath_repro_acc_init();
+        assert_eq!(
+            unsafe { rgsafemath_repro_acc_from_bytes(buf.as_ptr(), &mut r2) },
+            RGSAFEMATH_OK
+        );
+        assert_eq!(unsafe { rgsafemath_repro_acc_finalize(&r2) }, 3.5);
+
+        let mut t1 = rgsafemath_exact_triple_acc_init();
+        let mut t2 = rgsafemath_exact_triple_acc_init();
+        unsafe {
+            rgsafemath_exact_triple_acc_add_prod3(&mut t1, f64::MAX, f64::MAX, f64::MAX);
+            rgsafemath_exact_triple_acc_add_prod(&mut t1, 2.0, 3.0);
+            rgsafemath_exact_triple_acc_add_prod3(&mut t2, -f64::MAX, f64::MAX, f64::MAX);
+            rgsafemath_exact_triple_acc_add(&mut t2, 1.25);
+            rgsafemath_exact_triple_acc_merge(&mut t1, &t2);
+        }
+        let mut tbuf = [0_u8; EXACT_TRIPLE_ACC_WIRE_BYTES];
+        assert_eq!(
+            unsafe { rgsafemath_exact_triple_acc_to_bytes(&t1, tbuf.as_mut_ptr()) },
+            RGSAFEMATH_OK
+        );
+        let mut t3 = rgsafemath_exact_triple_acc_init();
+        assert_eq!(
+            unsafe { rgsafemath_exact_triple_acc_from_bytes(tbuf.as_ptr(), &mut t3) },
+            RGSAFEMATH_OK
+        );
+        assert_eq!(unsafe { rgsafemath_exact_triple_acc_finalize(&t3) }, 7.25);
+
+        let a = [f64::MAX, 1.0, -f64::MAX];
+        let b = [f64::MAX, 4.0, f64::MAX];
+        let c = [f64::MAX, 0.5, f64::MAX];
+        assert_eq!(
+            unsafe { rgsafemath_exact_dot3(a.as_ptr(), b.as_ptr(), c.as_ptr(), 3) },
+            2.0
+        );
     }
 }

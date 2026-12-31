@@ -48,7 +48,7 @@ pub(crate) use skew::{add_skew, is_symmetric};
 /// `100 * 64 = 6400` bits. With [`TRIPLE_BASE`] this covers every finite
 /// `a * b * c`, including three subnormals and three `f64::MAX` values, and
 /// leaves more than 100 bits of headroom above the largest product.
-pub(crate) const TRIPLE_LIMBS: usize = 100;
+pub const TRIPLE_LIMBS: usize = 100;
 
 /// Lowest bit of [`TRIPLE_LIMBS`], `3 * (-1074)`.
 pub(crate) const TRIPLE_BASE: i32 = -3222;
@@ -226,7 +226,7 @@ fn add_exact_triple_exp(acc: &mut [u64; TRIPLE_LIMBS], a: f64, b: f64, c: f64, e
 }
 
 #[inline]
-fn add_f64_triple(acc: &mut [u64; TRIPLE_LIMBS], x: f64) {
+pub(crate) fn add_f64_triple(acc: &mut [u64; TRIPLE_LIMBS], x: f64) {
     if x == 0.0 {
         return;
     }

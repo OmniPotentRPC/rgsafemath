@@ -418,6 +418,9 @@ int32_t rgsafemath_tanh_slice(const double *xs, double *out, size_t n);
 
 /* Rank-invariant bit-exact reproducible superaccumulator (v0.3.0, 552 bytes, MPI-safe POD) */
 #define RGSAFEMATH_REPRO_LIMBS 67
+#define RGSAFEMATH_REPRO_ACC_WIRE_BYTES 552
+#define RGSAFEMATH_TRIPLE_LIMBS 100
+#define RGSAFEMATH_EXACT_TRIPLE_ACC_WIRE_BYTES 816
 
 typedef struct rgsafemath_repro_acc {
     int64_t bins[RGSAFEMATH_REPRO_LIMBS];
@@ -426,12 +429,35 @@ typedef struct rgsafemath_repro_acc {
     uint64_t nan_bits;
 } rgsafemath_repro_acc_t;
 
+typedef struct rgsafemath_exact_triple_acc {
+    uint64_t words[RGSAFEMATH_TRIPLE_LIMBS];
+    uint32_t flags;
+    uint32_t reserved;
+    uint64_t nan_bits;
+} rgsafemath_exact_triple_acc_t;
+
 rgsafemath_repro_acc_t rgsafemath_repro_acc_init(void);
 void rgsafemath_repro_acc_add(rgsafemath_repro_acc_t *acc, double x);
 void rgsafemath_repro_acc_add_slice(rgsafemath_repro_acc_t *acc, const double *xs, size_t n);
 void rgsafemath_repro_acc_add_prod(rgsafemath_repro_acc_t *acc, double a, double b);
+void rgsafemath_repro_acc_add_prod3(rgsafemath_repro_acc_t *acc, double a, double b, double c);
 void rgsafemath_repro_acc_merge(rgsafemath_repro_acc_t *dst, const rgsafemath_repro_acc_t *other);
 double rgsafemath_repro_acc_finalize(const rgsafemath_repro_acc_t *acc);
+int32_t rgsafemath_repro_acc_to_bytes(const rgsafemath_repro_acc_t *acc, uint8_t *out);
+int32_t rgsafemath_repro_acc_from_bytes(const uint8_t *bytes, rgsafemath_repro_acc_t *out);
+rgsafemath_exact_triple_acc_t rgsafemath_exact_triple_acc_init(void);
+void rgsafemath_exact_triple_acc_add(rgsafemath_exact_triple_acc_t *acc, double x);
+void rgsafemath_exact_triple_acc_add_prod(rgsafemath_exact_triple_acc_t *acc, double a, double b);
+void rgsafemath_exact_triple_acc_add_prod3(
+    rgsafemath_exact_triple_acc_t *acc, double a, double b, double c);
+void rgsafemath_exact_triple_acc_merge(
+    rgsafemath_exact_triple_acc_t *dst, const rgsafemath_exact_triple_acc_t *other);
+double rgsafemath_exact_triple_acc_finalize(const rgsafemath_exact_triple_acc_t *acc);
+int32_t rgsafemath_exact_triple_acc_to_bytes(
+    const rgsafemath_exact_triple_acc_t *acc, uint8_t *out);
+int32_t rgsafemath_exact_triple_acc_from_bytes(
+    const uint8_t *bytes, rgsafemath_exact_triple_acc_t *out);
+double rgsafemath_exact_dot3(const double *a, const double *b, const double *c, size_t n);
 double rgsafemath_repro_sum(const double *xs, size_t n);
 double rgsafemath_repro_dot(const double *x, const double *y, size_t n);
 /* out[j] is rgsafemath_repro_sum of column j of a matrix that is stored row by row. */

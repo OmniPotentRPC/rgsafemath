@@ -572,6 +572,36 @@ pub fn exact_dot(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
     reduce_reals(x, y, 256, rgsafemath_core::exact_dot_f64)
 }
 
+/// Exact 3-factor dot product of ``a``, ``b``, and ``c``, rounded once to the nearest number.
+///
+/// Exact across the entire finite binary64 exponent range including overflow cancellation.
+///
+/// >>> rgsafemath.exact_dot3([1e200, 1.0, -1e200], [1e200, 2.0, 1e200], [1e200, 3.0, 1e200])
+/// 6.0
+#[pyfunction]
+pub fn exact_dot3(
+    a: &Bound<'_, PyAny>,
+    b: &Bound<'_, PyAny>,
+    c: &Bound<'_, PyAny>,
+) -> PyResult<f64> {
+    let first = reals(a, "a")?;
+    let second = reals(b, "b")?;
+    let third = reals(c, "c")?;
+    let (xs, ys, zs) = (&first[..], &second[..], &third[..]);
+    if xs.len() != ys.len() || xs.len() != zs.len() {
+        return Err(value_error(format!(
+            "a, b, and c must have the same number of elements, got {}, {}, and {}",
+            xs.len(),
+            ys.len(),
+            zs.len()
+        )));
+    }
+    let work = 32usize.saturating_mul(xs.len());
+    Ok(run(first.py(), work, || {
+        rgsafemath_core::exact_dot3(xs, ys, zs)
+    }))
+}
+
 /// Exact dot product of ``x`` and ``y``, rounded once to the nearest number.
 ///
 /// The order of the pairs does not change a bit of the result. With a NaN the result is NaN.

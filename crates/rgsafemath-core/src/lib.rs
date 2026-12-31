@@ -119,7 +119,7 @@ pub use eft::{
     two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
 };
 pub use eig_cert::{
-    ExactGevError, GevRefineReport, ogita_aishima_sygev_refine,
+    ExactGevError, GevRefineReport, TRIPLE_LIMBS, ogita_aishima_sygev_refine,
     ogita_aishima_sygev_refine_colmajor, spd_solve_refine, spd_solve_refine_colmajor,
     sym_gev_b_orthonormalize_colmajor, sym_gev_exact_rayleigh, sym_gev_exact_residual,
     sym_gev_exact_residual_colmajor, sym_gev_subset_refine, sym_gev_subset_refine_block2_colmajor,
@@ -205,7 +205,10 @@ pub use partial::{
     PartialSum, SumDigits, merge_partial_sums, repro_sum_columns, round_partial_sums,
 };
 pub use power::{cbrt_certified, hypot_certified, pow_certified};
-pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};
+pub use repro::{
+    EXACT_TRIPLE_ACC_WIRE_BYTES, ExactTripleAcc, REPRO_ACC_WIRE_BYTES, REPRO_LIMBS, ReproAcc,
+    exact_dot3, repro_dot, repro_sum,
+};
 pub use residual_bounds::{
     InverseResidualBound, ResidualBoundError, ResidualDims, fma_residual_bound_colmajor,
     inverse_residual_bound, row_abs_upper_colmajor,

@@ -62,7 +62,7 @@ mod _rgsafemath {
     use super::reductions::{
         acute_angle_rad, angle_rad, blue_norm2, blue_norm2_rows, blue_norm2_tuned, comp_clenshaw,
         comp_horner, dot_bf16, dot_f16, dot_k, dot2, dot2_dekker, dot2_tuned, dot2_tuned_floor,
-        exact_dot, exact_sum, exact_sum_sign, fab_sum, fast_acc_sum,
+        exact_dot, exact_dot3, exact_sum, exact_sum_sign, fab_sum, fast_acc_sum,
         flyvbjerg_petersen_certified_se, l1_distance_certified, log_sum_exp_certified,
         lp_distance_certified, lp_norm_certified, one_minus_sum, repro_dot, repro_sum,
         repro_sum_bf16, repro_sum_f16, suffix_scatter_equilibration, sum_bf16, sum_f16, sum_k,

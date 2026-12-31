@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-31
+
 ### Changed
 - The AVX-512 Integer Fused Multiply-Add (IFMA) `repro_dot` kernel runs a single-pass speculative accumulation with an `O(1)` exponent-span pre-probe, cutting `repro_dot` latency below `dot2` on uniform and staircase inputs while keeping bit-identical sums.
 - The `rgsafemath_ucx.h` header adds exponential idle yield backoff in `rgsm_ucx_wait_req` to reduce CPU spin during collective stalls.

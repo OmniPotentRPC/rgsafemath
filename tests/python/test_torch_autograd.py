@@ -118,6 +118,21 @@ def test_gemm_vjp_keeps_the_cancelled_unit() -> None:
     assert naive.item() == 0.0
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_gemm_vjp_passes_a_nonfinite_cotangent(bad: float) -> None:
+    a = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float64, requires_grad=True)
+    b = torch.tensor([[1.0, 2.0], [3.0, 5.0]], dtype=torch.float64, requires_grad=True)
+    c = torch.zeros(2, 2, dtype=torch.float64)
+    cotangent = torch.tensor([[bad, 1.0], [1.0, 1.0]], dtype=torch.float64)
+    torch_ops.gemm_exact_residual(a, b, c).backward(cotangent)
+    for grad, want in (
+        (a.grad, -(cotangent @ b.detach().T)),
+        (b.grad, -(a.detach().T @ cotangent)),
+    ):
+        torch.testing.assert_close(grad, want, rtol=0.0, atol=0.0, equal_nan=True)
+    assert a.grad[1].tolist() == [-3.0, -8.0]
+
+
 def test_remaining_ops_gradcheck() -> None:
     x = torch.tensor([1.2, -0.7, 3.4, 0.5], dtype=torch.float64, requires_grad=True)
     y = torch.tensor([-0.4, 2.1, 0.8, -1.3], dtype=torch.float64, requires_grad=True)

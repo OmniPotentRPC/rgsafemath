@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 import rgsafemath as sm
 
@@ -160,3 +161,16 @@ def test_byte_offset_selects_the_logical_origin() -> None:
     # Origin is the second element. Ignoring byte_offset would sum 10+20+30.
     assert sm.dlpack_sum2(_offset_view(base)) == 90.0
     assert sm.dlpack_repro_sum(_offset_view(base)) == 90.0
+def test_a_row_reduction_reads_the_tensor_in_place() -> None:
+    torch = pytest.importorskip("torch")
+    from rgsafemath import torch_ops
+
+    rows = torch.tensor([[1.0e16, 1.0, -1.0e16], [1.0, 2.0, 4.0]], dtype=torch.float64)
+    matrix = torch_ops._cpu_matrix(rows)
+    assert np.shares_memory(matrix, rows.numpy())
+    assert torch_ops.sum2_dim_op(rows, -1, False).tolist() == [1.0, 7.0]
+    # A cube keeps its leading axes together, and a transpose is packed first.
+    assert torch_ops._cpu_matrix(rows.reshape(1, 2, 3)).shape == (2, 3)
+    assert torch_ops.sum2_dim_op(rows.T, 0, False).tolist() == [1.0, 7.0]
+    assert torch_ops._cpu_matrix(torch.zeros(3, 0, dtype=torch.float64)).shape == (3, 0)
+    assert torch_ops.sum2_dim_op(rows[:, :0], 1, False).tolist() == [0.0, 0.0]

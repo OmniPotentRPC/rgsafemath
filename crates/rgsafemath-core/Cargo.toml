@@ -16,6 +16,9 @@ categories.workspace = true
 [features]
 default = ["std"]
 std = []
+# PTX kernels launched by rgsafemath_cuda_rows.hpp.
+# Enabled only for the nvptx64-nvidia-cuda cdylib.
+nvptx-kernel = []
 # Software directed rounding. On by itself this does not add dependencies.
 # `cargo test --features portable` is the generic std build: AVX-512F embedded
 # rounding stays off unless the target enables it and this feature is absent.

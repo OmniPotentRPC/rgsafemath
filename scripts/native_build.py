@@ -101,3 +101,54 @@ def build_staticlib() -> Path:
         cmd, cwd=ROOT, env=pic_environment(), check=True, text=True, stdout=subprocess.PIPE
     )
     return static_archive(result.stdout)
+
+
+def embed_ptx(header: Path) -> None:
+    """Compile the nvptx kernels and write the header of ``rgsafemath_cuda_rows.hpp``.
+
+    The nvptx ABI is unstable in Rust. A stable compiler takes it with
+    ``RUSTC_BOOTSTRAP`` and links with ``llvm-bitcode-linker`` from
+    ``rustup component add llvm-bitcode-linker llvm-tools``.
+    """
+    target = header.parent / "nvptx"
+    env = os.environ.copy()
+    env["RUSTC_BOOTSTRAP"] = "1"
+    env["CARGO_TARGET_DIR"] = str(target)
+    run(
+        [
+            "cargo",
+            "rustc",
+            "-p",
+            "rgsafemath-core",
+            "--release",
+            "--locked",
+            "--no-default-features",
+            "--features",
+            "nvptx-kernel",
+            "--target",
+            "nvptx64-nvidia-cuda",
+            "--crate-type",
+            "cdylib",
+            "--",
+            "-C",
+            "panic=abort",
+            "-C",
+            "target-cpu=sm_70",
+        ],
+        cwd=ROOT,
+        env=env,
+    )
+    ptx = target / "nvptx64-nvidia-cuda" / "release" / "rgsafemath_core.ptx"
+    text = ptx.read_text(encoding="utf-8")
+    if ")RGSPTX" in text:
+        raise SystemExit(f"{ptx} contains the embed delimiter")
+    header.parent.mkdir(parents=True, exist_ok=True)
+    body = '#pragma once\nstatic const char rgsafemath_fold_ptx[] = R"RGSPTX(\n' + text + '\n)RGSPTX";\n'
+    if not header.is_file() or header.read_text(encoding="utf-8") != body:
+        header.write_text(body, encoding="utf-8")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: native_build.py DIR writes DIR/rgsafemath_fold_ptx.h")
+    embed_ptx(Path(sys.argv[1]).resolve() / "rgsafemath_fold_ptx.h")

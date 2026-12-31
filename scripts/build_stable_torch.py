@@ -31,13 +31,13 @@ SO = OUT_DIR / "librgsafemath_stable.so"
 CUDA_OBJ = OUT_DIR / "rgsafemath_cuda_ops.o"
 REPORT = OUT_DIR / "build-report.json"
 
-# Substrings that must appear in the torch 2.16 headers this file includes.
+# Substrings that must appear in the torch 2.15 and later headers this file includes.
 HEADER_NEEDLES: dict[str, tuple[str, ...]] = {
     "torch/csrc/stable/library.h": (
         "STABLE_TORCH_LIBRARY",
         "STABLE_TORCH_LIBRARY_IMPL",
         "TORCH_BOX",
-        "torch_library_impl_v2",
+        "torch_library_impl",
         "torch_library_def_with_tags",
     ),
     "torch/csrc/stable/macros.h": ("STABLE_TORCH_ERROR_CODE_CHECK",),
@@ -48,16 +48,23 @@ HEADER_NEEDLES: dict[str, tuple[str, ...]] = {
         "inline torch::stable::Tensor empty_like",
         "inline torch::stable::Tensor contiguous",
         "inline torch::stable::Tensor new_empty",
+        "inline torch::stable::Tensor to(",
     ),
     "torch/csrc/stable/tensor_struct.h": (
         "get_device_index()",
-        "bool is_conj()",
-        "bool is_neg()",
         "mutable_data_ptr()",
         "const_data_ptr()",
+        "storage_offset()",
+        "element_size()",
     ),
-    "torch/csrc/stable/version.h": ("TORCH_VERSION_2_16_0",),
+    "torch/csrc/stable/version.h": ("TORCH_VERSION_2_15_0",),
     "torch/csrc/inductor/aoti_torch/c/shim.h": ("aoti_torch_get_current_cuda_stream",),
+}
+
+# Also required once the headers define TORCH_VERSION_2_16_0.
+HEADER_NEEDLES_2_16: dict[str, tuple[str, ...]] = {
+    "torch/csrc/stable/library.h": ("torch_library_impl_v2",),
+    "torch/csrc/stable/tensor_struct.h": ("bool is_conj()", "bool is_neg()"),
 }
 
 CUDA_SYMBOLS = (
@@ -88,7 +95,13 @@ def nm_dynamic(path: Path) -> set[str]:
 
 def preflight(include: Path, torch_lib: Path, link_cuda: bool) -> None:
     missing: list[str] = []
-    for rel, needles in HEADER_NEEDLES.items():
+    version = include / "torch/csrc/stable/version.h"
+    has_2_16 = version.is_file() and "TORCH_VERSION_2_16_0" in version.read_text(encoding="utf-8")
+    required = dict(HEADER_NEEDLES)
+    if has_2_16:
+        for rel, needles in HEADER_NEEDLES_2_16.items():
+            required[rel] += needles
+    for rel, needles in required.items():
         path = include / rel
         if not path.is_file():
             missing.append(f"missing header {path}")
@@ -102,7 +115,7 @@ def preflight(include: Path, torch_lib: Path, link_cuda: bool) -> None:
     symbols = (
         "aoti_torch_library_def",
         "torch_library_def_with_tags",
-        "torch_library_impl_v2",
+        "torch_library_impl_v2" if has_2_16 else "torch_library_impl",
     )
     for symbol in symbols:
         if symbol not in dynamic:
@@ -114,6 +127,19 @@ def preflight(include: Path, torch_lib: Path, link_cuda: bool) -> None:
             missing.append(f"{cuda} does not export aoti_torch_get_current_cuda_stream")
     if missing:
         raise SystemExit("stable ABI preflight failed:\n" + "\n".join(missing))
+
+
+def find_nvcc() -> Path | None:
+    env = os.environ.get("RGSAFEMATH_NVCC")
+    if env and Path(env).is_file():
+        return Path(env)
+    found = shutil.which("nvcc")
+    if found:
+        return Path(found)
+    default = Path("/usr/local/cuda/bin/nvcc")
+    if default.is_file():
+        return default
+    return None
 
 
 def cuda_runtime_include() -> Path | None:
@@ -259,6 +285,31 @@ def newer(path: Path, stamp: float) -> bool:
     return path.is_file() and path.stat().st_mtime >= stamp
 
 
+def installed_torch_paths() -> tuple[Path, Path]:
+    """Headers and ``libtorch`` for the installed PyTorch.
+
+    A wheel keeps both under the package directory. conda-forge keeps the
+    headers in the prefix include directory. ``cpp_extension`` already
+    searches both, which is where a pixi environment with ``pytorch-cpu``
+    puts ``torch/csrc/stable/version.h``.
+    """
+    import torch
+    from torch.utils import cpp_extension
+
+    package = Path(torch.__file__).resolve().parent
+    include = package / "include"
+    torch_lib = package / "lib"
+    for candidate in (Path(path) for path in cpp_extension.include_paths()):
+        if (candidate / "torch/csrc/stable/version.h").is_file():
+            include = candidate
+            break
+    for candidate in (Path(path) for path in cpp_extension.library_paths()):
+        if (candidate / "libtorch_cpu.so").is_file() or (candidate / "torch_cpu.dll").is_file():
+            torch_lib = candidate
+            break
+    return include, torch_lib
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--force", action="store_true", help="rebuild even if outputs are newer")
@@ -266,8 +317,7 @@ def main() -> None:
 
     import torch
 
-    include = Path(torch.__file__).resolve().parent / "include"
-    torch_lib = Path(torch.__file__).resolve().parent / "lib"
+    include, torch_lib = installed_torch_paths()
     nvcc = native.find_nvcc()
     preflight(include, torch_lib, link_cuda=nvcc is not None)
     OUT_DIR.mkdir(parents=True, exist_ok=True)

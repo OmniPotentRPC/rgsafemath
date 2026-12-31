@@ -18,13 +18,14 @@ use rgsafemath_core::{
     cell_geometry_certified, cos_deg_certified, division_cutoff_ge, dpp_greedy_map_certified,
     entropy_bits_certified, erf_diff_certified, erfcx_gap_certified, erfcx_moments_certified,
     ewald_split_lambda_certified, exact_weighted_dot, f64_to_fp8_e4m3, f64_to_fp8_e5m2,
-    flyvbjerg_petersen_blocking, flyvbjerg_petersen_certified_se, fma_residual_bound_colmajor,
-    fp8_e4m3_to_f64, fp8_e5m2_to_f64, graph_laplacian_effective_resistance, gsvd_certified_bounds,
+    flyvbjerg_petersen_blocking, flyvbjerg_petersen_certified_se,
+    flyvbjerg_petersen_weighted_blocking, fma_residual_bound_colmajor, fp8_e4m3_to_f64,
+    fp8_e5m2_to_f64, graph_laplacian_effective_resistance, gsvd_certified_bounds,
     gth_degroot_stationary, gth_friedkin_johnsen_solve, gth_triplet_interval_certify,
     gth_triplet_solve, gth_triplet_solve_transpose, inverse_residual_bound, l1_distance_certified,
     lag1_autocorr_certified, log_loss_certified, logdet_moment_bounds, lp_distance_certified,
-    lp_norm_certified, ozaki_fp8_e4m3_gemm, ozaki_fp8_e5m2_gemm, pebay_cov_stats,
-    plan_ozaki_fp8_slices, row_abs_upper_colmajor, schur_rank1_residual_certified,
+    lp_norm_certified, mser_equilibration, ozaki_fp8_e4m3_gemm, ozaki_fp8_e5m2_gemm,
+    pebay_cov_stats, plan_ozaki_fp8_slices, row_abs_upper_colmajor, schur_rank1_residual_certified,
     schur_rank1_update_certified, sin_deg_certified, sincos_deg_certified,
     suffix_scatter_equilibration, sym_gev_cluster_subspace_bound, sym_matrix_exp_certified,
     sym_matrix_sqrt_certified, triclinic_cell_certified, weighted_chan_merge,
@@ -402,6 +403,59 @@ pub unsafe extern "C" fn rgsafemath_flyvbjerg_petersen_blocking(
             return Err(RGSAFEMATH_ERR_SHAPE);
         }
         unsafe { store(out_levels, &levels) }
+    })
+}
+
+/// Compute all weighted Flyvbjerg--Petersen blocking levels for `(xs[0..n], ws[0..n])`.
+///
+/// # Safety
+/// When `n > 0`, `xs` and `ws` must point to `n` readable `f64` elements; `out_len` must point to
+/// 1 writable `usize`; when non-null, `out_levels` must point to `cap` writable `BlockingLevel`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_flyvbjerg_petersen_weighted_blocking(
+    xs: *const f64,
+    ws: *const f64,
+    n: usize,
+    out_levels: *mut BlockingLevel,
+    cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    status(|| {
+        separate(
+            &[optional_span(out_levels, cap)?, elem_span(out_len, 1)?],
+            &[elem_span(xs, n)?, elem_span(ws, n)?],
+        )?;
+        let sxs = unsafe { view(xs, n) }?;
+        let sws = unsafe { view(ws, n) }?;
+        let levels = flyvbjerg_petersen_weighted_blocking(sxs, sws);
+        unsafe { store(out_len, &[levels.len()]) }?;
+        if out_levels.is_null() {
+            return Ok(());
+        }
+        if cap < levels.len() {
+            return Err(RGSAFEMATH_ERR_SHAPE);
+        }
+        unsafe { store(out_levels, &levels) }
+    })
+}
+
+/// Detect the White (1997) MSER-1 burn-in index `d <= max_discard` minimizing `M2(xs[d..n])/(n-d)^2`.
+///
+/// # Safety
+/// When `n > 0`, `xs` must point to `n` readable `f64` elements; `out` must point to 1 writable
+/// `EquilibrationResult`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_mser_equilibration(
+    xs: *const f64,
+    n: usize,
+    max_discard: usize,
+    out: *mut EquilibrationResult,
+) -> i32 {
+    status(|| {
+        separate(&[elem_span(out, 1)?], &[elem_span(xs, n)?])?;
+        let sxs = unsafe { view(xs, n) }?;
+        let eq = mser_equilibration(sxs, max_discard);
+        unsafe { store(out, &[eq]) }
     })
 }
 
@@ -1445,6 +1499,42 @@ mod tests {
             RGSAFEMATH_OK
         );
         assert_eq!(eq.burn_in, 2);
+
+        let w_chain = [1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0];
+        let mut w_lv_count = 0usize;
+        assert_eq!(
+            unsafe {
+                rgsafemath_flyvbjerg_petersen_weighted_blocking(
+                    chain.as_ptr(),
+                    w_chain.as_ptr(),
+                    chain.len(),
+                    core::ptr::null_mut(),
+                    0,
+                    &mut w_lv_count,
+                )
+            },
+            RGSAFEMATH_OK
+        );
+        assert_eq!(w_lv_count, lv_count);
+        let mut mser_eq = EquilibrationResult {
+            burn_in: 0,
+            n_eff: 0,
+            mean: 0.0,
+            variance: 0.0,
+            se: 0.0,
+        };
+        assert_eq!(
+            unsafe {
+                rgsafemath_mser_equilibration(
+                    traj.as_ptr(),
+                    traj.len(),
+                    traj.len() / 2,
+                    &mut mser_eq,
+                )
+            },
+            RGSAFEMATH_OK
+        );
+        assert_eq!(mser_eq.burn_in, 2);
 
         let lx = [1.0e16, 3.0, -1.0e16];
         let ly = [1.0e16, -1.0, -1.0e16];

@@ -4088,6 +4088,283 @@ pub fn flyvbjerg_petersen_blocking(xs: &[f64]) -> Vec<BlockingLevel> {
     levels
 }
 
+/// Exact binary exponent `e` such that `x * 2^{-e} in [1.0, 2.0)` for finite `x > 0.0`.
+#[inline]
+fn positive_binary_exp(x: f64) -> i32 {
+    let bits = x.to_bits();
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    if biased > 0 {
+        biased - 1023
+    } else {
+        let mant = bits & ((1_u64 << 52) - 1);
+        (63 - mant.leading_zeros() as i32) - 1074
+    }
+}
+
+/// Compute all weighted Flyvbjerg--Petersen blocking levels over `(xs, ws)` using the ratio-estimator
+/// variance `scatter / W^2 * n / (n - 1)` where `scatter = sum_i (w_i * (x_i - mean))^2`,
+/// with exact power-of-two weight/deviation scaling and double-double shifted mean so neither
+/// large offsets (`1e9 + delta`) nor extreme scales (`1e-300 .. 1e300`) suffer cancellation,
+/// overflow, or underflow.
+///
+/// # Panics
+/// Panics if `xs.len() != ws.len()`.
+#[must_use]
+pub fn flyvbjerg_petersen_weighted_blocking(xs: &[f64], ws: &[f64]) -> Vec<BlockingLevel> {
+    assert_eq!(
+        xs.len(),
+        ws.len(),
+        "flyvbjerg_petersen_weighted_blocking: slice lengths differ"
+    );
+    if xs.len() < 2 {
+        return Vec::new();
+    }
+    let mut max_w = 0.0_f64;
+    let mut valid = true;
+    for (&x, &w) in xs.iter().zip(ws.iter()) {
+        if !x.is_finite() || !w.is_finite() || w <= 0.0 {
+            valid = false;
+            break;
+        }
+        if w > max_w {
+            max_w = w;
+        }
+    }
+    if !valid || max_w <= 0.0 || !max_w.is_finite() {
+        return vec![BlockingLevel {
+            block_size: 1,
+            n_blocks: xs.len(),
+            mean: f64::NAN,
+            variance: f64::NAN,
+            se: f64::NAN,
+            se_uncertainty: f64::NAN,
+        }];
+    }
+
+    // Exact power-of-two normalization of weights: ratio-estimator statistics and weighted pair
+    // merges are homogeneous of degree 0 in `ws`, so shifting exponents by `-w_exp` preserves
+    // every mantissa bit while keeping `total` bounded in `[1.0, 2*n]`.
+    let w_exp = positive_binary_exp(max_w);
+    let mut cur_x: Vec<f64> = xs.to_vec();
+    let mut cur_w: Vec<f64> = ws.iter().map(|&w| ldexp_f64(w, -w_exp)).collect();
+    let mut levels = Vec::new();
+    let mut block_size = 1usize;
+
+    while cur_x.len() >= 2 {
+        let n = cur_x.len();
+        let mut w_acc = ReproAcc::new();
+        for &w in &cur_w {
+            w_acc.add(w);
+        }
+        let total = w_acc.finalize();
+        if !total.is_finite() || total <= 0.0 {
+            levels.push(BlockingLevel {
+                block_size,
+                n_blocks: n,
+                mean: f64::NAN,
+                variance: f64::NAN,
+                se: f64::NAN,
+                se_uncertainty: f64::NAN,
+            });
+            break;
+        }
+
+        // Exact shifted double-double weighted mean (cancellation-free on offset series).
+        let x0 = cur_x[0];
+        let mut num_acc = ReproAcc::new();
+        let mut shift_finite = true;
+        for (&x, &w) in cur_x.iter().zip(cur_w.iter()) {
+            let (d_hi, d_lo) = two_sum(x, -x0);
+            if !d_hi.is_finite() {
+                shift_finite = false;
+                break;
+            }
+            num_acc.add_prod(w, d_hi);
+            num_acc.add_prod(w, d_lo);
+        }
+        let mean_dd = if shift_finite {
+            let shift0 = num_acc.finalize() / total;
+            if shift0.is_finite() {
+                let m0 = two_sum(x0, shift0);
+                if m0.0.is_finite() && m0.1.is_finite() {
+                    let mut rem = ReproAcc::new();
+                    let mut rem_ok = true;
+                    for (&x, &w) in cur_x.iter().zip(cur_w.iter()) {
+                        let d = crate::special::dd_add((x, 0.0), (-m0.0, -m0.1));
+                        if !d.0.is_finite() {
+                            rem_ok = false;
+                            break;
+                        }
+                        rem.add_prod(w, d.0);
+                        rem.add_prod(w, d.1);
+                    }
+                    let corr = if rem_ok { rem.finalize() / total } else { 0.0 };
+                    if corr.is_finite() {
+                        crate::special::dd_add(m0, (corr, 0.0))
+                    } else {
+                        m0
+                    }
+                } else {
+                    (x0 + shift0, 0.0)
+                }
+            } else {
+                let mut direct = ReproAcc::new();
+                for (&x, &w) in cur_x.iter().zip(cur_w.iter()) {
+                    direct.add_prod(w, x);
+                }
+                (direct.finalize() / total, 0.0)
+            }
+        } else {
+            let mut direct = ReproAcc::new();
+            for (&x, &w) in cur_x.iter().zip(cur_w.iter()) {
+                direct.add_prod(w, x);
+            }
+            (direct.finalize() / total, 0.0)
+        };
+        let mean = mean_dd.0 + mean_dd.1;
+
+        // Exact scaled ratio-estimator scatter `sum_i (w_i * (x_i - mean_dd))^2`.
+        let mut max_wd = 0.0_f64;
+        for (&x, &w) in cur_x.iter().zip(cur_w.iter()) {
+            let d = crate::special::dd_add((x, 0.0), (-mean_dd.0, -mean_dd.1));
+            let wd = if d.0.is_finite() {
+                (w * d.0).abs()
+            } else {
+                (w * (0.5 * x - 0.5 * mean)).abs() * 2.0
+            };
+            if wd > max_wd {
+                max_wd = wd;
+            }
+        }
+        let nd = n as f64;
+        let (variance, se, se_uncertainty) = if max_wd == 0.0 {
+            (0.0, 0.0, 0.0)
+        } else if !max_wd.is_finite() {
+            (f64::NAN, f64::NAN, f64::NAN)
+        } else {
+            let wd_exp = positive_binary_exp(max_wd);
+            let mut scatter_acc = ReproAcc::new();
+            for (&x, &w) in cur_x.iter().zip(cur_w.iter()) {
+                let d = crate::special::dd_add((x, 0.0), (-mean_dd.0, -mean_dd.1));
+                let wd = crate::special::dd_mul((w, 0.0), d);
+                let wds = (ldexp_f64(wd.0, -wd_exp), ldexp_f64(wd.1, -wd_exp));
+                let sq = crate::special::dd_mul(wds, wds);
+                scatter_acc.add(sq.0);
+                scatter_acc.add(sq.1);
+            }
+            let scatter_scaled = clamp_negative(scatter_acc.finalize());
+            let ratio_scale = nd / (nd - 1.0);
+            let se_scaled = sqrt_f64(scatter_scaled * ratio_scale) / total;
+            let se_val = ldexp_f64(se_scaled, wd_exp);
+            let var_scaled = (scatter_scaled / (total * total)) * (nd * ratio_scale);
+            let var_val = ldexp_f64(var_scaled, wd_exp.saturating_mul(2));
+            let se_unc = se_val / sqrt_f64(2.0 * (nd - 1.0));
+            (var_val, se_val, se_unc)
+        };
+
+        levels.push(BlockingLevel {
+            block_size,
+            n_blocks: n,
+            mean,
+            variance,
+            se,
+            se_uncertainty,
+        });
+
+        let pairs = n / 2;
+        if pairs < 2 {
+            break;
+        }
+        let mut next_x = Vec::with_capacity(pairs);
+        let mut next_w = Vec::with_capacity(pairs);
+        for i in 0..pairs {
+            let w0 = cur_w[2 * i];
+            let w1 = cur_w[2 * i + 1];
+            let x0 = cur_x[2 * i];
+            let x1 = cur_x[2 * i + 1];
+            let pair_w = w0 + w1;
+            let merged_x = if x0 == x1 {
+                x0
+            } else {
+                let mut acc = ReproAcc::new();
+                acc.add_prod(w0, x0);
+                acc.add_prod(w1, x1);
+                let num = acc.finalize();
+                if num.is_finite() && pair_w.is_finite() {
+                    num / pair_w
+                } else {
+                    (w0 / pair_w) * x0 + (w1 / pair_w) * x1
+                }
+            };
+            next_x.push(merged_x);
+            next_w.push(pair_w);
+        }
+        cur_x = next_x;
+        cur_w = next_w;
+        block_size = block_size.saturating_mul(2);
+    }
+    levels
+}
+
+/// Detect the White (1997) MSER-1 equilibration burn-in index `d in 0..=min(max_discard, n - 2)`
+/// minimizing `M2(xs[d..n]) / (n - d)^2` in `O(n)` time via a cancellation-free reverse Welford
+/// scan (never `sum_sq - sum^2 / k`).
+///
+/// On exact ties, prefers the smaller burn-in index `d`.
+#[must_use]
+pub fn mser_equilibration(xs: &[f64], max_discard: usize) -> EquilibrationResult {
+    let n = xs.len();
+    if n < 2 {
+        return EquilibrationResult {
+            burn_in: 0,
+            n_eff: n,
+            mean: if n == 1 { xs[0] } else { f64::NAN },
+            variance: f64::NAN,
+            se: f64::NAN,
+        };
+    }
+    let max_d = max_discard.min(n - 2);
+    let mut st = WelfordState::new();
+    let mut best_mser = f64::INFINITY;
+    let mut best = EquilibrationResult {
+        burn_in: 0,
+        n_eff: n,
+        mean: f64::NAN,
+        variance: f64::NAN,
+        se: f64::NAN,
+    };
+    for d in (0..n).rev() {
+        st.push(xs[d]);
+        if d <= max_d && st.count >= 2 {
+            let k = st.count as f64;
+            let mser = st.m2 / (k * k);
+            if mser.is_nan() {
+                return EquilibrationResult {
+                    burn_in: 0,
+                    n_eff: n,
+                    mean: f64::NAN,
+                    variance: f64::NAN,
+                    se: f64::NAN,
+                };
+            }
+            // Reverse scan: `<=` prefers smaller burn-in on exact ties.
+            if mser <= best_mser {
+                best_mser = mser;
+                let var = st.variance_sample();
+                let se = sqrt_f64(var / k);
+                best = EquilibrationResult {
+                    burn_in: d,
+                    n_eff: n - d,
+                    mean: st.mean,
+                    variance: var,
+                    se,
+                };
+            }
+        }
+    }
+    best
+}
+
 /// Select the certified Flyvbjerg--Petersen plateau error bar from `xs`.
 ///
 /// Chooses the first blocking level with `n_blocks >= 4` whose next level's standard error no
@@ -6980,6 +7257,37 @@ mod tests {
         assert!(flyvbjerg_petersen_blocking(&[1.0]).is_empty());
         assert!(flyvbjerg_petersen_certified_se(&[1.0]).se.is_nan());
         assert!(suffix_scatter_equilibration(&[1.0]).se.is_nan());
+
+        // Weighted Flyvbjerg-Petersen blocking matches unweighted blocking for uniform weights,
+        // is invariant under arbitrary positive power-of-two weight rescaling, and eliminates
+        // cancellation on large offsets with unequal weights.
+        let ones = vec![1.0_f64; n];
+        let w_uniform = flyvbjerg_petersen_weighted_blocking(&chain, &ones);
+        assert_eq!(w_uniform.len(), levels.len());
+        for (u, w) in levels.iter().zip(w_uniform.iter()) {
+            assert_eq!(u.block_size, w.block_size);
+            assert_eq!(u.n_blocks, w.n_blocks);
+            assert!((u.mean - w.mean).abs() <= 1.0e-12 * u.mean.abs());
+            assert!((u.se - w.se).abs() <= 1.0e-12 * u.se.abs().max(1.0e-15));
+        }
+        let weights: Vec<f64> = (0..32).map(|i| 1.0 + ((i % 5) as f64) * 0.5).collect();
+        let w_big: Vec<f64> = weights.iter().map(|&w| ldexp_f64(w, 600)).collect();
+        let w_tiny: Vec<f64> = weights.iter().map(|&w| ldexp_f64(w, -600)).collect();
+        let sub_chain = &chain[..32];
+        let lv_base = flyvbjerg_petersen_weighted_blocking(sub_chain, &weights);
+        let lv_big = flyvbjerg_petersen_weighted_blocking(sub_chain, &w_big);
+        let lv_tiny = flyvbjerg_petersen_weighted_blocking(sub_chain, &w_tiny);
+        assert_eq!(lv_base, lv_big);
+        assert_eq!(lv_base, lv_tiny);
+
+        // White (1997) MSER-1 equilibration with bounded max_discard = n / 2.
+        let mser = mser_equilibration(&traj, traj.len() / 2);
+        assert!(mser.burn_in >= 20 && mser.burn_in <= traj.len() / 2);
+        assert_eq!(mser.n_eff, traj.len() - mser.burn_in);
+        let short = &traj[..20];
+        let mser_short = mser_equilibration(short, short.len() / 2);
+        assert!(mser_short.burn_in <= short.len() / 2);
+        assert!(mser_equilibration(&[1.0], 0).se.is_nan());
     }
 
     #[test]

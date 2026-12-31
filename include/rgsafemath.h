@@ -1067,9 +1067,13 @@ int32_t rgsafemath_weighted_chan_merge(const rgsafemath_weighted_welford_t *a,
     const rgsafemath_weighted_welford_t *b, rgsafemath_weighted_welford_t *out);
 int32_t rgsafemath_flyvbjerg_petersen_blocking(const double *xs, size_t n,
     rgsafemath_blocking_level_t *out_levels, size_t cap, size_t *out_len);
+int32_t rgsafemath_flyvbjerg_petersen_weighted_blocking(const double *xs, const double *ws,
+    size_t n, rgsafemath_blocking_level_t *out_levels, size_t cap, size_t *out_len);
 int32_t rgsafemath_flyvbjerg_petersen_certified_se(const double *xs, size_t n,
     rgsafemath_blocking_level_t *out);
 int32_t rgsafemath_suffix_scatter_equilibration(const double *xs, size_t n,
+    rgsafemath_equilibration_t *out);
+int32_t rgsafemath_mser_equilibration(const double *xs, size_t n, size_t max_discard,
     rgsafemath_equilibration_t *out);
 int32_t rgsafemath_l1_distance_certified(const double *x, const double *y, size_t n, double *out);
 int32_t rgsafemath_lp_norm_certified(const double *x, size_t n, double p, double *out);

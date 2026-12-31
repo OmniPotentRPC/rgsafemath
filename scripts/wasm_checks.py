@@ -219,7 +219,7 @@ def enzyme_match(wasm_path: str, native_path: str) -> None:
     for key in keys:
         wasm_value = wasm[key]
         native_value = native[key]
-        if not isinstance(wasm_value, (int, float)) or not math.isfinite(wasm_value):
+        if not isinstance(wasm_value, int | float) or not math.isfinite(wasm_value):
             raise SystemExit(f"{key} wasm {wasm_value} native {native_value}")
         if _bits(wasm_value) != _bits(native_value):
             raise SystemExit(f"{key} wasm {wasm_value} native {native_value}")

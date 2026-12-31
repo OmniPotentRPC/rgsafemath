@@ -878,7 +878,7 @@ def _tensor_operands(node) -> list:
     return [
         operand
         for operand in node.all_input_nodes
-        if not isinstance(operand.meta.get("val"), (int, float, torch.SymInt, torch.SymFloat))
+        if not isinstance(operand.meta.get("val"), int | float | torch.SymInt | torch.SymFloat)
     ]
 
 
@@ -978,7 +978,7 @@ def _may_have_null_storage(node) -> bool:
             # Inductor deletes an empty input and, when one tensor remains,
             # replaces the cat with that tensor. Two nonempty inputs allocate.
             seq = node.args[0] if node.args else ()
-            if not isinstance(seq, (list, tuple)):
+            if not isinstance(seq, list | tuple):
                 pending.extend(_tensor_operands(node))
             else:
                 kept = []
@@ -999,7 +999,7 @@ def _may_have_null_storage(node) -> bool:
         elif name in _IDENTITY_SCALAR:
             operands = [arg for arg in node.args if isinstance(arg, torch.fx.Node)]
             sources = [operand for operand in operands if _reads_an_input(operand)]
-            scalars = [arg for arg in node.args if isinstance(arg, (int, float))]
+            scalars = [arg for arg in node.args if isinstance(arg, int | float)]
             if len(sources) <= 1 and all(arg == _IDENTITY_SCALAR[name] for arg in scalars):
                 pending.extend(sources or operands)
     return False
@@ -1032,7 +1032,7 @@ def _can_carry_zeros(tensor: torch.Tensor) -> bool:
     from torch._subclasses.fake_tensor import FakeTensor
     from torch._subclasses.functional_tensor import FunctionalTensor
 
-    return not isinstance(tensor, (FakeTensor, FunctionalTensor))
+    return not isinstance(tensor, FakeTensor | FunctionalTensor)
 
 
 def _casts_opaquely(tensor: torch.Tensor) -> bool:

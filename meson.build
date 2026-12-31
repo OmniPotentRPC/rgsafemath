@@ -305,6 +305,15 @@ if get_option('build_tests')
     dependencies: [rgsafemath_dep],
   )
   test('rounded_solve', rounded_solve_test)
+  if host_machine.cpu_family() == 'x86_64' and cpp.get_id() in ['gcc', 'clang']
+    rounded_solve_fma_test = executable(
+      'rounded_solve_fma_test',
+      files('tests/rounded_solve_test.cpp'),
+      cpp_args: ['-O3', '-ffp-contract=fast', '-mfma', '-mtune=haswell'],
+      dependencies: [rgsafemath_dep],
+    )
+    test('rounded_solve_fma', rounded_solve_fma_test)
+  endif
 
   rounded_eigen_test = executable(
     'rounded_eigen_test',

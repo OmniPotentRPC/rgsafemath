@@ -4,6 +4,7 @@
 
 import ctypes
 import gc
+import math
 import weakref
 
 import numpy as np
@@ -97,6 +98,10 @@ class Owner:
         ({"shape": (), "byte_offset": 16}, 3.0),
         ({"shape": (4,), "byte_offset": 16}, 18.0),
         ({"shape": (5, 0), "data": None}, 0.0),
+        ({"strides": (1, 2)}, 21.0),
+        ({"strides": (3, -1), "byte_offset": 16}, 21.0),
+        ({"strides": (0, -2), "byte_offset": 32}, 18.0),
+        ({"shape": (2, 1, 2), "strides": (4, -(2**63), 1)}, 14.0),
     ],
 )
 def test_a_tensor_is_read_once_and_given_back(version, fields, total):
@@ -117,6 +122,7 @@ def test_a_tensor_is_read_once_and_given_back(version, fields, total):
         ({"byte_offset": 4}, "the elements of tensor are not aligned"),
         ({"data": None}, "the elements of tensor are not aligned"),
         ({"strides": (2**62, 1)}, "stride span overflow"),
+        ({"strides": (3, -(2**63))}, "stride span overflow"),
         ({"shape": (2, -3)}, "tensor has a shape that is negative or too large"),
         ({"shape": (2**62, 2)}, "tensor has a shape that is negative or too large"),
         ({"shape": (2**40, 2**40)}, "tensor has a shape that is negative or too large"),
@@ -182,6 +188,50 @@ def test_the_bits_are_those_of_the_functions_for_arrays(dtype):
         assert sm.dlpack_dot2(x, y) == sm.dot_f16(x, y)
 
 
+@pytest.mark.parametrize("step", [1, -3])
+def test_the_float32_sum_and_dot_stay_near_the_exact_value(step):
+    rng = np.random.default_rng(7)
+    x, y = np.ldexp(rng.standard_normal((2, 3000)), rng.integers(-20, 20, (2, 3000)))
+    # The large terms cancel, so a plain sum in float64 is wrong.
+    x = np.concatenate([x, -x[::-1], y[:9]]).astype(np.float32)
+    y = np.concatenate([y, y[::-1], x[:9]]).astype(np.float32)
+    x, y = (np.repeat(v, abs(step))[::step] for v in (x, y))
+    products = x.astype(np.float64) * y
+    for value, terms in (sm.dlpack_sum2(x), x), (sm.dlpack_dot2(x, y), products):
+        values = np.asarray(terms, dtype=np.float64)
+        exact, plain = math.fsum(values.tolist()), float(np.cumsum(values)[-1])
+        # The bound of Ogita, Rump and Oishi (2005), Proposition 4.5: one rounding of the exact sum
+        # and (n u)^2 times the sum of the magnitudes. These products are exact in float64.
+        limit = 2.0**-53 * abs(exact) + (len(values) * 2.0**-53) ** 2 * float(np.abs(values).sum())
+        errors = [abs(math.fsum([*values.tolist(), -result])) for result in (value, plain)]
+        assert errors[0] <= limit < errors[1]
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32, np.float16])
+def test_a_strided_tensor_has_the_bits_of_its_copy(dtype):
+    whole = np.random.default_rng(6).standard_normal((6, 10, 8)).astype(dtype)
+    for x in (
+        whole[:, :, ::2],
+        whole[::-1, 1::3, ::-2],
+        whole.transpose(2, 0, 1),
+        whole[:, 3:4].T,
+        np.broadcast_to(whole[0, 0], (3, 8)),
+    ):
+        copy = np.ascontiguousarray(x)
+        for total in SUMS:
+            assert total(x) == total(copy)
+        for dot in DOTS:
+            assert dot(x, x) == dot(x, copy) == dot(copy, x) == dot(copy, copy)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32, np.float16])
+def test_a_tensor_that_is_too_large_to_copy_raises(dtype):
+    x = np.broadcast_to(np.ones(1, dtype), (1 << 57,))
+    for call in (lambda: sm.dlpack_sum2(x), lambda: sm.dlpack_repro_dot(x, x)):
+        with pytest.raises(MemoryError, match="strided tensor"):
+            call()
+
+
 def test_a_read_only_array_is_read():
     x = NUMBERS.copy()
     x.flags.writeable = False
@@ -203,6 +253,7 @@ def test_no_array_stays_alive():
         lambda array: sm.dlpack_repro_dot(array, array),
         lambda array: pytest.raises(ValueError, sm.dlpack_dot2, array, array[:-1]),
         lambda array: sm.dlpack_sum2(array[::2]),
+        lambda array: pytest.raises(ValueError, sm.dlpack_sum2, array.astype(int)),
     ):
         array = NUMBERS.copy()
         call(array)

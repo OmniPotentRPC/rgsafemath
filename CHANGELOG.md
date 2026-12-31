@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-30
+
 ### Added
 - `rgsafemath.hpp` has inline forms of functions in `<cmath>`.
   Rounding: `floor_inline`, `ceil_inline`, `trunc_inline` and `round_inline`.
@@ -33,6 +35,7 @@ All notable changes to `rgsafemath` will be documented in this file.
   The last bits of the rotation change.
 - A strided DLPack tensor that is too large to copy raises `MemoryError`.
   The failed allocation ended the process before.
+- The AVX-512 IFMA `repro_dot` path resolves exact-zero cancellation to `+0.0` before finalizing the superaccumulator.
 
 ### Changed
 - `sincospi_certified_slice` takes vector instructions from two numbers on.
@@ -53,6 +56,8 @@ All notable changes to `rgsafemath` will be documented in this file.
   A strided tensor takes about `0.2` to `0.7` times as long.
   A contiguous `float32` tensor takes about `0.2` to `0.85` times as long.
   The exact dot of contiguous 16-bit ones takes `0.7` to `0.9` times as long.
+- The AVX-512 IFMA `repro_dot` kernel runs a single-pass speculative accumulation with an `O(1)` exponent-span pre-probe, cutting `repro_dot` latency below `dot2` on uniform and staircase inputs while keeping bit-identical sums.
+- The `rgsafemath_ucx.h` header adds exponential idle yield backoff in `rgsm_ucx_wait_req` to reduce CPU spin during collective stalls.
 
 ## [0.25.0] - 2026-12-30
 

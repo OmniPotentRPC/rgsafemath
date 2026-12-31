@@ -666,6 +666,18 @@ fn pairs_of_results() {
 }
 
 #[test]
+fn frame_rotation() {
+    let h = [0.5, 2.0, 0.0, -1.0, 0.25, 0.0, 0.0, 0.0, 1.5];
+    for side in [1.0, -1.0] {
+        let lambda = output::<f64>(1).or_null();
+        let buffers = [input(&h.map(|x| side * x)), output::<f64>(9), lambda];
+        check("frame_kabsch_rotation", &buffers, |p| unsafe {
+            rgsafemath_frame_kabsch_rotation(p[0].cast(), p[1].cast(), p[2].cast())
+        });
+    }
+}
+
+#[test]
 fn accumulators() {
     let empty = rgsafemath_repro_acc_init();
     let mut filled = empty;

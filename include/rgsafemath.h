@@ -275,6 +275,12 @@ double rgsafemath_atan_certified(double x);
 double rgsafemath_asin_certified(double x);
 double rgsafemath_acos_certified(double x);
 double rgsafemath_atan2_certified(double y, double x);
+
+/* The proper rotation R that brings the rows b_i R closest to the rows a_i, from the covariance
+   h[3 j + k] = sum_i a_i[j] b_i[k] of two centered frames. Both matrices are row by row. lambda,
+   when not null, is the trace of h R. A zero matrix gives the identity, and an entry that is not
+   finite makes the output NaN. */
+int32_t rgsafemath_frame_kabsch_rotation(const double *h, double *rotation, double *lambda);
 double rgsafemath_half_minus_atan_over_pi(double t);
 double rgsafemath_one_minus_sum(const double *probs, size_t n);
 

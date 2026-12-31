@@ -176,6 +176,18 @@ int main(void) {
     CHECK(rgsafemath_atan2_certified(1.0, -3.0) == 2.8198420991931510);
     CHECK(rgsafemath_atan2_certified(-2.0, 5.0) == -0.38050637711236490);
     CHECK(rgsafemath_atan2_certified(0.0, -1.0) == 3.14159265358979323846);
+    {
+        /* The three axes, and the same turned a quarter about z. */
+        const double h[9] = {0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0};
+        const double want[9] = {0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0};
+        double rotation[9], lambda = 0.0;
+        CHECK(rgsafemath_frame_kabsch_rotation(h, rotation, &lambda) == RGSAFEMATH_OK);
+        for (size_t i = 0; i < 9; ++i) CHECK(fabs(rotation[i] - want[i]) <= 1e-15);
+        CHECK(fabs(lambda - 3.0) <= 1e-15);
+        CHECK(rgsafemath_frame_kabsch_rotation(h, rotation, NULL) == RGSAFEMATH_OK);
+        CHECK(rgsafemath_frame_kabsch_rotation(NULL, rotation, NULL) == RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_frame_kabsch_rotation(h, NULL, NULL) == RGSAFEMATH_ERR_INVALID_ARG);
+    }
     CHECK(fabs(rgsafemath_half_minus_atan_over_pi(1.0e15) - 1.0 / (3.14159265358979323846 * 1.0e15)) < 1e-29);
 
     /* v0.2.0 AAA/Mobius & Sollya special functions */

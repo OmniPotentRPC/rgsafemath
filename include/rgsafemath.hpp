@@ -1387,6 +1387,20 @@ inline double acos_certified(double x) noexcept { return rgsafemath_acos_certifi
 inline double atan2_certified(double y, double x) noexcept {
     return rgsafemath_atan2_certified(y, x);
 }
+
+/// The proper rotation `R`, for row vectors, that brings one centered frame closest to another.
+struct FrameAlign {
+    double rotation[3][3];
+    /// The trace of `h R`.
+    double lambda;
+};
+
+/// Align the rows `b_i R` with the rows `a_i`, from `h[j][k] = sum_i a_i[j] b_i[k]`.
+inline FrameAlign frame_kabsch_rotation(const double h[3][3]) noexcept {
+    FrameAlign fit;
+    rgsafemath_frame_kabsch_rotation(h[0], fit.rotation[0], &fit.lambda);
+    return fit;
+}
 inline double half_minus_atan_over_pi(double t) noexcept {
     return rgsafemath_half_minus_atan_over_pi(t);
 }

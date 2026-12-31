@@ -1465,6 +1465,25 @@ pub extern "C" fn rgsafemath_atan2_certified(y: f64, x: f64) -> f64 {
     rgsafemath_core::atan2_certified(y, x)
 }
 
+/// `h` and `rotation` hold nine values, row by row. `lambda` can be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_frame_kabsch_rotation(
+    h: *const f64,
+    rotation: *mut f64,
+    lambda: *mut f64,
+) -> i32 {
+    status(|| {
+        separate(&[elem_span(rotation, 9)?, optional_span(lambda, 1)?], &[])?;
+        // The fit reads the matrix in place. A copy would hold up its first loads.
+        let h = unsafe { view(h.cast::<[[f64; 3]; 3]>(), 1) }?;
+        let fit = rgsafemath_core::frameops::frame_kabsch_rotation(&h[0]);
+        unsafe {
+            store(rotation, fit.rotation.as_flattened())?;
+            store_optional(lambda, &[fit.lambda])
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rgsafemath_half_minus_atan_over_pi(t: f64) -> f64 {
     half_minus_atan_over_pi(t)

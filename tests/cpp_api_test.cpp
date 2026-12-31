@@ -123,7 +123,41 @@ int check_scalar_atan2() {
     return EXIT_SUCCESS;
 }
 
+// A turned frame gives its rotation back, and a mirrored one a proper rotation.
+int check_frame_rotation() {
+    const double turn[3][3] = {{2.0 / 3, -1.0 / 3, 2.0 / 3}, {2.0 / 3, 2.0 / 3, -1.0 / 3}, {-1.0 / 3, 2.0 / 3, 2.0 / 3}};
+    const double frame[4][3] = {{1.0, 0.5, -0.25}, {-0.75, 1.5, 0.5}, {0.25, -1.0, 2.0}, {-0.5, -1.0, -2.25}};
+    for (const double mirror : {1.0, -1.0}) {
+        double h[3][3] = {}, squares = 0.0;
+        for (const auto &b : frame) {
+            for (int j = 0; j < 3; ++j) {
+                double a = 0.0;
+                for (int k = 0; k < 3; ++k) a += mirror * b[k] * turn[k][j];
+                for (int k = 0; k < 3; ++k) h[j][k] += a * b[k];
+                squares += b[j] * b[j];
+            }
+        }
+        const rgsafemath::FrameAlign fit = rgsafemath::frame_kabsch_rotation(h);
+        const auto &r = fit.rotation;
+        const double determinant = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) -
+                                   r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) +
+                                   r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+        CHECK(std::fabs(determinant - 1.0) <= 1e-15 * 8);
+        double trace = 0.0;
+        for (int j = 0; j < 3; ++j) {
+            for (int k = 0; k < 3; ++k) {
+                trace += h[j][k] * r[k][j];
+                if (mirror > 0.0) CHECK(std::fabs(r[j][k] - turn[j][k]) <= 1e-15 * 8);
+            }
+        }
+        CHECK(std::fabs(trace - fit.lambda) <= 1e-14 * squares);
+        CHECK(mirror > 0.0 ? std::fabs(fit.lambda - squares) <= 1e-14 * squares : fit.lambda < squares);
+    }
+    return EXIT_SUCCESS;
+}
+
 int main() {
+    CHECK(check_frame_rotation() == EXIT_SUCCESS);
     CHECK(rgsafemath::verify_no_fp_contraction());
 
     const std::vector<double> xs = {1.0e16, 1.0, -1.0e16, 2.0};

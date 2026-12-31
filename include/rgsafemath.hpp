@@ -1967,6 +1967,27 @@ inline void gemm_dot2_cm(
     detail::require_ok(rgsafemath_gemm_dot2_cm(a, b, m, k, n, out), what);
 }
 
+/// `C = alpha * op(A) * op(B) + beta * C` in working precision, column-major, with `op(A)` of
+/// `m` by `k` and `op(B)` of `k` by `n`.
+inline void gemm_plain(
+    bool trans_a,
+    bool trans_b,
+    std::size_t m,
+    std::size_t n,
+    std::size_t k,
+    double alpha,
+    const double *a,
+    std::size_t lda,
+    const double *b,
+    std::size_t ldb,
+    double beta,
+    double *c,
+    std::size_t ldc) {
+    detail::require_ok(
+        rgsafemath_gemm_plain(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc),
+        "rgsafemath::gemm_plain failed");
+}
+
 /// Move-only RAII wrapper for opt-in logical-order binary64 reductions (`RGO1`).
 ///
 /// Order-independent exact summation (`repro_sum` / `ReproAcc`) remains the

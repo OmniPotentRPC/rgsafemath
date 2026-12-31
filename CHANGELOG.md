@@ -12,6 +12,8 @@ All notable changes to `rgsafemath` will be documented in this file.
   Exponents: `ldexp_inline` and `frexp_exponent_inline`.
   They return the same values without a call.
 - `rgsafemath_frame_kabsch_rotation` in C and C++ aligns two centered frames.
+- `rgsafemath_gemm_plain` in C and C++ is a matrix product in working precision.
+  It takes the flags and the steps of `dgemm`.
 
 ### Fixed
 - `frame_kabsch_rotation` is accurate when its two largest eigenvalues are close.

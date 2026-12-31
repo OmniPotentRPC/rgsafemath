@@ -803,6 +803,40 @@ int main(void) {
         CHECK(bwd < 1.0e-12);
     }
 
+    /* The product in working precision: 2 A B + C with a gap below each column of C, then the
+     * transposed operands, an unread old C and the refusals. */
+    {
+        /* A = [[1, 3, 5], [2, 4, 6]], B = [[1, 2], [0, -1], [3, 1]], A B = [[16, 4], [20, 6]]. */
+        const double a[6] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+        const double b[6] = {1.0, 0.0, 3.0, 2.0, -1.0, 1.0};
+        const double a_t[6] = {1.0, 3.0, 5.0, 2.0, 4.0, 6.0};
+        const double b_t[6] = {1.0, 2.0, 0.0, -1.0, 3.0, 1.0};
+        double c[6] = {1.0, 1.0, -7.0, 1.0, 1.0, -7.0};
+        CHECK(rgsafemath_gemm_plain(0, 0, 2, 2, 3, 2.0, a, 2, b, 3, 1.0, c, 3) == RGSAFEMATH_OK);
+        CHECK(c[0] == 33.0 && c[1] == 41.0 && c[2] == -7.0);
+        CHECK(c[3] == 9.0 && c[4] == 13.0 && c[5] == -7.0);
+        c[0] = NAN;
+        CHECK(rgsafemath_gemm_plain(1, 1, 2, 2, 3, 1.0, a_t, 3, b_t, 2, 0.0, c, 2) ==
+              RGSAFEMATH_OK);
+        CHECK(c[0] == 16.0 && c[1] == 20.0 && c[2] == 4.0 && c[3] == 6.0);
+        CHECK(rgsafemath_gemm_plain(0, 0, 2, 2, 3, 0.0, NULL, 2, NULL, 3, 0.0, c, 2) ==
+              RGSAFEMATH_OK);
+        CHECK(c[0] == 0.0 && c[3] == 0.0);
+        CHECK(rgsafemath_gemm_plain(0, 0, 0, 2, 3, 1.0, NULL, 1, NULL, 3, 0.0, NULL, 1) ==
+              RGSAFEMATH_OK);
+        CHECK(rgsafemath_gemm_plain(2, 0, 2, 2, 3, 1.0, a, 2, b, 3, 0.0, c, 2) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_gemm_plain(0, 0, 2, 2, 3, 1.0, a, 1, b, 3, 0.0, c, 2) ==
+              RGSAFEMATH_ERR_SHAPE);
+        CHECK(rgsafemath_gemm_plain(0, 0, 2, 2, 3, 1.0, NULL, 2, b, 3, 0.0, c, 2) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_gemm_plain(0, 0, 2, 2, 2, 1.0, c, 2, b, 3, 0.0, c, 2) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_gemm_plain(0, 0, 2, 2, SIZE_MAX, 1.0, a, 2, b, SIZE_MAX, 0.0, c, 2) ==
+              RGSAFEMATH_ERR_SHAPE);
+        CHECK(c[0] == 0.0 && c[3] == 0.0);
+    }
+
     /* v0.10.0: column-major (_cm) APIs, batched blue_norm2_rows, and sub-1e-154 angles */
     {
         /* A (2x3) = [[1e8, 2.0, -1e8], [1.0, 3.0, 4.0]] in column-major order */

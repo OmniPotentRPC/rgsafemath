@@ -812,6 +812,26 @@ fn dense_products() {
 }
 
 #[test]
+fn plain_products() {
+    for [m, k, n] in SHAPES.into_iter().filter(|[m, _, n]| m * n > 0) {
+        for flags in 0..4 {
+            let (trans_a, trans_b) = (flags & 1, flags >> 1);
+            let (lda, ldb) = ([m, k][trans_a].max(1), [k, n][trans_b].max(1));
+            let buffers = [
+                input(&reals(m * k)),
+                input(&reals(k * n)),
+                change(&reals(m * n)),
+            ];
+            check("gemm_plain", &buffers, |p| unsafe {
+                let (a, b, c) = (p[0].cast(), p[1].cast(), p[2].cast());
+                let (trans_a, trans_b) = (trans_a as u32, trans_b as u32);
+                rgsafemath_gemm_plain(trans_a, trans_b, m, n, k, 0.5, a, lda, b, ldb, 2.0, c, m)
+            });
+        }
+    }
+}
+
+#[test]
 fn exact_products() {
     type Residual = unsafe extern "C" fn(
         *const f64,
@@ -2131,6 +2151,10 @@ fn sizes_without_buffers() {
         });
         check_sizes("gemm_dot2_cm", |[m, k, n]| {
             rgsafemath_gemm_dot2_cm(x, x, m, k, n, out)
+        });
+        check_sizes("gemm_plain", |[m, k, n]| {
+            let (lda, ldb, ldc) = (m.max(1), k.max(1), m.max(1));
+            rgsafemath_gemm_plain(0, 0, m, n, k, 1.0, x, lda, x, ldb, 0.0, out, ldc)
         });
         check_sizes("gemm_f16", |[m, k, n]| {
             rgsafemath_gemm_f16(u, u, m, k, n, out)

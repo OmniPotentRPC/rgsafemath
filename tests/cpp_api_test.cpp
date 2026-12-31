@@ -1101,6 +1101,23 @@ int main() {
             false));
     }
 
+    {
+        const std::vector<double> a = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+        const std::vector<double> b = {1.0, 0.0, 3.0, 2.0, -1.0, 1.0};
+        std::vector<double> c(4, 1.0);
+        rgsafemath::gemm_plain(false, false, 2, 2, 3, 2.0, a.data(), 2, b.data(), 3, 1.0, c.data(),
+                               2);
+        CHECK(c == std::vector<double>({33.0, 41.0, 9.0, 13.0}));
+        bool refused = false;
+        try {
+            rgsafemath::gemm_plain(true, false, 2, 2, 3, 1.0, a.data(), 2, b.data(), 3, 0.0,
+                                   c.data(), 2);
+        } catch (const std::invalid_argument &) {
+            refused = true;
+        }
+        CHECK(refused);
+    }
+
     /* v0.10.0: column-major C++20 APIs, blue_norm2_rows, sub-1e-154 angles, and dd64 under -O3 -ffp-contract=fast */
     {
         const std::vector<double> a_cm = {1.0e8, 1.0, 2.0, 3.0, -1.0e8, 4.0};

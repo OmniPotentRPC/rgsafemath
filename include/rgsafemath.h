@@ -110,6 +110,14 @@ int32_t rgsafemath_gemm_dot2(
     const double *a, const double *b, size_t m, size_t k, size_t n, double *out);
 int32_t rgsafemath_gemm_dot2_cm(
     const double *a, const double *b, size_t m, size_t k, size_t n, double *out);
+/* C = alpha * op(A) * op(B) + beta * C in working precision, column-major. op(A) is m by k and
+ * op(B) is k by n. A trans flag of 1 transposes that operand. Each entry of C has a rounding error
+ * of at most (k + 2) * 2^-53 times the sum of the magnitudes, to first order. The bits depend on
+ * the instruction set and the caches of the CPU, not on the addresses. With beta == 0 the old
+ * entries of C are not read. No output/input overlap. */
+int32_t rgsafemath_gemm_plain(uint32_t trans_a, uint32_t trans_b, size_t m, size_t n, size_t k,
+    double alpha, const double *a, size_t lda, const double *b, size_t ldb,
+    double beta, double *c, size_t ldc);
 /* C - A*B for finite row-major or column-major (_cm) binary64, rounded once to nearest-even.
  * A[m*k], B[k*n], C[m*n], out[m*n]. No output/input overlap.
  * Zero-length buffers may be NULL. Exact zero is +0. */

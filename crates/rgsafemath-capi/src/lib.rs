@@ -15,6 +15,7 @@ use buffers::{
     Span, area, elem_span, load, map_f64_slice, map_f64_slice_parallel, map_slices, optional_span,
     separate, status, store, store_optional, value, view, view_beside, view_mut,
 };
+use rgsafemath_core::dense::{Op, gemm_raw};
 use rgsafemath_core::{
     CenterMode, DenseResidualError, DispatchPolicy, EXACT_TRIPLE_ACC_WIRE_BYTES, ExactGemmSelect,
     ExactGevError, ExactTripleAcc, GevRefineReport, GoalCertError, GoalCertGpBounds,
@@ -455,6 +456,66 @@ pub unsafe extern "C" fn rgsafemath_gemm_dot2_cm(
     out: *mut f64,
 ) -> i32 {
     unsafe { gemm(a, b, [m, k, n], out, gemm_dot2_colmajor) }
+}
+
+/// Values from the first to the last entry of a column-major matrix.
+fn extent(rows: usize, cols: usize, ld: usize) -> Result<usize, i32> {
+    if ld < rows.max(1) {
+        return Err(RGSAFEMATH_ERR_SHAPE);
+    }
+    if rows == 0 || cols == 0 {
+        return Ok(0);
+    }
+    area(ld, cols - 1)?
+        .checked_add(rows)
+        .ok_or(RGSAFEMATH_ERR_SHAPE)
+}
+
+/// `C <- alpha * op(A) * op(B) + beta * C` in working precision, column-major.
+///
+/// `op(A)` is `m` by `k` and `op(B)` is `k` by `n`. A flag of 1 transposes its operand.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gemm_plain(
+    trans_a: u32,
+    trans_b: u32,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f64,
+    a: *const f64,
+    lda: usize,
+    b: *const f64,
+    ldb: usize,
+    beta: f64,
+    c: *mut f64,
+    ldc: usize,
+) -> i32 {
+    let op = |flag| match flag {
+        0 => Ok(Op::NoTrans),
+        1 => Ok(Op::Trans),
+        _ => Err(RGSAFEMATH_ERR_INVALID_ARG),
+    };
+    status(|| {
+        let (op_a, op_b) = (op(trans_a)?, op(trans_b)?);
+        let (a_rows, a_cols) = if op_a == Op::Trans { (k, m) } else { (m, k) };
+        let (b_rows, b_cols) = if op_b == Op::Trans { (n, k) } else { (k, n) };
+        let a_len = extent(a_rows, a_cols, lda)?;
+        let b_len = extent(b_rows, b_cols, ldb)?;
+        let c_len = extent(m, n, ldc)?;
+        if c_len == 0 {
+            return Ok(());
+        }
+        // Neither operand is read when `alpha` is zero.
+        let [a_len, b_len] = if alpha == 0.0 { [0; 2] } else { [a_len, b_len] };
+        separate(
+            &[elem_span(c, c_len)?],
+            &[elem_span(a, a_len)?, elem_span(b, b_len)?],
+        )?;
+        // SAFETY: the caller gives matrices of these shapes, and `c` overlaps neither operand.
+        unsafe { gemm_raw(op_a, op_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc) };
+        Ok(())
+    })
 }
 
 type ExactResidual =

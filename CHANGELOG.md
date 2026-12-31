@@ -5,6 +5,13 @@ All notable changes to `rgsafemath` will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- The inline rounding functions of `rgsafemath.hpp` take the rounding
+  instruction of SSE4.1 and of 64-bit Arm.
+  These are `floor_inline`, `ceil_inline`, `trunc_inline`, `round_inline` and
+  `rint_inline`.
+  `round_below_2p52_inline` takes it too, except on AVX-512, where its conversion
+  to an integer is faster.
+  Every result keeps its bits.
 - `LowerCell::fraction_gap` uses one division for both points on processors with
   FMA instructions as well.
 

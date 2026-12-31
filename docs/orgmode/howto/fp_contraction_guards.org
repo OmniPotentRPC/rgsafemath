@@ -39,6 +39,7 @@ gone.
    A loop with such a statement does not vectorize.
    An x86 target without FMA instructions cannot fuse.
    =rgsafemath_geometry.hpp= omits the statement there.
+   With SSE4.1, so do =nearest_period_inline= and =round_inline=.
    On other targets the number goes through a =volatile= variable.
    Clang also reads =#pragma clang fp contract(off)= inside these functions.
    No pragma reaches your own code.

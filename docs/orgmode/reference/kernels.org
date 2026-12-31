@@ -774,7 +774,8 @@ The first three need C++17 and no library.
   OpenMP offload code defines =RGSAFEMATH_OFFLOAD=.
   Its guards then store each product in memory, also on the host.
 - =rgsafemath.hpp= has inline forms of functions that libm provides.
-  A build without SSE4.1 calls libm for the rounding functions.
+  A build without SSE4.1 has no rounding instruction, and =<cmath>= calls libm.
+  With SSE4.1 and on 64-bit Arm these functions are that instruction.
   Rounding: =floor_inline=, =ceil_inline=, =trunc_inline=, =round_inline=.
   Rounding to even is =rint_inline=.
   Remainders: =fmod_inline= and =remainder_inline=.

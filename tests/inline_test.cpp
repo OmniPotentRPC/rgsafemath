@@ -182,9 +182,11 @@ FUSING rgsafemath::EftPair fusing_sum_wide(double a, double b, double c) {
 FUSING double fusing_even(double a, double b) {
     return rgsafemath::detail::nearest_even_small(a * b);
 }
+#if !defined(__SSE4_1__) // with it nearest_period_inline has a barrier only where the file can fuse
 FUSING double fusing_nearest(double a, double b, double period) {
     return rgsafemath::nearest_period_inline(a * b, period);
 }
+#endif
 #endif
 } // namespace products
 
@@ -221,7 +223,9 @@ bool products_round(Draw &draw) {
                   products::fusing_sum_wide(a, b, c)})
                 CHECK(same(got.hi, want.hi) && same(got.lo, want.lo));
             CHECK(products::fusing_even(fifth, 5.0) == std::nearbyint(half));
+#if !defined(__SSE4_1__)
             CHECK(same(products::fusing_nearest(a, b, period), wrapped(p)));
+#endif
         }
 #endif
     }

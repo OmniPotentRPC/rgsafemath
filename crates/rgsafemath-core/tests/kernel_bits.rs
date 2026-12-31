@@ -568,7 +568,7 @@ const REDUCTION_BITS: &[(&str, u64)] = &[
     ("fast_acc_sum", 0x8681_fefa_67e8_45c6),
     ("one_minus_sum", 0x0ce7_2c5c_078f_d716),
     ("log_sum_exp_certified", 0x313a_605d_2354_d8d6),
-    ("welford_stats", 0x5682_e0bc_f851_c202),
+    ("welford_stats", 0xcfda_b18e_0c6b_b741),
     ("comp_horner", 0x2641_f041_d639_d53f),
     ("comp_clenshaw", 0x3343_9bc1_dd1e_a28a),
     ("angle_rad", 0x6d16_b9fb_03f6_9988),

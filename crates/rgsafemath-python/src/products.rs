@@ -276,7 +276,7 @@ pub fn ozaki2_gemm<'py>(
 /// ``target_rel_tol`` across inner dimension ``k``.
 ///
 /// >>> rgsafemath.plan_ozaki_fp8_slices(1e-12, 64)
-/// 12
+/// 10
 #[pyfunction]
 #[pyo3(signature = (target_rel_tol, k, e5m2=false))]
 pub fn plan_ozaki_fp8_slices(target_rel_tol: f64, k: usize, e5m2: bool) -> usize {

@@ -1451,6 +1451,21 @@ pub extern "C" fn rgsafemath_atan_certified(x: f64) -> f64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_asin_certified(x: f64) -> f64 {
+    rgsafemath_core::asin_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_acos_certified(x: f64) -> f64 {
+    rgsafemath_core::acos_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_atan2_certified(y: f64, x: f64) -> f64 {
+    rgsafemath_core::atan2_certified(y, x)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rgsafemath_half_minus_atan_over_pi(t: f64) -> f64 {
     half_minus_atan_over_pi(t)
 }

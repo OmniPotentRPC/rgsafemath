@@ -13,6 +13,7 @@ module rgsafemath
   public :: exact_fma
   public :: ozaki2_dot
   public :: ln_certified, ln_fast, ln1p_certified, exp_certified, expm1_certified, atan_certified
+  public :: asin_certified, acos_certified, atan2_certified
   public :: log2_certified, log10_certified
   public :: half_minus_atan_over_pi, one_minus_sum
   public :: erfcx_certified, erfcx_deriv_certified, erfc_certified, erf_certified
@@ -159,6 +160,21 @@ contains
   real(wp) function atan_certified(x) result(r)
     real(wp), intent(in) :: x
     r = rgsafemath_atan_certified(x)
+  end function
+
+  real(wp) function asin_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_asin_certified(x)
+  end function
+
+  real(wp) function acos_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_acos_certified(x)
+  end function
+
+  real(wp) function atan2_certified(y, x) result(r)
+    real(wp), intent(in) :: y, x
+    r = rgsafemath_atan2_certified(y, x)
   end function
 
   real(wp) function half_minus_atan_over_pi(t) result(r)

@@ -82,6 +82,9 @@ module rgsafemath_ffi
   public :: rgsafemath_exp_certified
   public :: rgsafemath_expm1_certified
   public :: rgsafemath_atan_certified
+  public :: rgsafemath_asin_certified
+  public :: rgsafemath_acos_certified
+  public :: rgsafemath_atan2_certified
   public :: rgsafemath_half_minus_atan_over_pi
   public :: rgsafemath_one_minus_sum
   public :: rgsafemath_erfcx_certified
@@ -347,6 +350,24 @@ module rgsafemath_ffi
     function rgsafemath_atan_certified(x) bind(C, name="rgsafemath_atan_certified") result(r)
       import :: c_double
       real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_asin_certified(x) bind(C, name="rgsafemath_asin_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_acos_certified(x) bind(C, name="rgsafemath_acos_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_atan2_certified(y, x) bind(C, name="rgsafemath_atan2_certified") result(r)
+      import :: c_double
+      real(c_double), value :: y, x
       real(c_double) :: r
     end function
 

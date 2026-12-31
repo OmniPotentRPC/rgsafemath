@@ -95,7 +95,7 @@ SEQUENCES = {
     "l1_distance_certified": (XS, YS),
     "lp_norm_certified": (XS, 3.0),
     "lp_distance_certified": (XS, YS, 3.0),
-    "schur_rank1_residual_certified": (20.0, XS[0, 0].copy()),
+    "schur_rank1_residual_certified": (20.0, XS[0].copy()),
     "comp_horner": (LEFT, 0.7),
     "comp_clenshaw": (LEFT, 0.7),
     "sum_f16": (XS.astype(np.float16),),

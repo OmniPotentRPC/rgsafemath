@@ -272,6 +272,9 @@ double rgsafemath_log10_certified(double x);
 double rgsafemath_exp_certified(double x);
 double rgsafemath_expm1_certified(double x);
 double rgsafemath_atan_certified(double x);
+double rgsafemath_asin_certified(double x);
+double rgsafemath_acos_certified(double x);
+double rgsafemath_atan2_certified(double y, double x);
 double rgsafemath_half_minus_atan_over_pi(double t);
 double rgsafemath_one_minus_sum(const double *probs, size_t n);
 

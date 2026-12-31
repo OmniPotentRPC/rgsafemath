@@ -1214,6 +1214,11 @@ inline double log10_certified(double x) noexcept { return rgsafemath_log10_certi
 inline double exp_certified(double x) noexcept { return rgsafemath_exp_certified(x); }
 inline double expm1_certified(double x) noexcept { return rgsafemath_expm1_certified(x); }
 inline double atan_certified(double x) noexcept { return rgsafemath_atan_certified(x); }
+inline double asin_certified(double x) noexcept { return rgsafemath_asin_certified(x); }
+inline double acos_certified(double x) noexcept { return rgsafemath_acos_certified(x); }
+inline double atan2_certified(double y, double x) noexcept {
+    return rgsafemath_atan2_certified(y, x);
+}
 inline double half_minus_atan_over_pi(double t) noexcept {
     return rgsafemath_half_minus_atan_over_pi(t);
 }

@@ -555,7 +555,16 @@ pub fn spd_factor_ozaki_adaptive<'py>(
 
 fn spd_failed(err: rgsafemath_core::SpdFactorError, inputs: &[(&str, &[f64])]) -> PyErr {
     match err {
-        rgsafemath_core::SpdFactorError::Pivot { .. } => PyRuntimeError::new_err(err.to_string()),
+        rgsafemath_core::SpdFactorError::Pivot { .. } => {
+            if inputs
+                .iter()
+                .any(|(_, numbers)| numbers.iter().any(|x| !x.is_finite()))
+            {
+                refused(err, inputs)
+            } else {
+                PyRuntimeError::new_err(err.to_string())
+            }
+        }
         rgsafemath_core::SpdFactorError::Shape
         | rgsafemath_core::SpdFactorError::NonFinite { .. } => refused(err, inputs),
     }

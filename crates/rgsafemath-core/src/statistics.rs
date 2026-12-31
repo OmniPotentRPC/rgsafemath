@@ -2279,13 +2279,23 @@ impl PebayCovState {
         {
             return f64::NAN;
         }
-        // Scale by even powers of two so sqrt(m2_x) and sqrt(m2_y) stay well inside normal range.
+        // Scale by even powers of two so m2_x * m2_y stays in [0.0625, 4.0) with no overflow or
+        // underflow, then evaluate c_xy / sqrt(m2_x * m2_y) in double-double before rounding once.
         let hx = frexp_exp(self.m2_x) / 2;
         let hy = frexp_exp(self.m2_y) / 2;
-        let sx = sqrt_f64(ldexp_f64(self.m2_x, -2 * hx));
-        let sy = sqrt_f64(ldexp_f64(self.m2_y, -2 * hy));
+        let mx_s = ldexp_f64(self.m2_x, -2 * hx);
+        let my_s = ldexp_f64(self.m2_y, -2 * hy);
         let num = ldexp_f64(self.c_xy, -(hx + hy));
-        let r = (num / sx) / sy;
+        if !num.is_finite() {
+            return if self.c_xy.is_sign_negative() {
+                -1.0
+            } else {
+                1.0
+            };
+        }
+        let prod = crate::eft::two_prod(mx_s, my_s);
+        let denom = crate::special::dd_sqrt(prod);
+        let r = crate::special::dd_div((num, 0.0), denom).0;
         r.clamp(-1.0, 1.0)
     }
 }

@@ -169,6 +169,9 @@ int main(void) {
     CHECK(fabs(rgsafemath_exp_certified(1.0) - exp(1.0)) < 1e-15);
     CHECK(fabs(rgsafemath_expm1_certified(1e-12) - 1e-12) < 1e-23);
     CHECK(fabs(rgsafemath_atan_certified(1.0) - atan(1.0)) < 1e-15);
+    CHECK(fabs(rgsafemath_asin_certified(0.5) - asin(0.5)) < 1e-15);
+    CHECK(fabs(rgsafemath_acos_certified(0.5) - acos(0.5)) < 1e-15);
+    CHECK(fabs(rgsafemath_atan2_certified(1.0, 1.0) - atan2(1.0, 1.0)) < 1e-15);
     CHECK(fabs(rgsafemath_half_minus_atan_over_pi(1.0e15) - 1.0 / (3.14159265358979323846 * 1.0e15)) < 1e-29);
 
     /* v0.2.0 AAA/Mobius & Sollya special functions */

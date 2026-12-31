@@ -187,7 +187,7 @@ pub fn repro_dot_rows_broadcast<'py>(
 /// Certified ``log_sum_exp_certified`` of each row of ``values`` along the last axis.
 ///
 /// >>> rgsafemath.log_sum_exp_rows([[0.0, 0.0], [1000.0, 1000.0]])
-/// array([   0.69314718, 1000.69314718])
+/// array([6.93147181e-01, 1.00069315e+03])
 #[pyfunction]
 #[pyo3(signature = (values, *, out=None))]
 pub fn log_sum_exp_rows<'py>(

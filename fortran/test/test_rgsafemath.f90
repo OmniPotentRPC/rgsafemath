@@ -100,6 +100,18 @@ program test_rgsafemath
     error stop "atan_certified failed"
   end if
 
+  if (abs(asin_certified(0.5_wp) - asin(0.5_wp)) > 1.0e-15_wp) then
+    error stop "asin_certified failed"
+  end if
+
+  if (abs(acos_certified(0.5_wp) - acos(0.5_wp)) > 1.0e-15_wp) then
+    error stop "acos_certified failed"
+  end if
+
+  if (abs(atan2_certified(1.0_wp, 1.0_wp) - atan2(1.0_wp, 1.0_wp)) > 1.0e-15_wp) then
+    error stop "atan2_certified failed"
+  end if
+
   if (abs(one_minus_sum([1.0_wp - 2.0_wp**(-20), 2.0_wp**(-21)]) - 2.0_wp**(-21)) > 0.0_wp) then
     error stop "one_minus_sum failed"
   end if

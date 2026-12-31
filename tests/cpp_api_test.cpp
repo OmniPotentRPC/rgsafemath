@@ -164,6 +164,9 @@ int main() {
     CHECK(std::fabs(rgsafemath::exp_certified(1.0) - std::exp(1.0)) < 1e-15);
     CHECK(std::fabs(rgsafemath::expm1_certified(1e-12) - 1e-12) < 1e-23);
     CHECK(std::fabs(rgsafemath::atan_certified(1.0) - std::atan(1.0)) < 1e-15);
+    CHECK(std::fabs(rgsafemath::asin_certified(0.5) - std::asin(0.5)) < 1e-15);
+    CHECK(std::fabs(rgsafemath::acos_certified(0.5) - std::acos(0.5)) < 1e-15);
+    CHECK(std::fabs(rgsafemath::atan2_certified(1.0, 1.0) - std::atan2(1.0, 1.0)) < 1e-15);
     CHECK(std::fabs(rgsafemath::half_minus_atan_over_pi(1.0e8) - 1.0 / (M_PI * 1.0e8)) < 1e-22);
 
     CHECK(std::fabs(rgsafemath::erfcx_certified(1.0) - 0.42758357615580706) < 1e-15);

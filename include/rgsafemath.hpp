@@ -145,6 +145,168 @@ static inline EftPair two_sum_inline(double a, double b) noexcept {
 }
 
 namespace detail {
+/// `x` rounded to an integer, ties to even, for `|x| < 2^51`. The sum with `3 * 2^51` has a
+/// spacing of one, so the addition rounds and the subtraction is exact.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double nearest_even_small(double x) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const double shift = 6755399441055744.0;
+    return round_barrier(round_barrier(x + shift) - shift);
+}
+
+/// Largest magnitude for `nearest_even_small`, exclusive. NaN and infinity fail the test.
+static inline bool rounds_small(double x) noexcept {
+#if defined(__GNUC__)
+    return __builtin_isless(std::fabs(x), 2251799813685248.0); // no exception for NaN
+#else
+    return std::fabs(x) < 2251799813685248.0;
+#endif
+}
+} // namespace detail
+
+/// `std::floor(x)` without a call or a branch on the fraction, for wraps in pair loops.
+/// A build without SSE4.1 calls libm for `std::floor`. The result differs in one case:
+/// `-0` becomes `+0`.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double floor_inline(double x) noexcept {
+    if (!detail::rounds_small(x)) return std::floor(x);
+    const double near = detail::nearest_even_small(x);
+    // The bits of near - x, read as an integer, are above zero where the rounding went up.
+    // Half of all inputs do, so this is a comparison and not a branch.
+    const auto gap = static_cast<std::int64_t>(detail::f64_bits(detail::round_barrier(near - x)));
+    const std::uint64_t up = std::uint64_t{0} - static_cast<std::uint64_t>(gap > 0);
+    double one = 0.0;
+    const std::uint64_t bits = 0x3ff0000000000000ULL & up;
+    std::memcpy(&one, &bits, sizeof(one));
+    return near - one;
+}
+
+/// `std::round(x)`: the nearest integer, halves away from zero, with the sign of `x`.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double round_inline(double x) noexcept {
+    if (!detail::rounds_small(x)) return std::round(x);
+    const double size = std::fabs(x);
+    const double near = detail::nearest_even_small(size);
+    const double gap = detail::round_barrier(size - near);
+    return std::copysign(near + (gap == 0.5 ? 1.0 : 0.0), x);
+}
+
+/// The nearest integer for `|x| < 2^52`, halves away from zero, through a conversion to an
+/// integer. It has the value of `round_inline` in fewer steps. A negative `x` that rounds to zero
+/// gives `+0`.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double round_below_2p52_inline(double x) noexcept {
+    // The largest double below one half. With one half itself the sum could round up to one.
+    const double t = x + std::copysign(0.49999999999999994, x);
+    return static_cast<double>(static_cast<long long>(t));
+}
+
+/// `std::ceil(x)` without a call, with the sign of `x`.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double ceil_inline(double x) noexcept {
+    if (!detail::rounds_small(x)) return std::ceil(x);
+    const double near = detail::nearest_even_small(x);
+#if defined(__SSE2__)
+    const __m128d at = _mm_set_sd(near), from = _mm_set_sd(x);
+    const __m128d one = _mm_and_pd(_mm_cmplt_sd(at, from), _mm_set_sd(1.0));
+    // The result is zero or has the sign of x already.
+    return _mm_cvtsd_f64(_mm_or_pd(_mm_add_sd(at, one), _mm_and_pd(from, _mm_set_sd(-0.0))));
+#else
+    return std::copysign(near + (near < x ? 1.0 : 0.0), x);
+#endif
+}
+
+/// `std::trunc(x)` without a call, with the sign of `x`.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double trunc_inline(double x) noexcept {
+    if (!detail::rounds_small(x)) return std::trunc(x);
+    return std::copysign(static_cast<double>(static_cast<long long>(x)), x);
+}
+
+/// `std::rint(x)` in the default rounding mode, which is also `std::nearbyint(x)`: the nearest
+/// integer, halves to the even one, with the sign of `x`.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double rint_inline(double x) noexcept {
+    if (!detail::rounds_small(x)) return std::rint(x);
+    return std::copysign(detail::nearest_even_small(x), x);
+}
+
+namespace detail {
+/// `size - whole * step` for a positive whole number, where that has a double and `whole * step`
+/// lies between half and twice `size`. The first difference is then exact.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double take_multiple(double size, double whole, double step) noexcept {
+    const double split = 134217729.0; // 2^27 + 1
+    const double wt = round_barrier(split * whole);
+    const double wh = round_barrier(wt - round_barrier(wt - whole));
+    const double wl = round_barrier(whole - wh);
+    const double st = round_barrier(split * step);
+    const double sh = round_barrier(st - round_barrier(st - step));
+    const double sl = round_barrier(step - sh);
+    const double p = round_barrier(whole * step);
+    double tail = round_barrier(round_barrier(wh * sh) - p);
+    tail = round_barrier(tail + round_barrier(wh * sl));
+    tail = round_barrier(tail + round_barrier(wl * sh));
+    tail = round_barrier(tail + round_barrier(wl * sl));
+    return round_barrier(size - p) - tail;
+}
+
+/// The range in which `take_multiple` neither overflows nor loses a bit.
+static inline bool steps_inline(double size, double step, double ratio) noexcept {
+    return ratio < 2251799813685248.0 && step > 0x1p-900 && size < 0x1p900;
+}
+} // namespace detail
+
+/// `std::fmod(x, y)`, which is exact. It is inline while the quotient is below 2^51.
+static inline double fmod_inline(double x, double y) noexcept {
+    const double size = std::fabs(x);
+    const double step = std::fabs(y);
+    if (size < step) return x;
+    const double ratio = size / step;
+    if (!detail::steps_inline(size, step, ratio)) return std::fmod(x, y);
+    // The rounded quotient can reach the next integer, which leaves a negative rest.
+    double rest = detail::take_multiple(size, floor_inline(ratio), step);
+    if (rest < 0.0) rest += step;
+    return std::copysign(rest, x);
+}
+
+/// `std::remainder(x, y)`, which is exact. It is inline while the quotient is below 2^51.
+static inline double remainder_inline(double x, double y) noexcept {
+    const double size = std::fabs(x);
+    const double step = std::fabs(y);
+    const double ratio = size / step;
+    if (!detail::steps_inline(size, step, ratio)) return std::remainder(x, y);
+    const double whole = detail::nearest_even_small(ratio);
+    double rest = whole > 0.0 ? detail::take_multiple(size, whole, step) : size;
+    // The rounded quotient can lie on the other side of a half integer.
+    const double half = 0.5 * step;
+    const double off = std::fabs(rest);
+    if (off > half || (off == half && 2.0 * floor_inline(0.5 * whole) != whole)) {
+        rest -= std::copysign(step, rest);
+    }
+    if (rest == 0.0) return std::copysign(0.0, x);
+    return std::signbit(x) ? -rest : rest;
+}
+
+namespace detail {
 /// `two_sum_inline` that also holds for `b = ±DBL_MAX`, where `s - a` can overflow and makes the
 /// error NaN. It cannot once the operands are swapped. The barriers keep the swap on that path.
 #if defined(__GNUC__)
@@ -551,6 +713,12 @@ static inline double blue_norm2_short(const double *x, std::size_t n) noexcept {
     return blue_norm2_scaled_short(x, n);
 }
 } // namespace detail
+
+/// `std::ldexp(x, exp)` without a call: `x * 2^exp`, rounded once.
+static inline double ldexp_inline(double x, int exp) noexcept { return detail::ldexp_f64(x, exp); }
+
+/// The exponent that `std::frexp(x, &exp)` stores for a finite `x`, zero for zero.
+static inline int frexp_exponent_inline(double x) noexcept { return x == 0.0 ? 0 : detail::frexp_exp(x); }
 
 /// Dot product. Lengths below 8 run inline on every x86-64 unit whose CPU has
 /// FMA, including a baseline unit that did not pass `-mfma`.

@@ -4,6 +4,14 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `rgsafemath.hpp` has inline forms of functions in `<cmath>`.
+  Rounding: `floor_inline`, `ceil_inline`, `trunc_inline` and `round_inline`.
+  Rounding to even is `rint_inline`.
+  Remainders: `fmod_inline` and `remainder_inline`.
+  Exponents: `ldexp_inline` and `frexp_exponent_inline`.
+  They return the same values without a call.
+
 ## [0.25.0] - 2026-12-30
 
 ### Added

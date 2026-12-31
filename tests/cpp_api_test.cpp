@@ -70,6 +70,43 @@ static int check_binary128_short_sqrt() {
     return EXIT_SUCCESS;
 }
 
+// floor_inline and round_inline against the C library around every integer and
+// half integer they can meet, and on random bits.
+int check_inline_rounding() {
+    const double inf = std::numeric_limits<double>::infinity();
+    std::vector<double> xs = {0.0, 5e-324, 2.2250738585072014e-308, inf,
+                              std::numeric_limits<double>::max(), 0.49999999999999994};
+    for (int e = -3; e <= 54; ++e) {
+        const double base = std::ldexp(1.0, e);
+        for (const double step : {-1.0, -0.5, 0.0, 0.5, 1.0, 1.5}) {
+            xs.push_back(std::fabs(base + step));
+            xs.push_back(std::fabs(std::nextafter(base + step, inf)));
+            xs.push_back(std::fabs(std::nextafter(base + step, -inf)));
+        }
+    }
+    std::uint64_t state = 0x9e3779b97f4a7c15ULL;
+    for (int i = 0; i < 200000; ++i) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        // Exponents from 2^-60 to 2^60.
+        const std::uint64_t bits = (state & 0xfffffffffffffULL) | ((963 + (state >> 52) % 121) << 52);
+        double x = 0.0;
+        std::memcpy(&x, &bits, sizeof(x));
+        xs.push_back(x);
+    }
+    for (const double size : xs) {
+        for (const double x : {size, -size}) {
+            CHECK(rgsafemath::floor_inline(x) == std::floor(x));
+            CHECK(rgsafemath::round_inline(x) == std::round(x));
+            CHECK(std::signbit(rgsafemath::round_inline(x)) == std::signbit(std::round(x)));
+        }
+    }
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    CHECK(std::isnan(rgsafemath::floor_inline(nan)) && std::isnan(rgsafemath::round_inline(nan)));
+    return EXIT_SUCCESS;
+}
+
 int check_scalar_atan2() {
     const double inf = std::numeric_limits<double>::infinity();
     const std::vector<double> parts = {0.0,  -0.0, 1.0,    -1.0,  0.3, -2.5, 1e-300,
@@ -183,7 +220,7 @@ int main() {
     CHECK(std::fabs(rgsafemath::asin_certified(0.5) - std::asin(0.5)) < 1e-15);
     CHECK(std::fabs(rgsafemath::acos_certified(0.5) - std::acos(0.5)) < 1e-15);
     CHECK(std::fabs(rgsafemath::atan2_certified(1.0, 1.0) - std::atan2(1.0, 1.0)) < 1e-15);
-    if (check_scalar_atan2() != EXIT_SUCCESS) {
+    if (check_inline_rounding() != EXIT_SUCCESS || check_scalar_atan2() != EXIT_SUCCESS) {
         return EXIT_FAILURE;
     }
     CHECK(std::fabs(rgsafemath::half_minus_atan_over_pi(1.0e8) - 1.0 / (M_PI * 1.0e8)) < 1e-22);

@@ -289,6 +289,13 @@ if get_option('build_tests')
   test('rounded_eigen', rounded_eigen_test)
 
   if cpp.get_id() in ['gcc', 'clang']
+    inline_test = executable(
+      'inline_test',
+      files('tests/inline_test.cpp'),
+      cpp_args: ['-O3', '-ffp-contract=fast'],
+      dependencies: [rgsafemath_dep],
+    )
+    test('inline', inline_test)
     rounded_fast_math_test = executable(
       'rounded_fast_math_test',
       files('tests/rounded_fast_math_test.cpp'),

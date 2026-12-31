@@ -11,6 +11,11 @@ All notable changes to `rgsafemath` will be documented in this file.
   times as long.
   The bits stay the same.
   `gemv_dot2` and `dot2_rows` gain where the proof of a row fails.
+- `gemv_dot2` and `dot2_rows` with AVX-512 prefetch the rows of a large
+  matrix after a failed proof.
+  On two Xeon models with 2 MiB of second-level cache, `gemv_dot2` of
+  4096 by 1024 entries of both signs takes about `0.85` to `0.95` times as long.
+  The bits stay the same.
 
 ## [0.26.0] - 2026-12-31
 

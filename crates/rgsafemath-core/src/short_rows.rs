@@ -7,9 +7,9 @@
 //! the same order as [`crate::blue_norm2`] and [`dot2`]. A lane that leaves
 //! the certified fast path is recomputed by that scalar kernel.
 
-use crate::eft::dot2;
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::eft::{Sum2, isa_flags};
+use crate::eft::{dot2, dot2_fetching, rows_fetch};
 use crate::shared::for_parts;
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::siam::{blue_norm2, finish_fast};
@@ -84,10 +84,16 @@ pub fn dot2_rows(x: &[f64], y: &[f64], rows: usize, cols: usize, out: &mut [f64]
     }
     // Expected nanoseconds for a row and for an entry.
     let ns = 10.0 * rows as f64 + 0.25 * x.len() as f64;
+    let fetch = rows_fetch(16 * x.len(), None);
     for_parts(out, 1, ns, |at, out| {
         for (r, dst) in (at..).zip(out) {
             let row = r * cols..(r + 1) * cols;
-            *dst = dot2(&x[row.clone()], &y[row]);
+            let (x, y) = (&x[row.clone()], &y[row]);
+            *dst = if fetch {
+                dot2_fetching(x, y)
+            } else {
+                dot2(x, y)
+            };
         }
     });
 }

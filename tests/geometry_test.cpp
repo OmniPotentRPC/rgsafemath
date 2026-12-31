@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Rohit Goswami
 
-// rgsafemath_geometry.hpp against long double products and against matrices
-// that are built from known eigenvalues.
+// rgsafemath_geometry.hpp against long double products, against matrices that
+// are built from known eigenvalues, and against the wrap of
+// rgsafemath_lanes.hpp.
 
 #include <rgsafemath_geometry.hpp>
+#include <rgsafemath_lanes.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -26,6 +28,14 @@ using Long = long double;
 namespace {
 
 constexpr double kUnit = 0x1p-53;
+
+// Most sums of the header have no guard, and the compiler can fuse the same sum in another way at
+// each call.
+#if defined(__SSE2__) && !defined(__FMA__) && !defined(__FMA4__) && !defined(__AVX512F__)
+constexpr bool kFuses = false;
+#else
+constexpr bool kFuses = true;
+#endif
 
 struct Draw {
     std::uint64_t state = 20261229;
@@ -52,9 +62,15 @@ bool vectors(Draw &draw) {
             CHECK(std::fabs(static_cast<double>(n[k] - want)) <= 3.0 * kUnit * size);
         }
         const geometry::Three byValue = geometry::cross3(a[0], a[1], a[2], b[0], b[1], b[2]);
-        CHECK(byValue.x == n[0] && byValue.y == n[1] && byValue.z == n[2]);
-        CHECK(geometry::cross2(a[0], a[1], b[0], b[1]) == n[2]);
-        CHECK(geometry::inner2(a[0], a[1], b[0], b[1]) == geometry::cross2(a[0], a[1], -b[1], b[0]));
+        const double flatCross = geometry::cross2(a[0], a[1], b[0], b[1]);
+        const double flatInner = geometry::inner2(a[0], a[1], b[0], b[1]);
+        const double turned = geometry::cross2(a[0], a[1], -b[1], b[0]);
+        CHECK(kFuses || (byValue.x == n[0] && byValue.y == n[1] && byValue.z == n[2]));
+        CHECK(kFuses || (flatCross == n[2] && flatInner == turned));
+        CHECK(std::fabs(byValue.x - n[0]) + std::fabs(byValue.y - n[1]) +
+                  std::fabs(byValue.z - n[2]) + std::fabs(flatCross - n[2]) +
+                  std::fabs(flatInner - turned) <=
+              5.0 * 6.0 * kUnit * 18.0);
         const Long flat = Long(a[0]) * a[0] + Long(a[1]) * a[1];
         CHECK(std::fabs(static_cast<double>(geometry::squared2(a[0], a[1]) - flat)) <=
               2.1 * kUnit * 18.0);
@@ -100,7 +116,10 @@ bool vectors(Draw &draw) {
                 geometry::apply_transposed3(inverse, m[i], turned);
                 for (int k = 0; k < 3; ++k)
                     CHECK(std::fabs(turned[k] - (i == k ? 1.0 : 0.0)) <= 1e-12);
-                for (int k = 0; k < 3; ++k) CHECK(row[k] == geometry::dot3(inverse[k], m[i]));
+                for (int k = 0; k < 3; ++k) {
+                    const double alone = geometry::dot3(inverse[k], m[i]);
+                    CHECK(kFuses ? std::fabs(row[k] - alone) <= 1e-12 : row[k] == alone);
+                }
             }
         }
     }
@@ -123,9 +142,7 @@ bool cells(Draw &draw) {
         CHECK(std::fabs(gap.x - (one.x - two.x)) <= 32.0 * kUnit * 12.0);
         CHECK(std::fabs(gap.y - (one.y - two.y)) <= 32.0 * kUnit * 12.0);
         CHECK(std::fabs(gap.z - (one.z - two.z)) <= 32.0 * kUnit * 12.0);
-#if defined(__SSE2__) && !defined(__FMA__)
         CHECK(gap.x == one.x - two.x && gap.y == one.y - two.y && gap.z == one.z - two.z);
-#endif
         const geometry::Three back = cell.cartesian(one.x, one.y, one.z);
         CHECK(std::fabs(back.x - raw[0]) + std::fabs(back.y - raw[1]) +
                   std::fabs(back.z - raw[2]) <=
@@ -213,6 +230,101 @@ template <int N> bool system(const Long (&d)[N], double scale, Draw &draw) {
     }
     std::sort(value, value + N);
     for (int i = 0; i < N; ++i) CHECK(std::fabs(value[i] / scale - want[i]) <= 40.0 * kUnit * size);
+    return true;
+}
+
+// The compiler can fuse a product only where no other use of it is left. Each function is on its
+// own, so that the checks below add none.
+#define ALONE __attribute__((noinline)) static
+namespace alone {
+using geometry::LowerCell;
+using geometry::Three;
+ALONE Three fractions(const LowerCell &cell, const double *v) {
+    return cell.fractions(v[0], v[1], v[2]);
+}
+ALONE Three fractions_of(const LowerCell &cell, const double *p, const double *q) {
+    return cell.fractions(p[0] * q[0], p[1] * q[1], p[2] * q[2]);
+}
+ALONE Three gap(const LowerCell &cell, const double *p, const double *q) {
+    return cell.fraction_gap(p[0], p[1], p[2], q[0], q[1], q[2]);
+}
+ALONE Three cartesian(const LowerCell &cell, const Three &s) {
+    return cell.cartesian(s.x, s.y, s.z);
+}
+ALONE double height(const LowerCell &cell, const Three &s, double above) {
+    return cell.cartesian(s.x, s.y, s.z).z + above;
+}
+ALONE double squared(const double *v) { return geometry::squared3(v[0], v[1], v[2]); }
+ALONE double length(const double *v) { return geometry::norm3(v[0], v[1], v[2]); }
+} // namespace alone
+
+double apart(double x) {
+    volatile double v = x;
+    return v;
+}
+
+bool equal(const geometry::Three &a, const geometry::Three &b) {
+    return a.x == b.x && a.y == b.y && a.z == b.z;
+}
+
+// Every product rounds before it enters a sum, with and without fused instructions.
+bool products_round(Draw &draw) {
+    const geometry::LowerCell cell = {11.3, 13.1, 17.7, 3.1, -2.2, 4.4};
+    const auto fractions = [&cell](double x, double y, double z) {
+        const double c = apart(z / cell.lz);
+        const double b = apart(apart(y - apart(cell.yz * c)) / cell.ly);
+        const double a = apart(apart(x - apart(cell.xy * b)) - apart(cell.xz * c));
+        return geometry::Three{apart(a / cell.lx), b, c};
+    };
+    const auto cartesian = [&cell](const geometry::Three &s) {
+        const double x = apart(apart(cell.lx * s.x) + apart(cell.xy * s.y));
+        return geometry::Three{apart(x + apart(cell.xz * s.z)),
+                               apart(apart(cell.ly * s.y) + apart(cell.yz * s.z)),
+                               apart(cell.lz * s.z)};
+    };
+    for (int turn = 0; turn < 20000; ++turn) {
+        const double p[3] = {draw(9.0), draw(9.0), draw(9.0)};
+        const double q[3] = {draw(9.0), draw(9.0), draw(9.0)};
+        const geometry::Three one = fractions(p[0], p[1], p[2]);
+        const geometry::Three two = fractions(q[0], q[1], q[2]);
+        CHECK(equal(alone::fractions(cell, p), one));
+        CHECK(equal(alone::fractions_of(cell, p, q),
+                    fractions(apart(p[0] * q[0]), apart(p[1] * q[1]), apart(p[2] * q[2]))));
+        CHECK(equal(alone::gap(cell, p, q), {one.x - two.x, one.y - two.y, one.z - two.z}));
+        const geometry::Three s = {draw(1.0), draw(1.0), draw(1.0)};
+        const geometry::Three v = cartesian(s);
+        CHECK(equal(alone::cartesian(cell, s), v));
+        CHECK(alone::height(cell, s, p[0]) == apart(v.z + p[0]));
+        const double square =
+            apart(apart(apart(p[0] * p[0]) + apart(p[1] * p[1])) + apart(p[2] * p[2]));
+        CHECK(alone::squared(p) == square && alone::length(p) == std::sqrt(square));
+    }
+    return true;
+}
+
+// The scalar steps have the bits of the pair loop in a tilted cell.
+bool lanes_agree(Draw &draw) {
+    constexpr int n = 61;
+    const geometry::LowerCell cell = {11.3, 13.1, 17.7, 3.1, -2.2, 4.4};
+    const rgsafemath::lanes::Cell wide = {cell.lx, cell.ly, cell.lz, true, cell.xy,
+                                          cell.xz, cell.yz, 0.0,     0.0,  0.0};
+    for (int turn = 0; turn < 500; ++turn) {
+        const double at[3] = {draw(20.0), draw(20.0), draw(20.0)};
+        double to[3][n], d[3][n], square[n];
+        for (auto &row : to)
+            for (double &v : row) v = draw(20.0);
+        rgsafemath::lanes::wrap(wide, at[0], at[1], at[2], to[0], to[1], to[2], n, d[0], d[1], d[2],
+                                square);
+        for (int i = 0; i < n; ++i) {
+            const double point[3] = {to[0][i], to[1][i], to[2][i]};
+            geometry::Three s = alone::gap(cell, at, point);
+            s = {s.x - std::round(s.x), s.y - std::round(s.y), s.z - std::round(s.z)};
+            const geometry::Three v = alone::cartesian(cell, s);
+            CHECK(v.x == d[0][i] && v.y == d[1][i] && v.z == d[2][i]);
+            const double part[3] = {v.x, v.y, v.z};
+            CHECK(alone::squared(part) == square[i]);
+        }
+    }
     return true;
 }
 
@@ -307,6 +419,13 @@ bool rotations(Draw &draw) {
 } // namespace
 
 int main() {
+#if defined(__FMA__) && defined(__x86_64__)
+    // One build of this file has the instruction in all of its code.
+    if (!__builtin_cpu_supports("fma")) return 77;
+#endif
     Draw draw;
-    return vectors(draw) && cells(draw) && eigensystems(draw) && rotations(draw) ? 0 : 1;
+    return vectors(draw) && cells(draw) && products_round(draw) && lanes_agree(draw) &&
+                   eigensystems(draw) && rotations(draw)
+               ? 0
+               : 1;
 }

@@ -93,6 +93,23 @@ static inline __m128d round_barrier(__m128d x) noexcept {
 }
 #endif
 
+// A product that rounds before any later sum. An x86 target without fused
+// instructions cannot contract, so there the value passes through and loops
+// still vectorize. AVX-512 has the instructions even under -mno-fma. The
+// macros are those of the file, so in a function with target("fma") the value
+// can still fuse. Code that has a barrier anyway takes round_barrier instead.
+template <class T>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+static inline T unfused(T x) noexcept {
+#if defined(__SSE2__) && !defined(__FMA__) && !defined(__FMA4__) && !defined(__AVX512F__)
+    return x;
+#else
+    return round_barrier(x);
+#endif
+}
+
 // Keep a rounded intermediate in place when -ffast-math lets the compiler
 // treat floating-point addition and multiplication as associative. In a
 // strict build this is the plain value, and loops still vectorize.

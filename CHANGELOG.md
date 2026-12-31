@@ -4,6 +4,10 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- `LowerCell::fraction_gap` uses one division for both points on processors with
+  FMA instructions as well.
+
 ### Fixed
 - `nearest_period_inline` gives the bits of `rgsafemath::lanes::wrap` when the
   compiler fuses products into sums.
@@ -15,6 +19,12 @@ All notable changes to `rgsafemath` will be documented in this file.
 - Clang with the options of MSVC (`clang-cl`) gets the same guards as other Clang
   builds.
   It got none before.
+- `LowerCell`, `squared3` and `norm3` of `rgsafemath_geometry.hpp` give the bits
+  of `rgsafemath::lanes` when the compiler fuses products into sums.
+  A plain x86-64 build has no FMA instructions, and it does the same work as
+  before.
+  Files with `RGSAFEMATH_OFFLOAD` store each product in memory instead, on the
+  host and on every device.
 
 ## [0.26.0] - 2026-12-31
 

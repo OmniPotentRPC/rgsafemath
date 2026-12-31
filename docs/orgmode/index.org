@@ -308,6 +308,7 @@ or MPFR.
    howto/ml_compiler_ad_integrations
    howto/pytorch_after_torchscript
    howto/binary128
+   howto/assignment
 
 .. toctree::
    :maxdepth: 2

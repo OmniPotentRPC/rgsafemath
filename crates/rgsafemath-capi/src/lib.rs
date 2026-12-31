@@ -2691,7 +2691,7 @@ pub unsafe extern "C" fn rgsafemath_blue_norm2_with(
     if n == 0 {
         return 0.0;
     }
-    let Ok(slice) = (unsafe { view_f64(x, n) }) else {
+    let Ok(slice) = (unsafe { view(x, n) }) else {
         return f64::NAN;
     };
     let opts = reduce_options(
@@ -2728,10 +2728,10 @@ pub unsafe extern "C" fn rgsafemath_dot2_with(
     if n == 0 {
         return 0.0;
     }
-    let Ok(xs) = (unsafe { view_f64(x, n) }) else {
+    let Ok(xs) = (unsafe { view(x, n) }) else {
         return f64::NAN;
     };
-    let Ok(ys) = (unsafe { view_f64(y, n) }) else {
+    let Ok(ys) = (unsafe { view(y, n) }) else {
         return f64::NAN;
     };
     let opts = reduce_options(
@@ -2770,7 +2770,7 @@ pub unsafe extern "C" fn rgsafemath_blue_norm2_split(
     if n == 0 {
         return 0.0;
     }
-    let Ok(slice) = (unsafe { view_f64(x, n) }) else {
+    let Ok(slice) = (unsafe { view(x, n) }) else {
         return f64::NAN;
     };
     let mut opts = reduce_options(
@@ -2811,10 +2811,10 @@ pub unsafe extern "C" fn rgsafemath_dot2_split(
     if n == 0 {
         return 0.0;
     }
-    let Ok(xs) = (unsafe { view_f64(x, n) }) else {
+    let Ok(xs) = (unsafe { view(x, n) }) else {
         return f64::NAN;
     };
-    let Ok(ys) = (unsafe { view_f64(y, n) }) else {
+    let Ok(ys) = (unsafe { view(y, n) }) else {
         return f64::NAN;
     };
     let mut opts = reduce_options(
@@ -2858,7 +2858,7 @@ pub unsafe extern "C" fn rgsafemath_blue_norm2_tuned(
     if n == 0 {
         return 0.0;
     }
-    let Ok(slice) = (unsafe { view_f64(x, n) }) else {
+    let Ok(slice) = (unsafe { view(x, n) }) else {
         return f64::NAN;
     };
     let mut opts = reduce_options(
@@ -2902,10 +2902,10 @@ pub unsafe extern "C" fn rgsafemath_dot2_tuned(
     if n == 0 {
         return 0.0;
     }
-    let Ok(xs) = (unsafe { view_f64(x, n) }) else {
+    let Ok(xs) = (unsafe { view(x, n) }) else {
         return f64::NAN;
     };
-    let Ok(ys) = (unsafe { view_f64(y, n) }) else {
+    let Ok(ys) = (unsafe { view(y, n) }) else {
         return f64::NAN;
     };
     let mut opts = reduce_options(
@@ -2954,10 +2954,10 @@ pub unsafe extern "C" fn rgsafemath_dot2_tuned_floor(
     if n == 0 {
         return 0.0;
     }
-    let Ok(xs) = (unsafe { view_f64(x, n) }) else {
+    let Ok(xs) = (unsafe { view(x, n) }) else {
         return f64::NAN;
     };
-    let Ok(ys) = (unsafe { view_f64(y, n) }) else {
+    let Ok(ys) = (unsafe { view(y, n) }) else {
         return f64::NAN;
     };
     let mut opts = reduce_options(

@@ -726,7 +726,34 @@ impl Job for EightSteps {
     #[inline(always)]
     fn run<E: Eight>(self) -> Dd {
         let k = E::load(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
-        let (a, (d, d_lo)) = (E::splat(self.a), two_sum(E::splat(self.b), k));
+        let (a, (d, d_lo)) = if self.b < TINY_PARAMETER {
+            // Scale lane 0 (k = 0) by 2^TINY_SHIFT so 1 / d never overflows and
+            // fma(-t, d, a) stays normal for subnormal inputs down to 2^-1074.
+            let scale = pow2_normal(TINY_SHIFT);
+            let a_lanes = E::load(&[
+                self.a * scale,
+                self.a,
+                self.a,
+                self.a,
+                self.a,
+                self.a,
+                self.a,
+                self.a,
+            ]);
+            let b_lanes = E::load(&[
+                self.b * scale,
+                self.b,
+                self.b,
+                self.b,
+                self.b,
+                self.b,
+                self.b,
+                self.b,
+            ]);
+            (a_lanes, two_sum(b_lanes, k))
+        } else {
+            (E::splat(self.a), two_sum(E::splat(self.b), k))
+        };
         let inverse = E::splat(1.0) / d;
         let t = a * inverse;
         let left = (-t).fma(d, a) - t * d_lo;

@@ -107,6 +107,44 @@ static inline double fused(double a, double b, double c) noexcept {
 #endif
 }
 
+// IEEE 754 binary64 division immune to -freciprocal-math hoisting (x / b -> x * (1/b)).
+static inline double div_ieee(double a, double b) noexcept {
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)) && defined(__AVX__)
+    double dst;
+    __asm__("vdivsd %2, %1, %0" : "=x"(dst) : "x"(a), "x"(b));
+    return dst;
+#elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
+    double dst = a;
+    __asm__("divsd %1, %0" : "+x"(dst) : "x"(b));
+    return dst;
+#elif defined(__GNUC__) && defined(__aarch64__)
+    double dst;
+    __asm__("fdiv %d0, %d1, %d2" : "=w"(dst) : "w"(a), "w"(b));
+    return dst;
+#else
+    return round_barrier(round_barrier(a) / round_barrier(b));
+#endif
+}
+
+// IEEE 754 binary64 square root immune to -funsafe-math-optimizations reciprocal approximation.
+static inline double sqrt_ieee(double x) noexcept {
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)) && defined(__AVX__)
+    double dst;
+    __asm__("vsqrtsd %1, %1, %0" : "=x"(dst) : "x"(x));
+    return dst;
+#elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
+    double dst;
+    __asm__("sqrtsd %1, %0" : "=x"(dst) : "x"(x));
+    return dst;
+#elif defined(__GNUC__) && defined(__aarch64__)
+    double dst;
+    __asm__("fsqrt %d0, %d1" : "=w"(dst) : "w"(x));
+    return dst;
+#else
+    return round_barrier(std::sqrt(round_barrier(x)));
+#endif
+}
+
 // Add from left to right.
 template <class... Rest>
 static inline double ordered_sum(double a, double b, Rest... rest) noexcept {

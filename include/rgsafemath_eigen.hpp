@@ -58,34 +58,40 @@ struct alignas(16) dd64 {
     [[nodiscard]] constexpr dd64 operator+() const noexcept { return *this; }
 
     static inline EftPair quick_two_sum(double a, double b) noexcept {
+        RGSAFEMATH_KEEP_ORDER
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
         const double s = detail::round_barrier(a + b);
-        const double e = b - detail::round_barrier(s - a);
+        const double e = detail::round_barrier(b - detail::round_barrier(s - a));
         return {s, e};
     }
 
     static inline EftPair two_sum(double a, double b) noexcept {
+        RGSAFEMATH_KEEP_ORDER
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
         const double s = detail::round_barrier(a + b);
         const double v = detail::round_barrier(s - a);
-        const double e = (a - detail::round_barrier(s - v)) + (b - v);
+        const double da = detail::round_barrier(a - detail::round_barrier(s - v));
+        const double db = detail::round_barrier(b - v);
+        const double e = detail::round_barrier(da + db);
         return {s, e};
     }
 
     static inline EftPair two_prod(double a, double b) noexcept {
+        RGSAFEMATH_KEEP_ORDER
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
         const double p = detail::round_barrier(a * b);
-        const double e = std::fma(a, b, -p);
+        const double e = detail::round_barrier(detail::fused(a, b, -p));
         return {p, e};
     }
 
     inline dd64 &operator+=(const dd64 &rhs) noexcept {
+        RGSAFEMATH_KEEP_ORDER
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -107,14 +113,16 @@ struct alignas(16) dd64 {
     }
 
     inline dd64 &operator*=(const dd64 &rhs) noexcept {
+        RGSAFEMATH_KEEP_ORDER
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
         const auto p = two_prod(hi, rhs.hi);
-        const double c = std::fma(hi, rhs.lo, std::fma(lo, rhs.hi, p.lo));
+        const double c = detail::round_barrier(
+            detail::fused(hi, rhs.lo, detail::round_barrier(detail::fused(lo, rhs.hi, p.lo))));
         const auto r = quick_two_sum(p.hi, c);
         if (RGSAFEMATH_DD64_UNLIKELY(!detail::f64_finite(r.hi))) {
-            return *this = detail::round_barrier(p.hi + p.hi) + (lo + rhs.lo);
+            return *this = detail::round_barrier(p.hi + p.hi) + detail::round_barrier(lo + rhs.lo);
         }
         hi = r.hi;
         lo = r.lo;
@@ -190,11 +198,12 @@ private:
 
     /// `a - b q` for a finite result.
     static inline EftPair remainder(const EftPair &a, const dd64 &b, double q) noexcept {
+        RGSAFEMATH_KEEP_ORDER
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
         const auto p = two_prod(b.hi, q);
-        const auto m = quick_two_sum(p.hi, std::fma(b.lo, q, p.lo));
+        const auto m = quick_two_sum(p.hi, detail::round_barrier(detail::fused(b.lo, q, p.lo)));
         const auto s = two_sum(a.hi, -m.hi);
         const auto t = two_sum(a.lo, -m.lo);
         const auto c = quick_two_sum(s.hi, detail::round_barrier(s.lo + t.hi));
@@ -203,14 +212,15 @@ private:
 
     /// `a / b`, where `hi` is not finite if a step overflowed or an operand is not finite.
     static inline dd64 quotient(const dd64 &a, const dd64 &b) noexcept {
+        RGSAFEMATH_KEEP_ORDER
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-        const double q1 = a.hi / b.hi;
+        const double q1 = detail::div_ieee(a.hi, b.hi);
         const auto r1 = remainder({a.hi, a.lo}, b, q1);
-        const double q2 = r1.hi / b.hi;
+        const double q2 = detail::div_ieee(r1.hi, b.hi);
         const auto r2 = remainder(r1, b, q2);
-        const double q3 = r2.hi / b.hi;
+        const double q3 = detail::div_ieee(r2.hi, b.hi);
         const auto s = quick_two_sum(q1, q2);
         const auto r = two_sum(s.hi, detail::round_barrier(s.lo + q3));
         return {r.hi, r.lo};
@@ -220,12 +230,13 @@ private:
         if (!detail::f64_finite(a.lo) || !detail::f64_finite(b.lo)) {
             return std::numeric_limits<double>::quiet_NaN();
         }
-        const double q = detail::round_barrier(a.hi / b.hi);
+        const double q = detail::div_ieee(a.hi, b.hi);
         if (!detail::f64_finite(q) || !detail::f64_finite(b.hi)) return q;
         // The quotient is finite, but `q b` overflowed.
-        const dd64 half = quotient({0.5 * a.hi, 0.5 * a.lo}, b);
+        const dd64 half = quotient(
+            {detail::round_barrier(0.5 * a.hi), detail::round_barrier(0.5 * a.lo)}, b);
         const double hi = detail::round_barrier(2.0 * half.hi);
-        return detail::f64_finite(hi) ? dd64(hi, 2.0 * half.lo) : dd64(hi);
+        return detail::f64_finite(hi) ? dd64(hi, detail::round_barrier(2.0 * half.lo)) : dd64(hi);
     }
 };
 
@@ -244,6 +255,7 @@ inline bool isnan(const dd64 &x) noexcept { return detail::f64_nan(x.hi) || deta
 
 /// Square root to 106 bits. NaN below zero, and infinity for infinity.
 inline dd64 sqrt(const dd64 &x) noexcept {
+    RGSAFEMATH_KEEP_ORDER
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -254,11 +266,12 @@ inline dd64 sqrt(const dd64 &x) noexcept {
     if (detail::f64_inf(x.hi)) {
         return x;
     }
-    const double s0 = std::sqrt(x.hi);
+    const double s0 = detail::sqrt_ieee(x.hi);
     // One Newton-Heron refinement step doubles 53 bits -> full 106 bits!
     const dd64 s(s0);
     const dd64 rem = x - s * s;
-    const double corr = detail::round_barrier(rem.hi + rem.lo) / (2.0 * s0);
+    const double corr = detail::div_ieee(
+        detail::round_barrier(rem.hi + rem.lo), detail::round_barrier(2.0 * s0));
     const auto r = dd64::quick_two_sum(s0, corr);
     return {r.hi, r.lo};
 }
@@ -321,10 +334,10 @@ struct alignas(16) Interval {
             return {-std::numeric_limits<double>::infinity(),
                     std::numeric_limits<double>::infinity()};
         }
-        const double q1 = a.lo / b.lo;
-        const double q2 = a.lo / b.hi;
-        const double q3 = a.hi / b.lo;
-        const double q4 = a.hi / b.hi;
+        const double q1 = detail::div_ieee(a.lo, b.lo);
+        const double q2 = detail::div_ieee(a.lo, b.hi);
+        const double q3 = detail::div_ieee(a.hi, b.lo);
+        const double q4 = detail::div_ieee(a.hi, b.hi);
         return {down(std::min({q1, q2, q3, q4})), up(std::max({q1, q2, q3, q4}))};
     }
 
@@ -362,8 +375,8 @@ inline Interval abs(const Interval &x) noexcept {
 /// Square roots of the nonnegative numbers in `x`. NaN if `x` has none.
 inline Interval sqrt(const Interval &x) noexcept {
     if (x.has_nan() || x.hi < 0.0) return Interval::nan();
-    return {Interval::down(std::sqrt(std::max(0.0, x.lo))),
-            Interval::up(std::sqrt(std::max(0.0, x.hi)))};
+    return {Interval::down(detail::sqrt_ieee(std::max(0.0, x.lo))),
+            Interval::up(detail::sqrt_ieee(std::max(0.0, x.hi)))};
 }
 
 } // namespace rgsafemath
@@ -468,7 +481,7 @@ inline double dot2(const Eigen::PlainObjectBase<D1> &x, const Eigen::PlainObject
     static_assert(std::is_same_v<typename D1::Scalar, double>);
     static_assert(std::is_same_v<typename D2::Scalar, double>);
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::eigen::dot2 size mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::dot2 size mismatch");
     }
     // Plain Matrix/Array storage is packed, but row-major and column-major
     // order the same logical entries differently. Vectors are the exception:
@@ -479,7 +492,7 @@ inline double dot2(const Eigen::PlainObjectBase<D1> &x, const Eigen::PlainObject
     const bool same_shape = x.rows() == y.rows() && x.cols() == y.cols();
     const bool same_order = (D1::IsRowMajor != 0) == (D2::IsRowMajor != 0);
     if (!(same_shape && same_order) && !(x_vec && y_vec)) {
-        throw std::invalid_argument("rgsafemath::eigen::dot2 layout mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::dot2 layout mismatch");
     }
     return rgsafemath_dot2(x.data(), y.data(), static_cast<std::size_t>(x.size()));
 }
@@ -496,14 +509,14 @@ static inline double dot_plain_simd(
     static_assert(std::is_same_v<typename D1::Scalar, double>);
     static_assert(std::is_same_v<typename D2::Scalar, double>);
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::eigen::dot_plain_simd size mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::dot_plain_simd size mismatch");
     }
     const bool x_vec = x.rows() <= 1 || x.cols() <= 1;
     const bool y_vec = y.rows() <= 1 || y.cols() <= 1;
     const bool same_shape = x.rows() == y.rows() && x.cols() == y.cols();
     const bool same_order = (D1::IsRowMajor != 0) == (D2::IsRowMajor != 0);
     if (!(same_shape && same_order) && !(x_vec && y_vec)) {
-        throw std::invalid_argument("rgsafemath::eigen::dot_plain_simd layout mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::dot_plain_simd layout mismatch");
     }
     return ::rgsafemath::dot_plain_simd(x.data(), y.data(), static_cast<std::size_t>(x.size()));
 }
@@ -522,10 +535,10 @@ inline void ln_certified_slice(
     const bool same_order = (In::IsRowMajor != 0) == (Out::IsRowMajor != 0);
     if (xs_vec && out_vec) {
         if (xs.size() != out.size()) {
-            throw std::invalid_argument("rgsafemath::eigen::ln_certified_slice size mismatch");
+            rgsafemath::detail::fail_invalid("rgsafemath::eigen::ln_certified_slice size mismatch");
         }
     } else if (!(same_shape && same_order)) {
-        throw std::invalid_argument("rgsafemath::eigen::ln_certified_slice layout mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::ln_certified_slice layout mismatch");
     }
     rgsafemath::ln_certified_slice(xs.data(), out.data(), static_cast<std::size_t>(xs.size()));
 }
@@ -541,10 +554,10 @@ inline void ln_fast_slice(const Eigen::PlainObjectBase<In> &xs, Eigen::PlainObje
     const bool same_order = (In::IsRowMajor != 0) == (Out::IsRowMajor != 0);
     if (xs_vec && out_vec) {
         if (xs.size() != out.size()) {
-            throw std::invalid_argument("rgsafemath::eigen::ln_fast_slice size mismatch");
+            rgsafemath::detail::fail_invalid("rgsafemath::eigen::ln_fast_slice size mismatch");
         }
     } else if (!(same_shape && same_order)) {
-        throw std::invalid_argument("rgsafemath::eigen::ln_fast_slice layout mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::ln_fast_slice layout mismatch");
     }
     rgsafemath::ln_fast_slice(xs.data(), out.data(), static_cast<std::size_t>(xs.size()));
 }
@@ -575,14 +588,14 @@ inline double angle_rad(
     static_assert(std::is_same_v<typename D1::Scalar, double>);
     static_assert(std::is_same_v<typename D2::Scalar, double>);
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::eigen::angle_rad size mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::angle_rad size mismatch");
     }
     const bool x_vec = x.rows() <= 1 || x.cols() <= 1;
     const bool y_vec = y.rows() <= 1 || y.cols() <= 1;
     const bool same_shape = x.rows() == y.rows() && x.cols() == y.cols();
     const bool same_order = (D1::IsRowMajor != 0) == (D2::IsRowMajor != 0);
     if (!(same_shape && same_order) && !(x_vec && y_vec)) {
-        throw std::invalid_argument("rgsafemath::eigen::angle_rad layout mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::angle_rad layout mismatch");
     }
     return rgsafemath_angle_rad(x.data(), y.data(), static_cast<std::size_t>(x.size()));
 }
@@ -594,14 +607,14 @@ inline double angle_rad_plain(
     static_assert(std::is_same_v<typename D1::Scalar, double>);
     static_assert(std::is_same_v<typename D2::Scalar, double>);
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::eigen::angle_rad_plain size mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::angle_rad_plain size mismatch");
     }
     const bool x_vec = x.rows() <= 1 || x.cols() <= 1;
     const bool y_vec = y.rows() <= 1 || y.cols() <= 1;
     const bool same_shape = x.rows() == y.rows() && x.cols() == y.cols();
     const bool same_order = (D1::IsRowMajor != 0) == (D2::IsRowMajor != 0);
     if (!(same_shape && same_order) && !(x_vec && y_vec)) {
-        throw std::invalid_argument("rgsafemath::eigen::angle_rad_plain layout mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::angle_rad_plain layout mismatch");
     }
     return rgsafemath_angle_rad_plain(x.data(), y.data(), static_cast<std::size_t>(x.size()));
 }
@@ -613,14 +626,14 @@ inline AngleWithNorms angle_rad_with_norms(
     static_assert(std::is_same_v<typename D1::Scalar, double>);
     static_assert(std::is_same_v<typename D2::Scalar, double>);
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::eigen::angle_rad_with_norms size mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::angle_rad_with_norms size mismatch");
     }
     const bool x_vec = x.rows() <= 1 || x.cols() <= 1;
     const bool y_vec = y.rows() <= 1 || y.cols() <= 1;
     const bool same_shape = x.rows() == y.rows() && x.cols() == y.cols();
     const bool same_order = (D1::IsRowMajor != 0) == (D2::IsRowMajor != 0);
     if (!(same_shape && same_order) && !(x_vec && y_vec)) {
-        throw std::invalid_argument("rgsafemath::eigen::angle_rad_with_norms layout mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::angle_rad_with_norms layout mismatch");
     }
     return rgsafemath::angle_rad_with_norms(x.data(), y.data(), static_cast<std::size_t>(x.size()));
 }
@@ -632,14 +645,14 @@ inline double acute_angle_rad(
     static_assert(std::is_same_v<typename D1::Scalar, double>);
     static_assert(std::is_same_v<typename D2::Scalar, double>);
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::eigen::acute_angle_rad size mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::acute_angle_rad size mismatch");
     }
     const bool x_vec = x.rows() <= 1 || x.cols() <= 1;
     const bool y_vec = y.rows() <= 1 || y.cols() <= 1;
     const bool same_shape = x.rows() == y.rows() && x.cols() == y.cols();
     const bool same_order = (D1::IsRowMajor != 0) == (D2::IsRowMajor != 0);
     if (!(same_shape && same_order) && !(x_vec && y_vec)) {
-        throw std::invalid_argument("rgsafemath::eigen::acute_angle_rad layout mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::acute_angle_rad layout mismatch");
     }
     return rgsafemath_acute_angle_rad(x.data(), y.data(), static_cast<std::size_t>(x.size()));
 }
@@ -651,14 +664,14 @@ inline AngleWithNorms acute_angle_rad_with_norms(
     static_assert(std::is_same_v<typename D1::Scalar, double>);
     static_assert(std::is_same_v<typename D2::Scalar, double>);
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::eigen::acute_angle_rad_with_norms size mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::acute_angle_rad_with_norms size mismatch");
     }
     const bool x_vec = x.rows() <= 1 || x.cols() <= 1;
     const bool y_vec = y.rows() <= 1 || y.cols() <= 1;
     const bool same_shape = x.rows() == y.rows() && x.cols() == y.cols();
     const bool same_order = (D1::IsRowMajor != 0) == (D2::IsRowMajor != 0);
     if (!(same_shape && same_order) && !(x_vec && y_vec)) {
-        throw std::invalid_argument("rgsafemath::eigen::acute_angle_rad_with_norms layout mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::acute_angle_rad_with_norms layout mismatch");
     }
     return rgsafemath::acute_angle_rad_with_norms(
         x.data(), y.data(), static_cast<std::size_t>(x.size()));
@@ -667,7 +680,7 @@ inline AngleWithNorms acute_angle_rad_with_norms(
 /// Zero-copy column-major compensated GEMV `A * x`.
 inline Eigen::VectorXd gemv_dot2(const Eigen::MatrixXd &a, const Eigen::VectorXd &x) {
     if (a.cols() != x.size()) {
-        throw std::invalid_argument("rgsafemath::eigen::gemv_dot2 dimension mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::gemv_dot2 dimension mismatch");
     }
     Eigen::VectorXd out(a.rows());
     const int32_t rc = rgsafemath_gemv_dot2_cm(
@@ -683,7 +696,7 @@ inline Eigen::VectorXd gemv_dot2(const Eigen::MatrixXd &a, const Eigen::VectorXd
 /// Zero-copy column-major compensated GEMM `A * B`.
 inline Eigen::MatrixXd gemm_dot2(const Eigen::MatrixXd &a, const Eigen::MatrixXd &b) {
     if (a.cols() != b.rows()) {
-        throw std::invalid_argument("rgsafemath::eigen::gemm_dot2 inner dimension mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::gemm_dot2 inner dimension mismatch");
     }
     Eigen::MatrixXd out(a.rows(), b.cols());
     const int32_t rc = rgsafemath_gemm_dot2_cm(
@@ -701,7 +714,7 @@ inline Eigen::MatrixXd gemm_dot2(const Eigen::MatrixXd &a, const Eigen::MatrixXd
 inline std::pair<Eigen::MatrixXd, Eigen::MatrixXd> ozaki2_gemm(
     const Eigen::MatrixXd &a, const Eigen::MatrixXd &b) {
     if (a.cols() != b.rows()) {
-        throw std::invalid_argument("rgsafemath::eigen::ozaki2_gemm inner dimension mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::ozaki2_gemm inner dimension mismatch");
     }
     Eigen::MatrixXd val(a.rows(), b.cols());
     Eigen::MatrixXd bnd(a.rows(), b.cols());
@@ -721,7 +734,7 @@ inline std::pair<Eigen::MatrixXd, Eigen::MatrixXd> ozaki2_gemm(
 inline Eigen::MatrixXd gemm_exact_residual(
     const Eigen::MatrixXd &a, const Eigen::MatrixXd &b, const Eigen::MatrixXd &c) {
     if (a.cols() != b.rows() || a.rows() != c.rows() || b.cols() != c.cols()) {
-        throw std::invalid_argument("rgsafemath::eigen::gemm_exact_residual shape mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::gemm_exact_residual shape mismatch");
     }
     Eigen::MatrixXd out(a.rows(), b.cols());
     const int32_t rc = rgsafemath_gemm_exact_residual_cm(
@@ -742,7 +755,7 @@ inline Eigen::MatrixXd exact_gemm(
     const Eigen::MatrixXd &b,
     ExactGemmBackend backend = ExactGemmBackend::Auto) {
     if (a.cols() != b.rows()) {
-        throw std::invalid_argument("rgsafemath::eigen::exact_gemm inner dimension mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::exact_gemm inner dimension mismatch");
     }
     Eigen::MatrixXd out(a.rows(), b.cols());
     const int32_t rc = rgsafemath_exact_gemm_cm(
@@ -781,7 +794,7 @@ using RowMatrixXd = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen:
 inline std::pair<RowMatrixXd, RowMatrixXd> ozaki2_gemm(
     const RowMatrixXd &a, const RowMatrixXd &b) {
     if (a.cols() != b.rows()) {
-        throw std::invalid_argument("rgsafemath::eigen::ozaki2_gemm inner dimension mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::eigen::ozaki2_gemm inner dimension mismatch");
     }
     RowMatrixXd val(a.rows(), b.cols());
     RowMatrixXd bnd(a.rows(), b.cols());

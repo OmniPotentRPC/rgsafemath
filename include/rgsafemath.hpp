@@ -8,11 +8,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
 #include <stdexcept>
+#endif
 #include <utility>
 #include <vector>
 
@@ -26,6 +29,14 @@
 #include <immintrin.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
+#endif
+
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+#define RGSAFEMATH_BARRIER_XMM(v) __asm__ volatile("" : "+x"(v))
+#define RGSAFEMATH_BARRIER_ZMM(v) __asm__ volatile("" : "+v"(v))
+#else
+#define RGSAFEMATH_BARRIER_XMM(v) ((void)(v))
+#define RGSAFEMATH_BARRIER_ZMM(v) ((void)(v))
 #endif
 
 #include "rgsafemath_scalar.hpp"
@@ -88,7 +99,25 @@ static inline bool f64_finite(double v) noexcept {
 __attribute__((always_inline))
 #endif
 static inline double compensated(double sum, double comp) noexcept {
-    return f64_finite(sum) ? sum + comp : sum;
+    return f64_finite(sum) ? round_barrier(sum + comp) : sum;
+}
+
+[[noreturn]] inline void fail_invalid(const char *what) {
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+    throw std::invalid_argument(what);
+#else
+    (void)what;
+    std::abort();
+#endif
+}
+
+[[noreturn]] inline void fail_runtime(const char *what) {
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+    throw std::runtime_error(what);
+#else
+    (void)what;
+    std::abort();
+#endif
 }
 } // namespace detail
 
@@ -103,12 +132,15 @@ struct EftPair {
 __attribute__((always_inline))
 #endif
 static inline EftPair two_sum_inline(double a, double b) noexcept {
+    RGSAFEMATH_KEEP_ORDER
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
     const double s = detail::round_barrier(a + b);
     const double v = detail::round_barrier(s - a);
-    const double e = (a - detail::round_barrier(s - v)) + (b - v);
+    const double da = detail::round_barrier(a - detail::round_barrier(s - v));
+    const double db = detail::round_barrier(b - v);
+    const double e = detail::round_barrier(da + db);
     return {s, e};
 }
 
@@ -140,11 +172,12 @@ static inline EftPair two_sum_wide(double a, double b) noexcept {
 __attribute__((always_inline))
 #endif
 static inline EftPair two_prod_fma_inline(double a, double b) noexcept {
+    RGSAFEMATH_KEEP_ORDER
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
     const double p = detail::round_barrier(a * b);
-    const double e = std::fma(a, b, -p);
+    const double e = detail::round_barrier(detail::fused(a, b, -p));
     return {p, e};
 }
 
@@ -167,37 +200,40 @@ public:
     __attribute__((always_inline))
 #endif
     inline void add(double x) noexcept {
+        RGSAFEMATH_KEEP_ORDER
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
         const auto [s, e] = detail::two_sum_wide(sum_, x);
         sum_ = s;
-        comp_ += e;
+        comp_ = detail::round_barrier(comp_ + e);
     }
 
 #if defined(__GNUC__)
     __attribute__((always_inline))
 #endif
     inline void add_prod(double a, double b) noexcept {
+        RGSAFEMATH_KEEP_ORDER
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
         const auto [p, ep] = two_prod_fma_inline(a, b);
         const auto [s, es] = detail::two_sum_wide(sum_, p);
         sum_ = s;
-        comp_ += es + ep;
+        comp_ = detail::round_barrier(comp_ + detail::round_barrier(es + ep));
     }
 
 #if defined(__GNUC__)
     __attribute__((always_inline))
 #endif
     inline void merge(const Sum2 &other) noexcept {
+        RGSAFEMATH_KEEP_ORDER
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
         const auto [s, e] = detail::two_sum_wide(sum_, other.sum_);
         sum_ = s;
-        comp_ += e + other.comp_;
+        comp_ = detail::round_barrier(comp_ + detail::round_barrier(e + other.comp_));
     }
 
     [[nodiscard]]
@@ -272,7 +308,12 @@ static inline double quarter_pi() noexcept { return f64_from_bits(0x3fe921fb5444
 
 /// `f64::max(v, 0.0)` in Rust 1.89: NaN and negatives become `+0`, and `-0` stays `-0`.
 static inline double max_with_zero(double v) noexcept {
-    if (f64_nan(v) || v < 0.0) {
+    const std::uint64_t bits = f64_bits(v);
+    const std::uint64_t mag = bits & 0x7fffffffffffffffULL;
+    if (mag > 0x7ff0000000000000ULL) {
+        return 0.0;
+    }
+    if ((bits & 0x8000000000000000ULL) != 0 && mag != 0) {
         return 0.0;
     }
     return v;
@@ -384,13 +425,7 @@ static inline double short_value(const Sum2 &acc) noexcept {
 #endif
 }
 
-static inline double short_sqrt(double v) noexcept {
-#if defined(__GNUC__)
-    return __builtin_sqrt(v);
-#else
-    return std::sqrt(v);
-#endif
-}
+static inline double short_sqrt(double v) noexcept { return sqrt_ieee(v); }
 
 static inline void lane_add_sq(double &sum, double &comp, double v) noexcept {
     Sum2 lane(sum, comp);
@@ -565,17 +600,29 @@ static inline double abs_bits(double x) noexcept {
 // (p0 + p1) + p2. An fma of the third product would round differently.
 static inline double sum3_sq(const double *x) noexcept {
     const __m128d v = _mm_loadu_pd(x);
-    const __m128d p = _mm_mul_pd(v, v);
+    __m128d p = _mm_mul_pd(v, v);
+    RGSAFEMATH_BARRIER_XMM(p);
     const __m128d hi = _mm_unpackhi_pd(p, p);
+    __m128d s01 = _mm_add_sd(p, hi);
+    RGSAFEMATH_BARRIER_XMM(s01);
     const __m128d c = _mm_load_sd(x + 2);
-    return _mm_cvtsd_f64(_mm_add_sd(_mm_add_sd(p, hi), _mm_mul_sd(c, c)));
+    __m128d p2 = _mm_mul_sd(c, c);
+    RGSAFEMATH_BARRIER_XMM(p2);
+    __m128d s = _mm_add_sd(s01, p2);
+    RGSAFEMATH_BARRIER_XMM(s);
+    return _mm_cvtsd_f64(s);
 }
 
 static inline double sum3_dot(const double *x, const double *y) noexcept {
-    const __m128d p = _mm_mul_pd(_mm_loadu_pd(x), _mm_loadu_pd(y));
+    __m128d p = _mm_mul_pd(_mm_loadu_pd(x), _mm_loadu_pd(y));
+    RGSAFEMATH_BARRIER_XMM(p);
     const __m128d hi = _mm_unpackhi_pd(p, p);
-    const __m128d c = _mm_mul_sd(_mm_load_sd(x + 2), _mm_load_sd(y + 2));
-    const __m128d s = _mm_add_sd(_mm_add_sd(p, hi), c);
+    __m128d s01 = _mm_add_sd(p, hi);
+    RGSAFEMATH_BARRIER_XMM(s01);
+    __m128d c = _mm_mul_sd(_mm_load_sd(x + 2), _mm_load_sd(y + 2));
+    RGSAFEMATH_BARRIER_XMM(c);
+    __m128d s = _mm_add_sd(s01, c);
+    RGSAFEMATH_BARRIER_XMM(s);
     // The optional C ABI starts its sum at +0, so a -0 sum becomes +0.
     // Clearing the sign bit of a zero keeps those bits without a trailing add.
     const double out = _mm_cvtsd_f64(s);
@@ -611,10 +658,14 @@ static inline bool dot3_top_ok(const double *p) noexcept {
 
 static inline double left_prod(const double *x, const double *y, std::size_t n) noexcept {
     __m128d s = _mm_setzero_pd();
+    RGSAFEMATH_BARRIER_XMM(s);
     for (std::size_t i = 0; i < n; ++i) {
         const __m128d a = _mm_load_sd(x + i);
         const __m128d b = _mm_load_sd(y + i);
-        s = _mm_add_sd(s, _mm_mul_sd(a, b));
+        __m128d p = _mm_mul_sd(a, b);
+        RGSAFEMATH_BARRIER_XMM(p);
+        s = _mm_add_sd(s, p);
+        RGSAFEMATH_BARRIER_XMM(s);
     }
     return _mm_cvtsd_f64(s);
 }
@@ -638,12 +689,16 @@ static inline double left_prod_max(
     const double *x, const double *y, std::size_t n, double &max_x, double &max_y) noexcept {
     const __m128d mask = abs_mask_pd();
     __m128d s = _mm_setzero_pd();
+    RGSAFEMATH_BARRIER_XMM(s);
     __m128d mx = _mm_setzero_pd();
     __m128d my = _mm_setzero_pd();
     for (std::size_t i = 0; i < n; ++i) {
         const __m128d a = _mm_load_sd(x + i);
         const __m128d b = _mm_load_sd(y + i);
-        s = _mm_add_sd(s, _mm_mul_sd(a, b));
+        __m128d p = _mm_mul_sd(a, b);
+        RGSAFEMATH_BARRIER_XMM(p);
+        s = _mm_add_sd(s, p);
+        RGSAFEMATH_BARRIER_XMM(s);
         mx = _mm_max_sd(_mm_and_pd(a, mask), mx);
         my = _mm_max_sd(_mm_and_pd(b, mask), my);
     }
@@ -656,11 +711,16 @@ static inline double left_prod_max(
 // One product into a zero accumulator matches a multiply. A second chunk
 // would be an FMA, which SSE2 does not have, so this stops at length 8.
 static inline double hsum_sse8(__m128d l0, __m128d l1, __m128d l2, __m128d l3) noexcept {
-    const __m128d low = _mm_add_pd(l0, l2);
-    const __m128d high = _mm_add_pd(l1, l3);
-    const __m128d both = _mm_add_pd(low, high);
+    __m128d low = _mm_add_pd(l0, l2);
+    RGSAFEMATH_BARRIER_XMM(low);
+    __m128d high = _mm_add_pd(l1, l3);
+    RGSAFEMATH_BARRIER_XMM(high);
+    __m128d both = _mm_add_pd(low, high);
+    RGSAFEMATH_BARRIER_XMM(both);
     const __m128d hi = _mm_unpackhi_pd(both, both);
-    return _mm_cvtsd_f64(_mm_add_sd(both, hi));
+    __m128d res = _mm_add_sd(both, hi);
+    RGSAFEMATH_BARRIER_XMM(res);
+    return _mm_cvtsd_f64(res);
 }
 
 static inline double sumsq_sse8(const double *x) noexcept {
@@ -668,9 +728,10 @@ static inline double sumsq_sse8(const double *x) noexcept {
     __m128d p1 = _mm_mul_pd(_mm_loadu_pd(x + 2), _mm_loadu_pd(x + 2));
     __m128d p2 = _mm_mul_pd(_mm_loadu_pd(x + 4), _mm_loadu_pd(x + 4));
     __m128d p3 = _mm_mul_pd(_mm_loadu_pd(x + 6), _mm_loadu_pd(x + 6));
-#if defined(__GNUC__) && defined(__x86_64__)
-    __asm__("" : "+x"(p0), "+x"(p1), "+x"(p2), "+x"(p3));
-#endif
+    RGSAFEMATH_BARRIER_XMM(p0);
+    RGSAFEMATH_BARRIER_XMM(p1);
+    RGSAFEMATH_BARRIER_XMM(p2);
+    RGSAFEMATH_BARRIER_XMM(p3);
     return hsum_sse8(p0, p1, p2, p3);
 }
 
@@ -679,9 +740,10 @@ static inline double dot_sse8(const double *x, const double *y) noexcept {
     __m128d p1 = _mm_mul_pd(_mm_loadu_pd(x + 2), _mm_loadu_pd(y + 2));
     __m128d p2 = _mm_mul_pd(_mm_loadu_pd(x + 4), _mm_loadu_pd(y + 4));
     __m128d p3 = _mm_mul_pd(_mm_loadu_pd(x + 6), _mm_loadu_pd(y + 6));
-#if defined(__GNUC__) && defined(__x86_64__)
-    __asm__("" : "+x"(p0), "+x"(p1), "+x"(p2), "+x"(p3));
-#endif
+    RGSAFEMATH_BARRIER_XMM(p0);
+    RGSAFEMATH_BARRIER_XMM(p1);
+    RGSAFEMATH_BARRIER_XMM(p2);
+    RGSAFEMATH_BARRIER_XMM(p3);
     return hsum_sse8(p0, p1, p2, p3);
 }
 
@@ -700,30 +762,31 @@ static inline bool dot_sum_in_window(double sum) noexcept {
     return mag >= f64_from_bits(0x0df0000000000000ULL) && mag <= f64_from_bits(0x71f0000000000000ULL);
 }
 
-#if defined(__GNUC__)
-static inline double sqrt_plain(double sum) noexcept { return __builtin_sqrt(sum); }
-#else
-static inline double sqrt_plain(double sum) noexcept { return std::sqrt(sum); }
-#endif
+static inline double sqrt_plain(double sum) noexcept { return sqrt_ieee(sum); }
 
 #if defined(__AVX512F__)
 static inline double hsum512(__m512d v) noexcept {
     const __m256d lo = _mm512_castpd512_pd256(v);
     const __m256d hi = _mm512_extractf64x4_pd(v, 1);
-    const __m256d s256 = _mm256_add_pd(lo, hi);
+    __m256d s256 = _mm256_add_pd(lo, hi);
+    RGSAFEMATH_BARRIER_ZMM(s256);
     const __m128d lo128 = _mm256_castpd256_pd128(s256);
     const __m128d hi128 = _mm256_extractf128_pd(s256, 1);
-    const __m128d s128 = _mm_add_pd(lo128, hi128);
+    __m128d s128 = _mm_add_pd(lo128, hi128);
+    RGSAFEMATH_BARRIER_ZMM(s128);
     const __m128d hi64 = _mm_unpackhi_pd(s128, s128);
-    return _mm_cvtsd_f64(_mm_add_sd(s128, hi64));
+    __m128d res = _mm_add_sd(s128, hi64);
+    RGSAFEMATH_BARRIER_ZMM(res);
+    return _mm_cvtsd_f64(res);
 }
 
 static inline __m512d block8_prod_512(
     const double *x, const double *y, std::size_t off, std::size_t n) noexcept {
-    const __m512d zero = _mm512_setzero_pd();
+    __m512d zero = _mm512_setzero_pd();
     if (off >= n) {
         return zero;
     }
+    RGSAFEMATH_BARRIER_ZMM(zero);
     const std::size_t rem = n - off;
     __m512d a;
     __m512d b;
@@ -736,9 +799,7 @@ static inline __m512d block8_prod_512(
         b = (y == x) ? a : _mm512_maskz_loadu_pd(mask, y + off);
     }
     __m512d p = _mm512_fmadd_pd(a, b, zero);
-#if defined(__GNUC__)
-    __asm__("" : "+v"(p));
-#endif
+    RGSAFEMATH_BARRIER_ZMM(p);
     return p;
 }
 
@@ -747,7 +808,13 @@ static inline double sumsq_fma512(const double *x, std::size_t n) noexcept {
     const __m512d s1 = block8_prod_512(x, x, 8, n);
     const __m512d s2 = block8_prod_512(x, x, 16, n);
     const __m512d s3 = block8_prod_512(x, x, 24, n);
-    return hsum512(_mm512_add_pd(_mm512_add_pd(s0, s1), _mm512_add_pd(s2, s3)));
+    __m512d s01 = _mm512_add_pd(s0, s1);
+    RGSAFEMATH_BARRIER_ZMM(s01);
+    __m512d s23 = _mm512_add_pd(s2, s3);
+    RGSAFEMATH_BARRIER_ZMM(s23);
+    __m512d total = _mm512_add_pd(s01, s23);
+    RGSAFEMATH_BARRIER_ZMM(total);
+    return hsum512(total);
 }
 
 static inline double dot_fma512(const double *x, const double *y, std::size_t n) noexcept {
@@ -755,7 +822,13 @@ static inline double dot_fma512(const double *x, const double *y, std::size_t n)
     const __m512d s1 = block8_prod_512(x, y, 8, n);
     const __m512d s2 = block8_prod_512(x, y, 16, n);
     const __m512d s3 = block8_prod_512(x, y, 24, n);
-    return hsum512(_mm512_add_pd(_mm512_add_pd(s0, s1), _mm512_add_pd(s2, s3)));
+    __m512d s01 = _mm512_add_pd(s0, s1);
+    RGSAFEMATH_BARRIER_ZMM(s01);
+    __m512d s23 = _mm512_add_pd(s2, s3);
+    RGSAFEMATH_BARRIER_ZMM(s23);
+    __m512d total = _mm512_add_pd(s01, s23);
+    RGSAFEMATH_BARRIER_ZMM(total);
+    return hsum512(total);
 }
 #endif
 
@@ -784,20 +857,25 @@ __attribute__((const, noinline)) static int isa_avx512_cached() noexcept {
 __attribute__((target("avx512f"))) static double hsum512_target(__m512d v) noexcept {
     const __m256d lo = _mm512_castpd512_pd256(v);
     const __m256d hi = _mm512_extractf64x4_pd(v, 1);
-    const __m256d s256 = _mm256_add_pd(lo, hi);
+    __m256d s256 = _mm256_add_pd(lo, hi);
+    RGSAFEMATH_BARRIER_ZMM(s256);
     const __m128d lo128 = _mm256_castpd256_pd128(s256);
     const __m128d hi128 = _mm256_extractf128_pd(s256, 1);
-    const __m128d s128 = _mm_add_pd(lo128, hi128);
+    __m128d s128 = _mm_add_pd(lo128, hi128);
+    RGSAFEMATH_BARRIER_ZMM(s128);
     const __m128d hi64 = _mm_unpackhi_pd(s128, s128);
-    return _mm_cvtsd_f64(_mm_add_sd(s128, hi64));
+    __m128d res = _mm_add_sd(s128, hi64);
+    RGSAFEMATH_BARRIER_ZMM(res);
+    return _mm_cvtsd_f64(res);
 }
 
 __attribute__((target("avx512f"))) static inline __m512d block8_prod_512_target(
     const double *x, const double *y, std::size_t off, std::size_t n) noexcept {
-    const __m512d zero = _mm512_setzero_pd();
+    __m512d zero = _mm512_setzero_pd();
     if (off >= n) {
         return zero;
     }
+    RGSAFEMATH_BARRIER_ZMM(zero);
     const std::size_t rem = n - off;
     __m512d a;
     __m512d b;
@@ -810,7 +888,7 @@ __attribute__((target("avx512f"))) static inline __m512d block8_prod_512_target(
         b = (y == x) ? a : _mm512_maskz_loadu_pd(mask, y + off);
     }
     __m512d p = _mm512_fmadd_pd(a, b, zero);
-    __asm__("" : "+v"(p));
+    RGSAFEMATH_BARRIER_ZMM(p);
     return p;
 }
 
@@ -820,7 +898,13 @@ __attribute__((target("avx512f"))) static double sumsq_fma512_target(
     const __m512d s1 = block8_prod_512_target(x, x, 8, n);
     const __m512d s2 = block8_prod_512_target(x, x, 16, n);
     const __m512d s3 = block8_prod_512_target(x, x, 24, n);
-    return hsum512_target(_mm512_add_pd(_mm512_add_pd(s0, s1), _mm512_add_pd(s2, s3)));
+    __m512d s01 = _mm512_add_pd(s0, s1);
+    RGSAFEMATH_BARRIER_ZMM(s01);
+    __m512d s23 = _mm512_add_pd(s2, s3);
+    RGSAFEMATH_BARRIER_ZMM(s23);
+    __m512d total = _mm512_add_pd(s01, s23);
+    RGSAFEMATH_BARRIER_ZMM(total);
+    return hsum512_target(total);
 }
 
 __attribute__((target("avx512f"))) static double dot_fma512_target(
@@ -829,7 +913,13 @@ __attribute__((target("avx512f"))) static double dot_fma512_target(
     const __m512d s1 = block8_prod_512_target(x, y, 8, n);
     const __m512d s2 = block8_prod_512_target(x, y, 16, n);
     const __m512d s3 = block8_prod_512_target(x, y, 24, n);
-    return hsum512_target(_mm512_add_pd(_mm512_add_pd(s0, s1), _mm512_add_pd(s2, s3)));
+    __m512d s01 = _mm512_add_pd(s0, s1);
+    RGSAFEMATH_BARRIER_ZMM(s01);
+    __m512d s23 = _mm512_add_pd(s2, s3);
+    RGSAFEMATH_BARRIER_ZMM(s23);
+    __m512d total = _mm512_add_pd(s01, s23);
+    RGSAFEMATH_BARRIER_ZMM(total);
+    return hsum512_target(total);
 }
 
 __attribute__((target("avx2,fma"))) static inline __m256d load4_avx2_target(
@@ -846,22 +936,24 @@ __attribute__((target("avx2,fma"))) static inline __m256d load4_avx2_target(
 
 __attribute__((target("avx2,fma"))) static inline void block8_prod_256_target(
     const double *x, const double *y, std::size_t off, std::size_t n, __m256d &lo, __m256d &hi) noexcept {
-    const __m256d zero = _mm256_setzero_pd();
+    __m256d zero = _mm256_setzero_pd();
     if (off >= n) {
         lo = zero;
         hi = zero;
         return;
     }
+    __m256d zbar = zero;
+    RGSAFEMATH_BARRIER_XMM(zbar);
     const std::size_t rem = n - off;
     const __m256d al = load4_avx2_target(x + off, rem);
     const __m256d bl = (y == x) ? al : load4_avx2_target(y + off, rem);
-    lo = _mm256_fmadd_pd(al, bl, zero);
-    __asm__("" : "+x"(lo));
+    lo = _mm256_fmadd_pd(al, bl, zbar);
+    RGSAFEMATH_BARRIER_XMM(lo);
     if (rem > 4) {
         const __m256d ah = load4_avx2_target(x + off + 4, rem - 4);
         const __m256d bh = (y == x) ? ah : load4_avx2_target(y + off + 4, rem - 4);
-        hi = _mm256_fmadd_pd(ah, bh, zero);
-        __asm__("" : "+x"(hi));
+        hi = _mm256_fmadd_pd(ah, bh, zbar);
+        RGSAFEMATH_BARRIER_XMM(hi);
     } else {
         hi = zero;
     }
@@ -874,14 +966,28 @@ __attribute__((target("avx2,fma"))) static double sumsq_fma256_target(
     block8_prod_256_target(x, x, 8, n, l1, h1);
     block8_prod_256_target(x, x, 16, n, l2, h2);
     block8_prod_256_target(x, x, 24, n, l3, h3);
-    const __m256d lo = _mm256_add_pd(_mm256_add_pd(l0, l1), _mm256_add_pd(l2, l3));
-    const __m256d hi = _mm256_add_pd(_mm256_add_pd(h0, h1), _mm256_add_pd(h2, h3));
-    const __m256d red = _mm256_add_pd(lo, hi);
+    __m256d l01 = _mm256_add_pd(l0, l1);
+    RGSAFEMATH_BARRIER_XMM(l01);
+    __m256d l23 = _mm256_add_pd(l2, l3);
+    RGSAFEMATH_BARRIER_XMM(l23);
+    __m256d lo = _mm256_add_pd(l01, l23);
+    RGSAFEMATH_BARRIER_XMM(lo);
+    __m256d h01 = _mm256_add_pd(h0, h1);
+    RGSAFEMATH_BARRIER_XMM(h01);
+    __m256d h23 = _mm256_add_pd(h2, h3);
+    RGSAFEMATH_BARRIER_XMM(h23);
+    __m256d hi = _mm256_add_pd(h01, h23);
+    RGSAFEMATH_BARRIER_XMM(hi);
+    __m256d red = _mm256_add_pd(lo, hi);
+    RGSAFEMATH_BARRIER_XMM(red);
     const __m128d lo128 = _mm256_castpd256_pd128(red);
     const __m128d hi128 = _mm256_extractf128_pd(red, 1);
-    const __m128d s128 = _mm_add_pd(lo128, hi128);
+    __m128d s128 = _mm_add_pd(lo128, hi128);
+    RGSAFEMATH_BARRIER_XMM(s128);
     const __m128d hi64 = _mm_unpackhi_pd(s128, s128);
-    return _mm_cvtsd_f64(_mm_add_sd(s128, hi64));
+    __m128d res = _mm_add_sd(s128, hi64);
+    RGSAFEMATH_BARRIER_XMM(res);
+    return _mm_cvtsd_f64(res);
 }
 
 __attribute__((target("avx2,fma"))) static double dot_fma256_target(
@@ -891,14 +997,28 @@ __attribute__((target("avx2,fma"))) static double dot_fma256_target(
     block8_prod_256_target(x, y, 8, n, l1, h1);
     block8_prod_256_target(x, y, 16, n, l2, h2);
     block8_prod_256_target(x, y, 24, n, l3, h3);
-    const __m256d lo = _mm256_add_pd(_mm256_add_pd(l0, l1), _mm256_add_pd(l2, l3));
-    const __m256d hi = _mm256_add_pd(_mm256_add_pd(h0, h1), _mm256_add_pd(h2, h3));
-    const __m256d red = _mm256_add_pd(lo, hi);
+    __m256d l01 = _mm256_add_pd(l0, l1);
+    RGSAFEMATH_BARRIER_XMM(l01);
+    __m256d l23 = _mm256_add_pd(l2, l3);
+    RGSAFEMATH_BARRIER_XMM(l23);
+    __m256d lo = _mm256_add_pd(l01, l23);
+    RGSAFEMATH_BARRIER_XMM(lo);
+    __m256d h01 = _mm256_add_pd(h0, h1);
+    RGSAFEMATH_BARRIER_XMM(h01);
+    __m256d h23 = _mm256_add_pd(h2, h3);
+    RGSAFEMATH_BARRIER_XMM(h23);
+    __m256d hi = _mm256_add_pd(h01, h23);
+    RGSAFEMATH_BARRIER_XMM(hi);
+    __m256d red = _mm256_add_pd(lo, hi);
+    RGSAFEMATH_BARRIER_XMM(red);
     const __m128d lo128 = _mm256_castpd256_pd128(red);
     const __m128d hi128 = _mm256_extractf128_pd(red, 1);
-    const __m128d s128 = _mm_add_pd(lo128, hi128);
+    __m128d s128 = _mm_add_pd(lo128, hi128);
+    RGSAFEMATH_BARRIER_XMM(s128);
     const __m128d hi64 = _mm_unpackhi_pd(s128, s128);
-    return _mm_cvtsd_f64(_mm_add_sd(s128, hi64));
+    __m128d res = _mm_add_sd(s128, hi64);
+    RGSAFEMATH_BARRIER_XMM(res);
+    return _mm_cvtsd_f64(res);
 }
 #endif
 
@@ -974,7 +1094,7 @@ static inline bool dot_plain_short(
             out = 0.0;
             return true;
         }
-        const double sum = x[0] * y[0];
+        const double sum = round_barrier(x[0] * y[0]);
         if (f64_finite(sum) && mag_in_dot_band(ax) && mag_in_dot_band(ay)) {
             out = sum;
             return true;
@@ -1223,7 +1343,7 @@ namespace detail {
 
 inline void require_ok(int32_t rc, const char *what) {
     if (rc != RGSAFEMATH_OK) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
 }
 
@@ -1234,14 +1354,14 @@ inline void require_gev(int32_t rc, const char *what) {
         return;
     }
     if (rc == RGSAFEMATH_ERR_PIVOT || rc == RGSAFEMATH_ERR_NOT_CONVERGED) {
-        throw std::runtime_error(what);
+        rgsafemath::detail::fail_runtime(what);
     }
-    throw std::invalid_argument(what);
+    rgsafemath::detail::fail_invalid(what);
 }
 
 inline std::size_t checked_prod(std::size_t left, std::size_t right, const char *what) {
     if (left != 0 && right > std::numeric_limits<std::size_t>::max() / left) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     return left * right;
 }
@@ -1269,7 +1389,7 @@ inline void require_disjoint(
     const std::size_t left_bytes = checked_prod(left_n, elem, what);
     const std::size_t right_bytes = checked_prod(right_n, elem, what);
     if (byte_ranges_overlap(left, left_bytes, right, right_bytes)) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
 }
 
@@ -1362,7 +1482,7 @@ inline void atan2_certified_slice_parallel(const double *ys, const double *xs, d
 inline void ln_certified_slice(const double *xs, double *out, std::size_t n) {
     const char *what = "rgsafemath::ln_certified_slice failed";
     if (n > 0 && (!detail::f64_aligned(xs) || !detail::f64_aligned(out))) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     detail::require_disjoint(xs, n, out, n, sizeof(double), what);
     if (n < 4) {
@@ -1548,7 +1668,7 @@ inline OzakiDotResult ozaki2_dot(const double *x, const double *y, std::size_t n
     double v = 0.0, b = 0.0;
     const int32_t rc = rgsafemath_ozaki2_dot(x, y, n, &v, &b);
     if (rc != RGSAFEMATH_OK) {
-        throw std::invalid_argument("rgsafemath::ozaki2_dot failed");
+        rgsafemath::detail::fail_invalid("rgsafemath::ozaki2_dot failed");
     }
     return {v, b};
 }
@@ -1577,7 +1697,7 @@ inline OzakiGemmResult ozaki2_gemm(
         mn == 0 ? nullptr : res.value.data(),
         mn == 0 ? nullptr : res.abs_bound.data());
     if (rc != RGSAFEMATH_OK) {
-        throw std::invalid_argument("rgsafemath::ozaki2_gemm failed");
+        rgsafemath::detail::fail_invalid("rgsafemath::ozaki2_gemm failed");
     }
     return res;
 }
@@ -1601,7 +1721,7 @@ inline OzakiGemmResult ozaki2_gemm_cm(
         mn == 0 ? nullptr : res.value.data(),
         mn == 0 ? nullptr : res.abs_bound.data());
     if (rc != RGSAFEMATH_OK) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     return res;
 }
@@ -1676,7 +1796,7 @@ public:
     OrderedF64(std::uint64_t stream, std::uint64_t length, Op op = Op::Sum)
         : handle_(rgsafemath_ordered_new(stream, length, static_cast<std::uint8_t>(op))) {
         if (!handle_) {
-            throw std::invalid_argument("rgsafemath::OrderedF64 invalid stream parameters");
+            rgsafemath::detail::fail_invalid("rgsafemath::OrderedF64 invalid stream parameters");
         }
     }
 
@@ -1703,26 +1823,26 @@ public:
 
     void push_bits(std::uint64_t index, std::uint64_t bits) {
         if (rgsafemath_ordered_push_bits(handle_, index, bits) != 0) {
-            throw std::invalid_argument("rgsafemath::OrderedF64::push_bits failed");
+            rgsafemath::detail::fail_invalid("rgsafemath::OrderedF64::push_bits failed");
         }
     }
 
     void push_span_bits(std::uint64_t start, const std::uint64_t *bits, std::size_t n) {
         if (rgsafemath_ordered_push_span_bits(handle_, start, bits, n) != 0) {
-            throw std::invalid_argument("rgsafemath::OrderedF64::push_span_bits failed");
+            rgsafemath::detail::fail_invalid("rgsafemath::OrderedF64::push_span_bits failed");
         }
     }
 
     void merge(const OrderedF64 &other) {
         if (rgsafemath_ordered_merge(handle_, other.handle_) != 0) {
-            throw std::invalid_argument("rgsafemath::OrderedF64::merge failed");
+            rgsafemath::detail::fail_invalid("rgsafemath::OrderedF64::merge failed");
         }
     }
 
     [[nodiscard]] std::uint64_t finish_bits() const {
         std::uint64_t out = 0;
         if (rgsafemath_ordered_finish_bits(handle_, &out) != 0) {
-            throw std::invalid_argument("rgsafemath::OrderedF64::finish_bits failed");
+            rgsafemath::detail::fail_invalid("rgsafemath::OrderedF64::finish_bits failed");
         }
         return out;
     }
@@ -1731,7 +1851,7 @@ public:
         const std::size_t sz = rgsafemath_ordered_wire_size(handle_);
         std::vector<std::uint8_t> buf(sz);
         if (sz == 0 || rgsafemath_ordered_write_wire(handle_, buf.data(), buf.size()) != 0) {
-            throw std::runtime_error("rgsafemath::OrderedF64::to_wire failed");
+            rgsafemath::detail::fail_runtime("rgsafemath::OrderedF64::to_wire failed");
         }
         return buf;
     }
@@ -1739,7 +1859,7 @@ public:
     [[nodiscard]] static OrderedF64 from_wire(const std::uint8_t *data, std::size_t n) {
         rgsafemath_ordered_t *raw = rgsafemath_ordered_from_wire(data, n);
         if (!raw) {
-            throw std::invalid_argument("rgsafemath::OrderedF64::from_wire failed");
+            rgsafemath::detail::fail_invalid("rgsafemath::OrderedF64::from_wire failed");
         }
         return OrderedF64(raw);
     }
@@ -1954,7 +2074,7 @@ inline GoalCertGpPosterior goal_cert_gp_posterior(
     double tau_var = 0.0,
     bool write_unfinished = false) {
     if (m_rhs < 2) {
-        throw std::invalid_argument("rgsafemath::goal_cert_gp_posterior failed");
+        rgsafemath::detail::fail_invalid("rgsafemath::goal_cert_gp_posterior failed");
     }
     const std::size_t q = m_rhs - 1;
     GoalCertGpPosterior out;
@@ -2000,7 +2120,7 @@ inline GoalCertGpPosterior goal_cert_gp_posterior_cm(
     double tau_var = 0.0,
     bool write_unfinished = false) {
     if (m_rhs < 2) {
-        throw std::invalid_argument("rgsafemath::goal_cert_gp_posterior_cm failed");
+        rgsafemath::detail::fail_invalid("rgsafemath::goal_cert_gp_posterior_cm failed");
     }
     const std::size_t q = m_rhs - 1;
     GoalCertGpPosterior out;
@@ -2052,7 +2172,7 @@ inline GoalCertRefine goal_cert_pcg_refine(
     std::size_t n,
     std::size_t m_rhs) {
     if (m_rhs < 2) {
-        throw std::invalid_argument("rgsafemath::goal_cert_pcg_refine failed");
+        rgsafemath::detail::fail_invalid("rgsafemath::goal_cert_pcg_refine failed");
     }
     const std::size_t q = m_rhs - 1;
     GoalCertRefine out;
@@ -2100,7 +2220,7 @@ inline GoalCertRefine goal_cert_pcg_refine_cm(
     std::size_t n,
     std::size_t m_rhs) {
     if (m_rhs < 2) {
-        throw std::invalid_argument("rgsafemath::goal_cert_pcg_refine_cm failed");
+        rgsafemath::detail::fail_invalid("rgsafemath::goal_cert_pcg_refine_cm failed");
     }
     const std::size_t q = m_rhs - 1;
     GoalCertRefine out;
@@ -2252,11 +2372,18 @@ static inline double lane_dot_finish(
 /// A lambda would be compiled for the caller's ISA, so these stay real functions.
 __attribute__((target("avx512f"), unused)) static void prod_open_pd(
     __m512d &sum, __m512d &comp, __m512d a, __m512d b) noexcept {
-    const __m512d zero = _mm512_setzero_pd();
-    const __m512d h = _mm512_mul_pd(a, b);
-    const __m512d r = _mm512_fmsub_pd(a, b, h);
+    __m512d zero = _mm512_setzero_pd();
+    RGSAFEMATH_BARRIER_ZMM(zero);
+    __m512d h = _mm512_mul_pd(a, b);
+    RGSAFEMATH_BARRIER_ZMM(h);
+    __m512d r = _mm512_fmsub_pd(a, b, h);
+    RGSAFEMATH_BARRIER_ZMM(r);
     sum = _mm512_add_pd(zero, h);
-    comp = _mm512_add_pd(zero, _mm512_add_pd(zero, r));
+    RGSAFEMATH_BARRIER_ZMM(sum);
+    __m512d r0 = _mm512_add_pd(zero, r);
+    RGSAFEMATH_BARRIER_ZMM(r0);
+    comp = _mm512_add_pd(zero, r0);
+    RGSAFEMATH_BARRIER_ZMM(comp);
 }
 
 __attribute__((target("avx512f"), unused)) static __mmask8 nonfinite_pd(__m512d v) noexcept {
@@ -2267,12 +2394,26 @@ __attribute__((target("avx512f"), unused)) static __mmask8 nonfinite_pd(__m512d 
 
 __attribute__((target("avx512f"), unused)) static void prod_step_pd(
     __m512d &sum, __m512d &comp, __m512d a, __m512d b) noexcept {
-    const __m512d h = _mm512_mul_pd(a, b);
-    const __m512d r = _mm512_fmsub_pd(a, b, h);
-    const __m512d s = _mm512_add_pd(sum, h);
-    const __m512d z = _mm512_sub_pd(s, sum);
-    const __m512d q = _mm512_add_pd(_mm512_sub_pd(sum, _mm512_sub_pd(s, z)), _mm512_sub_pd(h, z));
-    comp = _mm512_add_pd(comp, _mm512_add_pd(q, r));
+    __m512d h = _mm512_mul_pd(a, b);
+    RGSAFEMATH_BARRIER_ZMM(h);
+    __m512d r = _mm512_fmsub_pd(a, b, h);
+    RGSAFEMATH_BARRIER_ZMM(r);
+    __m512d s = _mm512_add_pd(sum, h);
+    RGSAFEMATH_BARRIER_ZMM(s);
+    __m512d z = _mm512_sub_pd(s, sum);
+    RGSAFEMATH_BARRIER_ZMM(z);
+    __m512d sz = _mm512_sub_pd(s, z);
+    RGSAFEMATH_BARRIER_ZMM(sz);
+    __m512d left = _mm512_sub_pd(sum, sz);
+    RGSAFEMATH_BARRIER_ZMM(left);
+    __m512d right = _mm512_sub_pd(h, z);
+    RGSAFEMATH_BARRIER_ZMM(right);
+    __m512d q = _mm512_add_pd(left, right);
+    RGSAFEMATH_BARRIER_ZMM(q);
+    __m512d qr = _mm512_add_pd(q, r);
+    RGSAFEMATH_BARRIER_ZMM(qr);
+    comp = _mm512_add_pd(comp, qr);
+    RGSAFEMATH_BARRIER_ZMM(comp);
     sum = s;
 }
 
@@ -2348,9 +2489,13 @@ __attribute__((target("avx512f"), unused)) static void pack_norm_rows_3(
             _mm512_cmp_pd_mask(comp, zero, _CMP_EQ_OQ));
         const __mmask8 good = static_cast<__mmask8>(finite & (in_band | is_zero));
         if (good == 0xff) {
-            const __m512d sum = _mm512_add_pd(p, comp);
+            __m512d sum = _mm512_add_pd(p, comp);
+            RGSAFEMATH_BARRIER_ZMM(sum);
             const __mmask8 neg = _mm512_cmp_pd_mask(sum, zero, _CMP_LT_OQ);
-            const __m512d rooted = _mm512_sqrt_pd(_mm512_mask_blend_pd(neg, sum, zero));
+            __m512d clamped = _mm512_mask_blend_pd(neg, sum, zero);
+            RGSAFEMATH_BARRIER_ZMM(clamped);
+            __m512d rooted;
+            __asm__("vsqrtpd %1, %0" : "=v"(rooted) : "v"(clamped));
             _mm512_storeu_pd(out + row, _mm512_mask_blend_pd(in_band, zero, rooted));
         } else {
             double ps[8];
@@ -2394,7 +2539,9 @@ __attribute__((target("avx512f"), unused)) static void pack_dot_rows_3(
             prod_step_pd(p, comp, x2, y2);
         }
         if ((nonfinite_pd(p) | nonfinite_pd(comp)) == 0) {
-            _mm512_storeu_pd(out + row, _mm512_add_pd(p, comp));
+            __m512d sum = _mm512_add_pd(p, comp);
+            RGSAFEMATH_BARRIER_ZMM(sum);
+            _mm512_storeu_pd(out + row, sum);
         } else {
             double ps[8];
             double cs[8];
@@ -2504,7 +2651,7 @@ inline AngleWithNorms acute_angle_rad_with_norms(const double *x, const double *
 inline std::vector<double> subspace_angles_rad(
     const double *q_a, const double *q_b, std::size_t m, std::size_t pa, std::size_t pb) {
     if (pa == 0 || pb == 0) {
-        throw std::invalid_argument("rgsafemath::subspace_angles_rad failed");
+        rgsafemath::detail::fail_invalid("rgsafemath::subspace_angles_rad failed");
     }
     const char *what = "rgsafemath::subspace_angles_rad failed";
     (void)detail::checked_prod(m, pa, what);
@@ -2921,7 +3068,7 @@ inline double sum2(std::span<const double> xs) noexcept {
 
 static inline double dot2(std::span<const double> x, std::span<const double> y) {
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::dot2 length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::dot2 length mismatch");
     }
     return dot2(x.data(), y.data(), x.size());
 }
@@ -2931,14 +3078,14 @@ __attribute__((always_inline))
 #endif
 static inline double dot_plain_simd(std::span<const double> x, std::span<const double> y) {
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::dot_plain_simd length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::dot_plain_simd length mismatch");
     }
     return dot_plain_simd(x.data(), y.data(), x.size());
 }
 
 inline OzakiDotResult ozaki2_dot(std::span<const double> x, std::span<const double> y) {
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::ozaki2_dot length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::ozaki2_dot length mismatch");
     }
     return ozaki2_dot(x.data(), y.data(), x.size());
 }
@@ -2949,14 +3096,14 @@ inline double sum_k(std::span<const double> values, std::size_t k) noexcept {
 
 inline double dot2_dekker(std::span<const double> x, std::span<const double> y) {
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::dot2_dekker length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::dot2_dekker length mismatch");
     }
     return dot2_dekker(x.data(), y.data(), x.size());
 }
 
 inline double dot_k(std::span<const double> x, std::span<const double> y, std::size_t k) {
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::dot_k length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::dot_k length mismatch");
     }
     return dot_k(x.data(), y.data(), x.size(), k);
 }
@@ -2975,42 +3122,42 @@ inline double repro_sum(std::span<const double> xs) noexcept {
 
 inline double repro_dot(std::span<const double> x, std::span<const double> y) {
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::repro_dot length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::repro_dot length mismatch");
     }
     return repro_dot(x.data(), y.data(), x.size());
 }
 
 inline void exp_certified_slice(std::span<const double> xs, std::span<double> out) {
     if (xs.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::exp_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::exp_certified_slice length mismatch");
     }
     exp_certified_slice(xs.data(), out.data(), xs.size());
 }
 
 inline void ln_certified_slice(std::span<const double> xs, std::span<double> out) {
     if (xs.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::ln_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::ln_certified_slice length mismatch");
     }
     ln_certified_slice(xs.data(), out.data(), xs.size());
 }
 
 inline void ln_fast_slice(std::span<const double> xs, std::span<double> out) {
     if (xs.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::ln_fast_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::ln_fast_slice length mismatch");
     }
     ln_fast_slice(xs.data(), out.data(), xs.size());
 }
 
 inline void erfcx_certified_slice(std::span<const double> xs, std::span<double> out) {
     if (xs.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::erfcx_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::erfcx_certified_slice length mismatch");
     }
     erfcx_certified_slice(xs.data(), out.data(), xs.size());
 }
 
 inline void erfcx_deriv_certified_slice(std::span<const double> xs, std::span<double> out) {
     if (xs.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::erfcx_deriv_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::erfcx_deriv_certified_slice length mismatch");
     }
     erfcx_deriv_certified_slice(xs.data(), out.data(), xs.size());
 }
@@ -3018,35 +3165,35 @@ inline void erfcx_deriv_certified_slice(std::span<const double> xs, std::span<do
 inline void erfcx_deriv_slice(
     std::span<const double> xs, std::span<const double> ys, std::span<double> out) {
     if (xs.size() != ys.size() || xs.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::erfcx_deriv_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::erfcx_deriv_slice length mismatch");
     }
     erfcx_deriv_slice(xs.data(), ys.data(), out.data(), xs.size());
 }
 
 inline void phi1_certified_slice(std::span<const double> xs, std::span<double> out) {
     if (xs.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::phi1_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::phi1_certified_slice length mismatch");
     }
     phi1_certified_slice(xs.data(), out.data(), xs.size());
 }
 
 inline void phi2_certified_slice(std::span<const double> xs, std::span<double> out) {
     if (xs.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::phi2_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::phi2_certified_slice length mismatch");
     }
     phi2_certified_slice(xs.data(), out.data(), xs.size());
 }
 
 inline void sinpi_certified_slice(std::span<const double> xs, std::span<double> out) {
     if (xs.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::sinpi_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::sinpi_certified_slice length mismatch");
     }
     sinpi_certified_slice(xs.data(), out.data(), xs.size());
 }
 
 inline void cospi_certified_slice(std::span<const double> xs, std::span<double> out) {
     if (xs.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::cospi_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::cospi_certified_slice length mismatch");
     }
     cospi_certified_slice(xs.data(), out.data(), xs.size());
 }
@@ -3054,21 +3201,21 @@ inline void cospi_certified_slice(std::span<const double> xs, std::span<double> 
 inline void sincospi_certified_slice(
     std::span<const double> xs, std::span<double> s_out, std::span<double> c_out) {
     if (xs.size() != s_out.size() || xs.size() != c_out.size()) {
-        throw std::invalid_argument("rgsafemath::sincospi_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::sincospi_certified_slice length mismatch");
     }
     sincospi_certified_slice(xs.data(), xs.size(), s_out.data(), c_out.data());
 }
 
 inline void sin_certified_slice(std::span<const double> xs, std::span<double> out) {
     if (xs.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::sin_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::sin_certified_slice length mismatch");
     }
     sin_certified_slice(xs.data(), out.data(), xs.size());
 }
 
 inline void cos_certified_slice(std::span<const double> xs, std::span<double> out) {
     if (xs.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::cos_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::cos_certified_slice length mismatch");
     }
     cos_certified_slice(xs.data(), out.data(), xs.size());
 }
@@ -3076,21 +3223,21 @@ inline void cos_certified_slice(std::span<const double> xs, std::span<double> ou
 inline void sincos_certified_slice(
     std::span<const double> xs, std::span<double> s_out, std::span<double> c_out) {
     if (xs.size() != s_out.size() || xs.size() != c_out.size()) {
-        throw std::invalid_argument("rgsafemath::sincos_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::sincos_certified_slice length mismatch");
     }
     sincos_certified_slice(xs.data(), xs.size(), s_out.data(), c_out.data());
 }
 
 inline void sinh_certified_slice(std::span<const double> xs, std::span<double> out) {
     if (xs.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::sinh_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::sinh_certified_slice length mismatch");
     }
     sinh_certified_slice(xs.data(), out.data(), xs.size());
 }
 
 inline void cosh_certified_slice(std::span<const double> xs, std::span<double> out) {
     if (xs.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::cosh_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::cosh_certified_slice length mismatch");
     }
     cosh_certified_slice(xs.data(), out.data(), xs.size());
 }
@@ -3098,14 +3245,14 @@ inline void cosh_certified_slice(std::span<const double> xs, std::span<double> o
 inline void sinhcosh_certified_slice(
     std::span<const double> xs, std::span<double> s_out, std::span<double> c_out) {
     if (xs.size() != s_out.size() || xs.size() != c_out.size()) {
-        throw std::invalid_argument("rgsafemath::sinhcosh_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::sinhcosh_certified_slice length mismatch");
     }
     sinhcosh_certified_slice(xs.data(), xs.size(), s_out.data(), c_out.data());
 }
 
 inline void tanh_certified_slice(std::span<const double> xs, std::span<double> out) {
     if (xs.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::tanh_certified_slice length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::tanh_certified_slice length mismatch");
     }
     tanh_certified_slice(xs.data(), out.data(), xs.size());
 }
@@ -3126,7 +3273,7 @@ inline std::vector<double> blue_norm2_rows(
     const char *what = "rgsafemath::blue_norm2_rows shape mismatch";
     const std::size_t total = detail::checked_prod(rows, cols, what);
     if (data.size() != total) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     std::vector<double> out(rows);
     blue_norm2_rows(
@@ -3139,7 +3286,7 @@ inline std::vector<double> dot2_rows(
     const char *what = "rgsafemath::dot2_rows shape mismatch";
     const std::size_t total = detail::checked_prod(rows, cols, what);
     if (x.size() != total || y.size() != total) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     std::vector<double> out(rows);
     dot2_rows(
@@ -3150,28 +3297,28 @@ inline std::vector<double> dot2_rows(
 
 inline double angle_rad(std::span<const double> x, std::span<const double> y) {
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::angle_rad length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::angle_rad length mismatch");
     }
     return angle_rad(x.data(), y.data(), x.size());
 }
 
 inline double angle_rad_plain(std::span<const double> x, std::span<const double> y) {
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::angle_rad_plain length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::angle_rad_plain length mismatch");
     }
     return angle_rad_plain(x.data(), y.data(), x.size());
 }
 
 inline AngleWithNorms angle_rad_with_norms(std::span<const double> x, std::span<const double> y) {
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::angle_rad_with_norms length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::angle_rad_with_norms length mismatch");
     }
     return angle_rad_with_norms(x.data(), y.data(), x.size());
 }
 
 inline double acute_angle_rad(std::span<const double> x, std::span<const double> y) {
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::acute_angle_rad length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::acute_angle_rad length mismatch");
     }
     return acute_angle_rad(x.data(), y.data(), x.size());
 }
@@ -3179,7 +3326,7 @@ inline double acute_angle_rad(std::span<const double> x, std::span<const double>
 inline AngleWithNorms acute_angle_rad_with_norms(
     std::span<const double> x, std::span<const double> y) {
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::acute_angle_rad_with_norms length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::acute_angle_rad_with_norms length mismatch");
     }
     return acute_angle_rad_with_norms(x.data(), y.data(), x.size());
 }
@@ -3191,7 +3338,7 @@ inline std::vector<double> subspace_angles_rad(
     std::size_t pa,
     std::size_t pb) {
     if (q_a.size() != m * pa || q_b.size() != m * pb) {
-        throw std::invalid_argument("rgsafemath::subspace_angles_rad shape mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::subspace_angles_rad shape mismatch");
     }
     return subspace_angles_rad(q_a.data(), q_b.data(), m, pa, pb);
 }
@@ -3232,7 +3379,7 @@ inline void ruiz_equilibrate(
     std::span<double> out_dr,
     std::span<double> out_dc) {
     if (a.size() != m * n || out_dr.size() != m || out_dc.size() != n) {
-        throw std::invalid_argument("rgsafemath::ruiz_equilibrate shape mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::ruiz_equilibrate shape mismatch");
     }
     ruiz_equilibrate(a.data(), m, n, max_iters, tol, out_dr.data(), out_dc.data());
 }
@@ -3246,7 +3393,7 @@ inline void ruiz_equilibrate_cm(
     std::span<double> out_dr,
     std::span<double> out_dc) {
     if (a.size() != m * n || out_dr.size() != m || out_dc.size() != n) {
-        throw std::invalid_argument("rgsafemath::ruiz_equilibrate_cm shape mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::ruiz_equilibrate_cm shape mismatch");
     }
     ruiz_equilibrate_cm(a.data(), m, n, max_iters, tol, out_dr.data(), out_dc.data());
 }
@@ -3256,7 +3403,7 @@ inline std::vector<double> gemv_dot2(
     const char *what = "rgsafemath::gemv_dot2 shape mismatch";
     const std::size_t mk = detail::checked_prod(m, k, what);
     if (a.size() != mk || x.size() != k) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     std::vector<double> out(m);
     gemv_dot2(
@@ -3273,7 +3420,7 @@ inline std::vector<double> gemv_dot2_cm(
     const char *what = "rgsafemath::gemv_dot2_cm shape mismatch";
     const std::size_t mk = detail::checked_prod(m, k, what);
     if (a.size() != mk || x.size() != k) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     std::vector<double> out(m);
     gemv_dot2_cm(
@@ -3296,7 +3443,7 @@ inline std::vector<double> gemm_dot2(
     const std::size_t kn = detail::checked_prod(k, n, what);
     const std::size_t mn = detail::checked_prod(m, n, what);
     if (a.size() != mk || b.size() != kn) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     std::vector<double> out(mn);
     gemm_dot2(
@@ -3320,7 +3467,7 @@ inline std::vector<double> gemm_dot2_cm(
     const std::size_t kn = detail::checked_prod(k, n, what);
     const std::size_t mn = detail::checked_prod(m, n, what);
     if (a.size() != mk || b.size() != kn) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     std::vector<double> out(mn);
     gemm_dot2_cm(
@@ -3343,7 +3490,7 @@ inline OzakiGemmResult ozaki2_gemm_cm(
     const std::size_t mk = detail::checked_prod(m, k, what);
     const std::size_t kn = detail::checked_prod(k, n, what);
     if (a.size() != mk || b.size() != kn) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     return ozaki2_gemm_cm(
         a.empty() ? nullptr : a.data(), b.empty() ? nullptr : b.data(), m, k, n);
@@ -3361,7 +3508,7 @@ inline std::vector<double> gemm_exact_residual_cm(
     const std::size_t kn = detail::checked_prod(k, n, what);
     const std::size_t mn = detail::checked_prod(m, n, what);
     if (a.size() != mk || b.size() != kn || c.size() != mn) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     return gemm_exact_residual_cm(
         a.empty() ? nullptr : a.data(),
@@ -3383,7 +3530,7 @@ inline std::vector<double> exact_gemm_cm(
     const std::size_t mk = detail::checked_prod(m, k, what);
     const std::size_t kn = detail::checked_prod(k, n, what);
     if (a.size() != mk || b.size() != kn) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     return exact_gemm_cm(
         a.empty() ? nullptr : a.data(), b.empty() ? nullptr : b.data(), m, k, n, backend);
@@ -3391,7 +3538,7 @@ inline std::vector<double> exact_gemm_cm(
 
 inline std::size_t mgs2_reorthogonalize(std::span<double> q, std::size_t m, std::size_t k) {
     if (q.size() != m * k) {
-        throw std::invalid_argument("rgsafemath::mgs2_reorthogonalize shape mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::mgs2_reorthogonalize shape mismatch");
     }
     return mgs2_reorthogonalize(q.data(), m, k);
 }
@@ -3404,7 +3551,7 @@ inline std::vector<double> gemm_exact_residual(
     std::size_t k,
     std::size_t n) {
     if (a.size() != m * k || b.size() != k * n || c.size() != m * n) {
-        throw std::invalid_argument("rgsafemath::gemm_exact_residual shape mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::gemm_exact_residual shape mismatch");
     }
     return gemm_exact_residual(
         a.empty() ? nullptr : a.data(),
@@ -3426,7 +3573,7 @@ inline std::vector<double> sym_gev_exact_residual(
     const std::size_t nn = detail::checked_prod(n, n, what);
     const std::size_t nm = detail::checked_prod(n, m, what);
     if (a.size() != nn || b.size() != nn || x.size() != nm || lambda.size() != m) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     return sym_gev_exact_residual(
         a.empty() ? nullptr : a.data(),
@@ -3448,7 +3595,7 @@ inline std::vector<double> sym_gev_exact_residual_cm(
     const std::size_t nn = detail::checked_prod(n, n, what);
     const std::size_t nm = detail::checked_prod(n, m, what);
     if (a.size() != nn || b.size() != nn || x.size() != nm || lambda.size() != m) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     return sym_gev_exact_residual_cm(
         a.empty() ? nullptr : a.data(),
@@ -3464,7 +3611,7 @@ inline ExactRayleighResult sym_gev_exact_rayleigh(
     const char *what = "rgsafemath::sym_gev_exact_rayleigh shape mismatch";
     const std::size_t nn = detail::checked_prod(n, n, what);
     if (a.size() != nn || b.size() != nn || x.size() != n) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     return sym_gev_exact_rayleigh(
         a.empty() ? nullptr : a.data(),
@@ -3479,7 +3626,7 @@ inline double sym_gev_b_orthonormalize_cm(
     const std::size_t nn = detail::checked_prod(n, n, what);
     const std::size_t nm = detail::checked_prod(n, m, what);
     if (b.size() != nn || x.size() != nm) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     return sym_gev_b_orthonormalize_cm(
         b.empty() ? nullptr : b.data(), x.empty() ? nullptr : x.data(), n, m);
@@ -3498,7 +3645,7 @@ inline GevRefineResult sym_gev_subset_refine_cm(
     const std::size_t nn = detail::checked_prod(n, n, what);
     const std::size_t nm = detail::checked_prod(n, m, what);
     if (a.size() != nn || b.size() != nn || x.size() != nm || lambda.size() != m) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     return sym_gev_subset_refine_cm(
         a.empty() ? nullptr : a.data(),
@@ -3529,7 +3676,7 @@ inline GevRefineResult sym_gev_subset_refine_block2_cm(
     const std::size_t nm = detail::checked_prod(n, m, what);
     if (a.size() != nn || s11.size() != nbs || l11_cm.size() != nbs || d_scale.size() != nb
         || x.size() != nm || lambda.size() != m) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     return sym_gev_subset_refine_block2_cm(
         a.empty() ? nullptr : a.data(),
@@ -3555,7 +3702,7 @@ inline GevRefineResult ogita_aishima_sygev_refine_cm(
     const char *what = "rgsafemath::ogita_aishima_sygev_refine_cm shape mismatch";
     const std::size_t nn = detail::checked_prod(n, n, what);
     if (a.size() != nn || b.size() != nn || x.size() != nn || lambda.size() != n) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     return ogita_aishima_sygev_refine_cm(
         a.empty() ? nullptr : a.data(),
@@ -3579,7 +3726,7 @@ inline SpdRefineResult spd_solve_refine_cm(
     const std::size_t nn = detail::checked_prod(n, n, what);
     const std::size_t nm = detail::checked_prod(n, nrhs, what);
     if (a.size() != nn || b.size() != nm || x.size() != nm) {
-        throw std::invalid_argument(what);
+        rgsafemath::detail::fail_invalid(what);
     }
     return spd_solve_refine_cm(
         a.empty() ? nullptr : a.data(),
@@ -3619,7 +3766,7 @@ public:
                 text, sizeof text,
                 "rgsafemath::SpdFactor: pivot %.17g of column %zu is not finite and positive",
                 value, column);
-            throw std::runtime_error(text);
+            rgsafemath::detail::fail_runtime(text);
         }
         detail::require_ok(rc, "rgsafemath::SpdFactor: invalid matrix");
     }
@@ -3665,7 +3812,7 @@ public:
                 text, sizeof text,
                 "rgsafemath::SpdFactor: pivot %.17g of column %zu is not finite and positive",
                 value, column);
-            throw std::runtime_error(text);
+            rgsafemath::detail::fail_runtime(text);
         }
         detail::require_ok(rc, "rgsafemath::SpdFactor::from_packed: invalid matrix");
         return SpdFactor(handle);
@@ -3688,7 +3835,7 @@ public:
                 text, sizeof text,
                 "rgsafemath::SpdFactor::border: pivot %.17g of column %zu is not finite and positive",
                 value, column);
-            throw std::runtime_error(text);
+            rgsafemath::detail::fail_runtime(text);
         }
         detail::require_ok(rc, "rgsafemath::SpdFactor::border failed");
     }
@@ -3705,7 +3852,7 @@ public:
                 text, sizeof text,
                 "rgsafemath::SpdFactor::border_packed_tail: pivot %.17g of column %zu is not finite and positive",
                 value, column);
-            throw std::runtime_error(text);
+            rgsafemath::detail::fail_runtime(text);
         }
         detail::require_ok(rc, "rgsafemath::SpdFactor::border_packed_tail failed");
     }
@@ -3801,63 +3948,50 @@ static inline double dot_plain_walk(const double *x, const double *y, std::size_
 
 /// Optional masked-tail norm for lengths 9 through 31.
 ///
-/// A masked AVX-512 load takes the tail. Other lengths use the serial plain norm.
+/// The same 8-lane pairwise block tree as `norm2_plain`, which handles the
+/// masked tail directly.
 static inline double norm2_plain_masked(const double *x, std::size_t n) noexcept {
-#if defined(__AVX512F__)
-    if (n >= 9 && n <= 31 && (n % 8) != 0) {
-        __m512d s = _mm512_setzero_pd();
-        std::size_t i = 0;
-        for (; i + 8 <= n; i += 8) {
-            const __m512d a = _mm512_loadu_pd(x + i);
-            s = _mm512_fmadd_pd(a, a, s);
-        }
-        const __mmask8 mask = static_cast<__mmask8>((1u << (n - i)) - 1u);
-        const __m512d a = _mm512_maskz_loadu_pd(mask, x + i);
-        s = _mm512_fmadd_pd(a, a, s);
-        const double sum = detail::hsum512(s);
-        if (detail::norm_sum_in_window(sum, n)) {
-            return detail::sqrt_plain(sum);
-        }
-    }
-#endif
-    return rgsafemath_norm2_plain_masked(x, n);
+    return norm2_plain(x, n);
 }
 
 /// Optional masked-tail dot for lengths 9 through 31.
 ///
-/// A masked AVX-512 load takes the tail. Other lengths use the serial plain dot.
+/// The same 8-lane pairwise block tree as `dot_plain_simd`, which handles the
+/// masked tail directly.
 static inline double dot_plain_masked(const double *x, const double *y, std::size_t n) noexcept {
-#if defined(__AVX512F__)
-    if (n >= 9 && n <= 31 && (n % 8) != 0) {
-        __m512d s = _mm512_setzero_pd();
-        std::size_t i = 0;
-        for (; i + 8 <= n; i += 8) {
-            s = _mm512_fmadd_pd(_mm512_loadu_pd(x + i), _mm512_loadu_pd(y + i), s);
-        }
-        const __mmask8 mask = static_cast<__mmask8>((1u << (n - i)) - 1u);
-        s = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, x + i), _mm512_maskz_loadu_pd(mask, y + i), s);
-        const double sum = detail::hsum512(s);
-        if (detail::dot_sum_in_window(sum)) {
-            return sum;
-        }
-    }
-#endif
-    return rgsafemath_dot_plain_masked(x, y, n);
+    return dot_plain_simd(x, y, n);
 }
 
 /// Optional unguarded length-3 norm.
 ///
 /// The square sum is not checked against the normal band.
 static inline double norm2_plain_unguarded3(const double *x) noexcept {
-    return std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+    RGSAFEMATH_KEEP_ORDER
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const double p0 = detail::round_barrier(x[0] * x[0]);
+    const double p1 = detail::round_barrier(x[1] * x[1]);
+    const double p2 = detail::round_barrier(x[2] * x[2]);
+    const double s01 = detail::round_barrier(p0 + p1);
+    const double sum = detail::round_barrier(s01 + p2);
+    return detail::sqrt_ieee(sum);
 }
 
 /// Optional unguarded length-3 dot.
 ///
 /// The product sum is not checked against the normal band.
 static inline double dot_plain_unguarded3(const double *x, const double *y) noexcept {
-    const double sum = (x[0] * y[0] + x[1] * y[1]) + x[2] * y[2];
-    return sum == 0.0 ? 0.0 : sum;
+    RGSAFEMATH_KEEP_ORDER
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const double p0 = detail::round_barrier(x[0] * y[0]);
+    const double p1 = detail::round_barrier(x[1] * y[1]);
+    const double p2 = detail::round_barrier(x[2] * y[2]);
+    const double s01 = detail::round_barrier(p0 + p1);
+    const double sum = detail::round_barrier(s01 + p2);
+    return (detail::f64_bits(sum) & 0x7fffffffffffffffULL) == 0 ? 0.0 : sum;
 }
 
 /// Stored scalars of a grid layout.
@@ -3928,9 +4062,14 @@ static inline std::int32_t grid_neighbors_stencil(const rgsafemath_grid_neighbor
 /// Interior cells use fixed strides.
 /// The bits match the ordered stencil.
 static inline void grid_stencil_row_major_2d_periodic(const double *src, double *dst, std::size_t ny, std::size_t nx) noexcept {
+    RGSAFEMATH_KEEP_ORDER
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
     if (ny == 0 || nx == 0) {
         return;
     }
+    const double zero = detail::round_barrier(0.0);
     for (std::size_t y = 0; y < ny; ++y) {
         const std::size_t ym = y == 0 ? ny - 1 : y - 1;
         const std::size_t yp = y + 1 == ny ? 0 : y + 1;
@@ -3940,30 +4079,30 @@ static inline void grid_stencil_row_major_2d_periodic(const double *src, double 
         double *out = dst + y * nx;
         const std::size_t left = nx - 1;
         const std::size_t right = nx == 1 ? 0 : 1;
-        double acc0 = 0.0;
-        acc0 += up[0];
-        acc0 += dn[0];
-        acc0 += row[left];
-        acc0 += row[right];
-        out[0] = acc0 - 4.0 * row[0];
+        double acc0 = detail::round_barrier(zero + up[0]);
+        acc0 = detail::round_barrier(acc0 + dn[0]);
+        acc0 = detail::round_barrier(acc0 + row[left]);
+        acc0 = detail::round_barrier(acc0 + row[right]);
+        const double four_c0 = detail::round_barrier(4.0 * row[0]);
+        out[0] = detail::round_barrier(acc0 - four_c0);
         std::size_t x = 1;
         if (nx >= 3) {
             for (; x + 1 < nx; ++x) {
-                double acc = 0.0;
-                acc += up[x];
-                acc += dn[x];
-                acc += row[x - 1];
-                acc += row[x + 1];
-                out[x] = acc - 4.0 * row[x];
+                double acc = detail::round_barrier(zero + up[x]);
+                acc = detail::round_barrier(acc + dn[x]);
+                acc = detail::round_barrier(acc + row[x - 1]);
+                acc = detail::round_barrier(acc + row[x + 1]);
+                const double four_c = detail::round_barrier(4.0 * row[x]);
+                out[x] = detail::round_barrier(acc - four_c);
             }
         }
         if (nx >= 2) {
-            double acc = 0.0;
-            acc += up[nx - 1];
-            acc += dn[nx - 1];
-            acc += row[nx - 2];
-            acc += row[0];
-            out[nx - 1] = acc - 4.0 * row[nx - 1];
+            double acc = detail::round_barrier(zero + up[nx - 1]);
+            acc = detail::round_barrier(acc + dn[nx - 1]);
+            acc = detail::round_barrier(acc + row[nx - 2]);
+            acc = detail::round_barrier(acc + row[0]);
+            const double four_c = detail::round_barrier(4.0 * row[nx - 1]);
+            out[nx - 1] = detail::round_barrier(acc - four_c);
         }
         (void)x;
     }
@@ -3972,7 +4111,7 @@ static inline void grid_stencil_row_major_2d_periodic(const double *src, double 
 inline rgsafemath_binary128_t binary128_add(rgsafemath_binary128_t a, rgsafemath_binary128_t b) {
     rgsafemath_binary128_t out{};
     if (rgsafemath_binary128_add(&a, &b, &out) != RGSAFEMATH_OK) {
-        throw std::invalid_argument("rgsafemath::binary128_add");
+        rgsafemath::detail::fail_invalid("rgsafemath::binary128_add");
     }
     return out;
 }
@@ -3980,7 +4119,7 @@ inline rgsafemath_binary128_t binary128_add(rgsafemath_binary128_t a, rgsafemath
 inline rgsafemath_binary128_t binary128_mul(rgsafemath_binary128_t a, rgsafemath_binary128_t b) {
     rgsafemath_binary128_t out{};
     if (rgsafemath_binary128_mul(&a, &b, &out) != RGSAFEMATH_OK) {
-        throw std::invalid_argument("rgsafemath::binary128_mul");
+        rgsafemath::detail::fail_invalid("rgsafemath::binary128_mul");
     }
     return out;
 }
@@ -3989,7 +4128,7 @@ inline rgsafemath_binary128_t binary128_fma(
     rgsafemath_binary128_t a, rgsafemath_binary128_t b, rgsafemath_binary128_t c) {
     rgsafemath_binary128_t out{};
     if (rgsafemath_binary128_fma(&a, &b, &c, &out) != RGSAFEMATH_OK) {
-        throw std::invalid_argument("rgsafemath::binary128_fma");
+        rgsafemath::detail::fail_invalid("rgsafemath::binary128_fma");
     }
     return out;
 }
@@ -3997,7 +4136,7 @@ inline rgsafemath_binary128_t binary128_fma(
 inline rgsafemath_binary128_t binary128_parse(const char *text) {
     rgsafemath_binary128_t out{};
     if (rgsafemath_binary128_parse(text, &out) != RGSAFEMATH_OK) {
-        throw std::invalid_argument("rgsafemath::binary128_parse");
+        rgsafemath::detail::fail_invalid("rgsafemath::binary128_parse");
     }
     return out;
 }
@@ -4014,7 +4153,7 @@ inline void binary128_gemm(
     std::size_t k,
     rgsafemath_binary128_opts_t opts = {}) {
     if (rgsafemath_binary128_gemm(a, b, c, m, n, k, &opts) != RGSAFEMATH_OK) {
-        throw std::invalid_argument("rgsafemath::binary128_gemm");
+        rgsafemath::detail::fail_invalid("rgsafemath::binary128_gemm");
     }
 }
 
@@ -4025,13 +4164,13 @@ inline void binary128_add_slice(
     std::span<rgsafemath_binary128_t> out,
     rgsafemath_binary128_opts_t opts = {}) {
     if (a.size() != b.size() || a.size() != out.size()) {
-        throw std::invalid_argument("rgsafemath::binary128_add_slice");
+        rgsafemath::detail::fail_invalid("rgsafemath::binary128_add_slice");
     }
     const auto *ap = a.empty() ? nullptr : a.data();
     const auto *bp = b.empty() ? nullptr : b.data();
     auto *op = out.empty() ? nullptr : out.data();
     if (rgsafemath_binary128_add_slice(ap, bp, op, a.size(), &opts) != RGSAFEMATH_OK) {
-        throw std::invalid_argument("rgsafemath::binary128_add_slice");
+        rgsafemath::detail::fail_invalid("rgsafemath::binary128_add_slice");
     }
 }
 #endif
@@ -4063,5 +4202,8 @@ inline binary128_float_t binary128_to_float128(rgsafemath_binary128_t value) {
 #endif
 
 } // namespace rgsafemath
+
+#undef RGSAFEMATH_BARRIER_XMM
+#undef RGSAFEMATH_BARRIER_ZMM
 
 #endif // RGSAFEMATH_HPP

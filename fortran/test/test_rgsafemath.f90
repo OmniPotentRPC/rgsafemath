@@ -111,6 +111,9 @@ program test_rgsafemath
   if (abs(atan2_certified(1.0_wp, 1.0_wp) - atan2(1.0_wp, 1.0_wp)) > 1.0e-15_wp) then
     error stop "atan2_certified failed"
   end if
+  if (abs(atan2_certified(1.0_wp, -1.0_wp) - atan2(1.0_wp, -1.0_wp)) > 1.0e-15_wp) then
+    error stop "atan2_certified failed past pi / 2"
+  end if
 
   if (abs(one_minus_sum([1.0_wp - 2.0_wp**(-20), 2.0_wp**(-21)]) - 2.0_wp**(-21)) > 0.0_wp) then
     error stop "one_minus_sum failed"

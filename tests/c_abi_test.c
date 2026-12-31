@@ -172,6 +172,10 @@ int main(void) {
     CHECK(fabs(rgsafemath_asin_certified(0.5) - asin(0.5)) < 1e-15);
     CHECK(fabs(rgsafemath_acos_certified(0.5) - acos(0.5)) < 1e-15);
     CHECK(fabs(rgsafemath_atan2_certified(1.0, 1.0) - atan2(1.0, 1.0)) < 1e-15);
+    /* atan2(1, -3) and atan2(-2, 5) to 40 digits, rounded to binary64. */
+    CHECK(rgsafemath_atan2_certified(1.0, -3.0) == 2.8198420991931510);
+    CHECK(rgsafemath_atan2_certified(-2.0, 5.0) == -0.38050637711236490);
+    CHECK(rgsafemath_atan2_certified(0.0, -1.0) == 3.14159265358979323846);
     CHECK(fabs(rgsafemath_half_minus_atan_over_pi(1.0e15) - 1.0 / (3.14159265358979323846 * 1.0e15)) < 1e-29);
 
     /* v0.2.0 AAA/Mobius & Sollya special functions */

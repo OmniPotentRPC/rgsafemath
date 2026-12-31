@@ -70,6 +70,22 @@ static int check_binary128_short_sqrt() {
     return EXIT_SUCCESS;
 }
 
+int check_scalar_atan2() {
+    const double inf = std::numeric_limits<double>::infinity();
+    const std::vector<double> parts = {0.0,  -0.0, 1.0,    -1.0,  0.3, -2.5, 1e-300,
+                                       -1e-300, 1e300, 5e-324, inf, -inf, 7.0, -1e17};
+    for (const double y : parts) {
+        for (const double x : parts) {
+            const double one = rgsafemath::atan2_certified(y, x);
+            double slice = 0.0;
+            rgsafemath::atan2_certified_slice(&y, &x, &slice, 1);
+            CHECK(std::memcmp(&one, &slice, sizeof(one)) == 0);
+            CHECK(std::fabs(one - std::atan2(y, x)) <= 4e-16 * std::fabs(one));
+        }
+    }
+    return EXIT_SUCCESS;
+}
+
 int main() {
     CHECK(rgsafemath::verify_no_fp_contraction());
 
@@ -167,6 +183,9 @@ int main() {
     CHECK(std::fabs(rgsafemath::asin_certified(0.5) - std::asin(0.5)) < 1e-15);
     CHECK(std::fabs(rgsafemath::acos_certified(0.5) - std::acos(0.5)) < 1e-15);
     CHECK(std::fabs(rgsafemath::atan2_certified(1.0, 1.0) - std::atan2(1.0, 1.0)) < 1e-15);
+    if (check_scalar_atan2() != EXIT_SUCCESS) {
+        return EXIT_FAILURE;
+    }
     CHECK(std::fabs(rgsafemath::half_minus_atan_over_pi(1.0e8) - 1.0 / (M_PI * 1.0e8)) < 1e-22);
 
     CHECK(std::fabs(rgsafemath::erfcx_certified(1.0) - 0.42758357615580706) < 1e-15);

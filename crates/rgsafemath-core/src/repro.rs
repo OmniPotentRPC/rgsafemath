@@ -39,10 +39,12 @@
 //! by exponent for numbers of very different sizes (module `deposit`).
 
 mod deposit;
+mod ifma;
 mod vectors;
 mod windows;
 
 use crate::cert::decode_f64;
+use crate::eig_cert::{TRIPLE_BASE, TRIPLE_LIMBS, add_exact_triple, add_f64_triple};
 use crate::environment::in_default;
 use crate::exact::{FULL_BASE, FULL_LIMBS, add_shifted, round_signed, round_words};
 use crate::lanes::packed::{Eight, Job, dispatch, fused};
@@ -52,6 +54,12 @@ use vectors::{Vector, Work, run, run_in_default};
 /// Number of signed radix-\(2^{32}\) limbs covering all finite `binary64` values.
 /// \(67 \times 32 = 2144\) bits \(> 2098\) bits required for \(2^{-1074}\) to \(2^{1024}\).
 pub const REPRO_LIMBS: usize = 67;
+
+/// Canonical wire byte length of a serialized [`ReproAcc`] (`67 * 8 + 4 + 4 + 8 = 552` bytes).
+pub const REPRO_ACC_WIRE_BYTES: usize = REPRO_LIMBS * 8 + 16;
+
+/// Canonical wire byte length of a serialized [`ExactTripleAcc`] (`100 * 8 + 16 = 816` bytes).
+pub const EXACT_TRIPLE_ACC_WIRE_BYTES: usize = TRIPLE_LIMBS * 8 + 16;
 
 /// Minimum exponent of a finite `binary64` significand (subnormal LSB = \(2^{-1074}\)).
 const MIN_EXP: i32 = -1074;
@@ -84,7 +92,7 @@ fn field(x: f64) -> u64 {
 /// Safe to transmit verbatim over MPI (`MPI_BYTE` / custom `MPI_Op`) or merge
 /// across threads with `ReproAcc::merge`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReproAcc {
     /// Signed radix-\(2^{32}\) limbs representing \(\sum_k \mathrm{bins}\[k\] \cdot 2^{32k - 1074}\).
     pub bins: [i64; REPRO_LIMBS],
@@ -374,6 +382,181 @@ impl ReproAcc {
         self.count();
     }
 
+    /// Accumulate the exact triple product `a * b * c` inside the 552-byte superaccumulator
+    /// window (`2^-1074` through `2^1069`).
+    ///
+    /// Bits strictly below `2^-1074` are truncated and products whose MSB reaches or exceeds
+    /// `2^1070` record `+/-inf`, matching [`Self::add_prod`]. Use [`ExactTripleAcc`] or
+    /// [`exact_dot3`] for the full `2^-3222`..`2^3072` triple-product lattice.
+    #[inline]
+    pub fn add_prod3(&mut self, a: f64, b: f64, c: f64) {
+        let [ba, bb, bc] = [a.to_bits(), b.to_bits(), c.to_bits()];
+        let neg = ((ba ^ bb ^ bc) >> 63) != 0;
+        if a.is_nan() || b.is_nan() || c.is_nan() {
+            self.nan_bits = CANONICAL_NAN_BITS;
+            self.flags |= FLAG_HAS_NAN;
+            return;
+        }
+        let any_zero = (ba << 1) == 0 || (bb << 1) == 0 || (bc << 1) == 0;
+        let any_inf = a.is_infinite() || b.is_infinite() || c.is_infinite();
+        if any_inf {
+            if any_zero {
+                self.nan_bits = CANONICAL_NAN_BITS;
+                self.flags |= FLAG_HAS_NAN;
+            } else if neg {
+                self.flags |= FLAG_HAS_NEG_INF;
+            } else {
+                self.flags |= FLAG_HAS_POS_INF;
+            }
+            return;
+        }
+        if any_zero {
+            self.flags |= if neg {
+                FLAG_HAS_NEG_ZERO
+            } else {
+                FLAG_HAS_POS_ZERO_OR_NONZERO
+            };
+            return;
+        }
+        self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
+        let (_, ma, ea) = decode_f64(a);
+        let (_, mb, eb) = decode_f64(b);
+        let (_, mc, ec) = decode_f64(c);
+        let ab = u128::from(ma) * u128::from(mb);
+        let p0 = u128::from(ab as u64) * u128::from(mc);
+        let p1 = u128::from((ab >> 64) as u64) * u128::from(mc) + (p0 >> 64);
+        let mut words = [p0 as u64, p1 as u64, (p1 >> 64) as u64];
+        let bit = ea + eb + ec - MIN_EXP;
+        if bit < 0 {
+            let shr = (-bit) as u32;
+            if shr >= 192 {
+                return;
+            }
+            let word_shift = (shr / 64) as usize;
+            let bit_shift = shr % 64;
+            let mut shifted = [0_u64; 3];
+            for dst in 0..(3 - word_shift) {
+                let lo = words[dst + word_shift] >> bit_shift;
+                let hi = if bit_shift != 0 && dst + word_shift + 1 < 3 {
+                    words[dst + word_shift + 1] << (64 - bit_shift)
+                } else {
+                    0
+                };
+                shifted[dst] = lo | hi;
+            }
+            words = shifted;
+        }
+        let bit_len = if words[2] != 0 {
+            192 - words[2].leading_zeros()
+        } else if words[1] != 0 {
+            128 - words[1].leading_zeros()
+        } else if words[0] != 0 {
+            64 - words[0].leading_zeros()
+        } else {
+            return;
+        };
+        let start_bit = bit.max(0) as u32;
+        if start_bit + bit_len > 32 * REPRO_LIMBS as u32 {
+            self.flags |= if neg {
+                FLAG_HAS_NEG_INF
+            } else {
+                FLAG_HAS_POS_INF
+            };
+            return;
+        }
+        let limb = (start_bit / 32) as usize;
+        let left = start_bit % 32;
+        let mut carry = 0_u64;
+        let mut idx = limb;
+        for &w in &words {
+            let d0 = ((w & 0xffff_ffff) << left) | carry;
+            let lo32 = (d0 & 0xffff_ffff) as i64;
+            if lo32 != 0 && idx < REPRO_LIMBS {
+                self.bins[idx] += if neg { -lo32 } else { lo32 };
+            }
+            carry = d0 >> 32;
+            idx += 1;
+            let d1 = ((w >> 32) << left) | carry;
+            let hi32 = (d1 & 0xffff_ffff) as i64;
+            if hi32 != 0 && idx < REPRO_LIMBS {
+                self.bins[idx] += if neg { -hi32 } else { hi32 };
+            }
+            carry = d1 >> 32;
+            idx += 1;
+        }
+        if carry != 0 && idx < REPRO_LIMBS {
+            let c = carry as i64;
+            self.bins[idx] += if neg { -c } else { c };
+        }
+        self.count();
+    }
+
+    /// Serialize this superaccumulator to its canonical 552-byte little-endian representation.
+    ///
+    /// Normalizes pending carries and canonicalizes NaN payloads first so any two mathematically
+    /// equal accumulators emit identical bytes regardless of input ordering or thread schedule.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; REPRO_ACC_WIRE_BYTES] {
+        let mut norm = *self;
+        norm.normalize();
+        let mut out = [0_u8; REPRO_ACC_WIRE_BYTES];
+        for (i, &limb) in norm.bins.iter().enumerate() {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
+        }
+        let base = REPRO_LIMBS * 8;
+        out[base..base + 4].copy_from_slice(&0_u32.to_le_bytes());
+        out[base + 4..base + 8].copy_from_slice(&norm.flags.to_le_bytes());
+        let nan_bits = if (norm.flags & FLAG_HAS_NAN) != 0 {
+            CANONICAL_NAN_BITS
+        } else {
+            0
+        };
+        out[base + 8..base + 16].copy_from_slice(&nan_bits.to_le_bytes());
+        out
+    }
+
+    /// Deserialize a canonical 552-byte little-endian [`ReproAcc`] produced by [`Self::to_bytes`].
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8; REPRO_ACC_WIRE_BYTES]) -> Self {
+        let mut bins = [0_i64; REPRO_LIMBS];
+        for (i, slot) in bins.iter_mut().enumerate() {
+            let mut b = [0_u8; 8];
+            b.copy_from_slice(&bytes[i * 8..(i + 1) * 8]);
+            *slot = i64::from_le_bytes(b);
+        }
+        let base = REPRO_LIMBS * 8;
+        let mut u4 = [0_u8; 4];
+        u4.copy_from_slice(&bytes[base..base + 4]);
+        let pending = u32::from_le_bytes(u4);
+        u4.copy_from_slice(&bytes[base + 4..base + 8]);
+        let flags = u32::from_le_bytes(u4);
+        let mut u8b = [0_u8; 8];
+        u8b.copy_from_slice(&bytes[base + 8..base + 16]);
+        let nan_bits = if (flags & FLAG_HAS_NAN) != 0 {
+            CANONICAL_NAN_BITS
+        } else {
+            let _ = u64::from_le_bytes(u8b);
+            0
+        };
+        let mut acc = Self {
+            bins,
+            pending,
+            flags,
+            nan_bits,
+        };
+        if acc.pending != 0 {
+            acc.normalize();
+        }
+        acc
+    }
+
+    /// Deserialize a [`ReproAcc`] from a byte slice, returning `None` if `bytes.len() != 552`.
+    #[must_use]
+    pub fn from_bytes_slice(bytes: &[u8]) -> Option<Self> {
+        let arr: &[u8; REPRO_ACC_WIRE_BYTES] = bytes.try_into().ok()?;
+        Some(Self::from_bytes(arr))
+    }
+
     /// Propagate signed carries across all 67 limbs so every limb lies in `[0, 2^32)`
     /// (except the top limb which carries the overall sign).
     pub fn normalize(&mut self) {
@@ -653,10 +836,242 @@ pub fn repro_dot(x: &[f64], y: &[f64]) -> f64 {
     let (x, y) = (&x[..n], &y[..n]);
     // Without a fused multiply-add of the CPU, integers are faster.
     let dot = if fused() { run(Dot(x, y)) } else { None };
-    match dot {
+    match dot.or_else(|| ifma::dot(x, y)) {
         Some(dot) => dot,
         None => in_default(|| accumulated_dot(x, y)),
     }
+}
+
+/// Full-range, `no_std`, `#[repr(C)]` exact 3-factor superaccumulator (`816` bytes).
+///
+/// Represents exact sums of finite `binary64` values, products, and triple products `a * b * c`
+/// across the entire `2^-3222 .. 2^3072` lattice (`100` two's-complement `u64` words) with zero
+/// truncation and zero overflow. Supports strictly associative and commutative [`Self::merge`]
+/// and canonical little-endian byte serialization for Rayon and MPI reductions.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExactTripleAcc {
+    /// Signed two's-complement 6400-bit integer in units of `2^-3222`.
+    pub words: [u64; TRIPLE_LIMBS],
+    /// Bitmask of IEEE 754 special values observed (`NaN`, `+/-Inf`, `-0.0`).
+    pub flags: u32,
+    /// Zero-padded alignment field reserved for wire compatibility.
+    pub reserved: u32,
+    /// Canonical quiet NaN bit pattern (`0x7ff8_0000_0000_0000`) when `FLAG_HAS_NAN` is set.
+    pub nan_bits: u64,
+}
+
+impl Default for ExactTripleAcc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExactTripleAcc {
+    /// Create a zero-initialized full-range 3-factor exact accumulator.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            words: [0_u64; TRIPLE_LIMBS],
+            flags: 0,
+            reserved: 0,
+            nan_bits: 0,
+        }
+    }
+
+    /// Accumulate a single `binary64` value exactly.
+    #[inline]
+    pub fn add(&mut self, x: f64) {
+        if x.is_nan() {
+            self.nan_bits = CANONICAL_NAN_BITS;
+            self.flags |= FLAG_HAS_NAN;
+            return;
+        }
+        if x.is_infinite() {
+            self.flags |= if x.is_sign_negative() {
+                FLAG_HAS_NEG_INF
+            } else {
+                FLAG_HAS_POS_INF
+            };
+            return;
+        }
+        if x == 0.0 {
+            self.flags |= if x.is_sign_negative() {
+                FLAG_HAS_NEG_ZERO
+            } else {
+                FLAG_HAS_POS_ZERO_OR_NONZERO
+            };
+            return;
+        }
+        self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
+        add_f64_triple(&mut self.words, x);
+    }
+
+    /// Accumulate the exact 2-factor product `a * b`.
+    #[inline]
+    pub fn add_prod(&mut self, a: f64, b: f64) {
+        self.add_prod3(a, b, 1.0);
+    }
+
+    /// Accumulate the exact 3-factor product `a * b * c` across the full IEEE 754 exponent range.
+    #[inline]
+    pub fn add_prod3(&mut self, a: f64, b: f64, c: f64) {
+        let [ba, bb, bc] = [a.to_bits(), b.to_bits(), c.to_bits()];
+        let neg = ((ba ^ bb ^ bc) >> 63) != 0;
+        if a.is_nan() || b.is_nan() || c.is_nan() {
+            self.nan_bits = CANONICAL_NAN_BITS;
+            self.flags |= FLAG_HAS_NAN;
+            return;
+        }
+        let any_zero = (ba << 1) == 0 || (bb << 1) == 0 || (bc << 1) == 0;
+        let any_inf = a.is_infinite() || b.is_infinite() || c.is_infinite();
+        if any_inf {
+            if any_zero {
+                self.nan_bits = CANONICAL_NAN_BITS;
+                self.flags |= FLAG_HAS_NAN;
+            } else if neg {
+                self.flags |= FLAG_HAS_NEG_INF;
+            } else {
+                self.flags |= FLAG_HAS_POS_INF;
+            }
+            return;
+        }
+        if any_zero {
+            self.flags |= if neg {
+                FLAG_HAS_NEG_ZERO
+            } else {
+                FLAG_HAS_POS_ZERO_OR_NONZERO
+            };
+            return;
+        }
+        self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
+        add_exact_triple(&mut self.words, a, b, c);
+    }
+
+    /// Accumulate `sum_i a[i] * b[i] * c[i]` over slices of equal length.
+    ///
+    /// # Panics
+    /// Panics if the three slices do not have equal lengths.
+    #[inline]
+    pub fn add_dot3_slice(&mut self, a: &[f64], b: &[f64], c: &[f64]) {
+        assert_eq!(
+            a.len(),
+            b.len(),
+            "ExactTripleAcc::add_dot3_slice: a/b len mismatch"
+        );
+        assert_eq!(
+            a.len(),
+            c.len(),
+            "ExactTripleAcc::add_dot3_slice: a/c len mismatch"
+        );
+        for ((&x, &y), &z) in a.iter().zip(b.iter()).zip(c.iter()) {
+            self.add_prod3(x, y, z);
+        }
+    }
+
+    /// Associatively and commutatively merge `other` into `self`.
+    #[inline]
+    pub fn merge(&mut self, other: &Self) {
+        self.flags |= other.flags;
+        if (self.flags & FLAG_HAS_NAN) != 0 {
+            self.nan_bits = CANONICAL_NAN_BITS;
+        }
+        let mut carry = 0_u128;
+        for i in 0..TRIPLE_LIMBS {
+            let sum = u128::from(self.words[i]) + u128::from(other.words[i]) + carry;
+            self.words[i] = sum as u64;
+            carry = sum >> 64;
+        }
+    }
+
+    /// Correctly round the exact accumulated value once to nearest-even IEEE 754 `binary64`.
+    #[must_use]
+    pub fn finalize(&self) -> f64 {
+        const BOTH: u32 = FLAG_HAS_POS_INF | FLAG_HAS_NEG_INF;
+        if (self.flags & FLAG_HAS_NAN) != 0 {
+            return f64::from_bits(CANONICAL_NAN_BITS);
+        }
+        match self.flags & BOTH {
+            FLAG_HAS_POS_INF => return f64::INFINITY,
+            FLAG_HAS_NEG_INF => return f64::NEG_INFINITY,
+            BOTH => return f64::from_bits(CANONICAL_NAN_BITS),
+            _ => {}
+        }
+        let sum = round_signed(self.words, TRIPLE_BASE);
+        let all_negative_zeros =
+            self.flags & (FLAG_HAS_NEG_ZERO | FLAG_HAS_POS_ZERO_OR_NONZERO) == FLAG_HAS_NEG_ZERO;
+        if sum.to_bits() == 0 && all_negative_zeros {
+            return -0.0;
+        }
+        sum
+    }
+
+    /// Serialize this accumulator to its canonical 816-byte little-endian representation.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; EXACT_TRIPLE_ACC_WIRE_BYTES] {
+        let mut out = [0_u8; EXACT_TRIPLE_ACC_WIRE_BYTES];
+        for (i, &w) in self.words.iter().enumerate() {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+        }
+        let base = TRIPLE_LIMBS * 8;
+        out[base..base + 4].copy_from_slice(&self.flags.to_le_bytes());
+        out[base + 4..base + 8].copy_from_slice(&0_u32.to_le_bytes());
+        let nan_bits = if (self.flags & FLAG_HAS_NAN) != 0 {
+            CANONICAL_NAN_BITS
+        } else {
+            0
+        };
+        out[base + 8..base + 16].copy_from_slice(&nan_bits.to_le_bytes());
+        out
+    }
+
+    /// Deserialize a canonical 816-byte little-endian [`ExactTripleAcc`].
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8; EXACT_TRIPLE_ACC_WIRE_BYTES]) -> Self {
+        let mut words = [0_u64; TRIPLE_LIMBS];
+        for (i, slot) in words.iter_mut().enumerate() {
+            let mut b = [0_u8; 8];
+            b.copy_from_slice(&bytes[i * 8..(i + 1) * 8]);
+            *slot = u64::from_le_bytes(b);
+        }
+        let base = TRIPLE_LIMBS * 8;
+        let mut u4 = [0_u8; 4];
+        u4.copy_from_slice(&bytes[base..base + 4]);
+        let flags = u32::from_le_bytes(u4);
+        let nan_bits = if (flags & FLAG_HAS_NAN) != 0 {
+            CANONICAL_NAN_BITS
+        } else {
+            0
+        };
+        Self {
+            words,
+            flags,
+            reserved: 0,
+            nan_bits,
+        }
+    }
+
+    /// Deserialize an [`ExactTripleAcc`] from a byte slice, returning `None` if `bytes.len() != 816`.
+    #[must_use]
+    pub fn from_bytes_slice(bytes: &[u8]) -> Option<Self> {
+        let arr: &[u8; EXACT_TRIPLE_ACC_WIRE_BYTES] = bytes.try_into().ok()?;
+        Some(Self::from_bytes(arr))
+    }
+}
+
+/// Rank-invariant, single-rounded exact 3-factor dot product `sum_i a[i] * b[i] * c[i]`.
+///
+/// Exact across the entire finite IEEE 754 `binary64` exponent range including extreme overflow
+/// cancellation (`f64::MAX^3 - f64::MAX^3`) and subnormal triple products (`2^-3222`).
+///
+/// # Panics
+/// Panics if `a.len() != b.len()` or `a.len() != c.len()`.
+#[must_use]
+pub fn exact_dot3(a: &[f64], b: &[f64], c: &[f64]) -> f64 {
+    let mut acc = ExactTripleAcc::new();
+    acc.add_dot3_slice(a, b, c);
+    acc.finalize()
 }
 
 /// The exact sum of the products `x[i] * y[i]`. The second part has those products that the
@@ -700,6 +1115,26 @@ fn accumulated_dot(x: &[f64], y: &[f64]) -> f64 {
         );
     }
     round_signed(*sum, FULL_BASE)
+}
+
+/// One [`repro_dot`] per row. `x` and `y` are C-contiguous `rows × width`.
+///
+/// An empty width writes zeros. Each row is the scalar kernel, so the bits match.
+pub fn repro_dot_rows(x: &[f64], y: &[f64], width: usize, out: &mut [f64]) {
+    assert_eq!(x.len(), y.len(), "repro_dot_rows: slice lengths differ");
+    if width == 0 {
+        out.fill(0.0);
+        return;
+    }
+    assert_eq!(
+        x.len(),
+        out.len() * width,
+        "repro_dot_rows: length mismatch"
+    );
+    let rows = x.chunks_exact(width).zip(y.chunks_exact(width));
+    for (slot, (x, y)) in out.iter_mut().zip(rows) {
+        *slot = repro_dot(x, y);
+    }
 }
 
 #[cfg(test)]
@@ -1095,6 +1530,22 @@ mod tests {
             decided.iter().flatten().all(|&count| count > 300),
             "{decided:?}"
         );
+    }
+
+    #[test]
+    fn repro_dot_rows_matches_repro_dot() {
+        let x = [1e16, 1.0, -1e16, f64::MAX, f64::MAX];
+        let y = [1.0, 1.0, 1.0, 2.0, -2.0];
+        let mut one = [0.0];
+        repro_dot_rows(&x[..3], &y[..3], 3, &mut one);
+        assert_eq!(one[0].to_bits(), repro_dot(&x[..3], &y[..3]).to_bits());
+        assert_eq!(one[0], 1.0);
+        repro_dot_rows(&x[3..], &y[3..], 2, &mut one);
+        assert_eq!(one[0].to_bits(), repro_dot(&x[3..], &y[3..]).to_bits());
+        assert_eq!(one[0], 0.0);
+        let mut empty = [1.0, 1.0];
+        repro_dot_rows(&[], &[], 0, &mut empty);
+        assert_eq!(empty, [0.0, 0.0]);
     }
 
     #[test]
@@ -1540,5 +1991,190 @@ mod tests {
         assert_eq!(repro_sum(&hybrid).to_bits(), ref_hybrid.to_bits());
         hybrid.reverse();
         assert_eq!(repro_sum(&hybrid).to_bits(), ref_hybrid.to_bits());
+    }
+
+    #[test]
+    fn repro_acc_add_prod3_and_canonical_wire_bytes() {
+        // Intermediate product a*b = 2^1400 overflows binary64, rescued by c = 2^-1000 -> exact 2^400.
+        let p700 = f64::from_bits((1023 + 700) << 52);
+        let pm1000 = f64::from_bits((1023 - 1000) << 52);
+        let p400 = f64::from_bits((1023 + 400) << 52);
+        assert!(p700 * p700 == f64::INFINITY);
+        let mut acc1 = ReproAcc::new();
+        acc1.add_prod3(p700, p700, pm1000);
+        acc1.add_prod3(p400, -1.0, 1.0);
+        acc1.add_prod3(2.5, 4.0, 0.5);
+        assert_eq!(acc1.finalize().to_bits(), 5.0_f64.to_bits());
+
+        // Decimal literals whose exact binary64 product differs from 1e100 must agree bit-for-bit
+        // with ExactTripleAcc.
+        let mut dec_repro = ReproAcc::new();
+        dec_repro.add_prod3(1e200, 1e200, 1e-300);
+        dec_repro.add_prod3(1e100, -1.0, 1.0);
+        let mut dec_exact = ExactTripleAcc::new();
+        dec_exact.add_prod3(1e200, 1e200, 1e-300);
+        dec_exact.add_prod3(1e100, -1.0, 1.0);
+        assert_eq!(
+            dec_repro.finalize().to_bits(),
+            dec_exact.finalize().to_bits()
+        );
+
+        // Reverse order must serialize to identical canonical 552 bytes.
+        let mut acc2 = ReproAcc::new();
+        acc2.add_prod3(2.5, 4.0, 0.5);
+        acc2.add_prod3(p400, -1.0, 1.0);
+        acc2.add_prod3(p700, p700, pm1000);
+        let b1 = acc1.to_bytes();
+        let b2 = acc2.to_bytes();
+        assert_eq!(b1, b2);
+        let decoded = ReproAcc::from_bytes(&b1);
+        assert_eq!(decoded.finalize().to_bits(), 5.0_f64.to_bits());
+        assert_eq!(ReproAcc::from_bytes_slice(&b1), Some(decoded));
+        assert_eq!(ReproAcc::from_bytes_slice(&b1[..16]), None);
+
+        // Special values: 0 * inf -> canonical NaN; distinct NaN payloads serialize identically.
+        let mut n1 = ReproAcc::new();
+        n1.add_prod3(0.0, f64::INFINITY, 1.0);
+        let mut n2 = ReproAcc::new();
+        n2.add(f64::from_bits(0x7ff8_0000_0000_0077));
+        assert_eq!(n1.to_bytes(), n2.to_bytes());
+        assert_eq!(n1.finalize().to_bits(), CANONICAL_NAN_BITS);
+
+        // Signed zeros preserved.
+        let mut nz = ReproAcc::new();
+        nz.add_prod3(-0.0, 2.0, 3.0);
+        assert_eq!(nz.finalize().to_bits(), (-0.0_f64).to_bits());
+    }
+
+    #[test]
+    fn exact_triple_acc_and_exact_dot3_full_range_and_merge() {
+        // Extreme overflow cancellation: f64::MAX^3 - f64::MAX^3 + 7.25 == 7.25.
+        let a = [f64::MAX, 1.0, -f64::MAX, 0.5];
+        let b = [f64::MAX, 7.0, f64::MAX, 0.5];
+        let c = [f64::MAX, 1.0, f64::MAX, 1.0];
+        assert_eq!(exact_dot3(&a, &b, &c).to_bits(), 7.25_f64.to_bits());
+
+        // Extreme subnormal triple product: 2^-1074 * 2^-1074 * 2^-1074 = 2^-3222.
+        let tiny = f64::from_bits(1);
+        let mut sub_acc = ExactTripleAcc::new();
+        sub_acc.add_prod3(tiny, tiny, tiny);
+        sub_acc.add_prod3(-tiny, tiny, tiny);
+        sub_acc.add(1.5);
+        assert_eq!(sub_acc.finalize().to_bits(), 1.5_f64.to_bits());
+
+        // Parallel split + merge + canonical 816-byte wire roundtrip.
+        let mut xs = alloc::vec::Vec::with_capacity(256);
+        let mut ys = alloc::vec::Vec::with_capacity(256);
+        let mut zs = alloc::vec::Vec::with_capacity(256);
+        for i in 0..256usize {
+            let k = (i % 8) as i32;
+            match k {
+                0 => {
+                    xs.push(f64::MAX);
+                    ys.push(f64::MAX);
+                    zs.push(f64::MAX);
+                }
+                1 => {
+                    xs.push(-f64::MAX);
+                    ys.push(f64::MAX);
+                    zs.push(f64::MAX);
+                }
+                2 => {
+                    xs.push(1e100);
+                    ys.push(1e-100);
+                    zs.push((i as f64) + 1.0);
+                }
+                3 => {
+                    xs.push(-1e100);
+                    ys.push(1e-100);
+                    zs.push((i as f64) + 1.0);
+                }
+                _ => {
+                    xs.push(crate::siam::ldexp_f64(1.0 + (i as f64) * 0.01, k - 4));
+                    ys.push(crate::siam::ldexp_f64(0.5 - (i as f64) * 0.002, 2 - k));
+                    zs.push(if i % 2 == 0 { 1.25 } else { -0.75 });
+                }
+            }
+        }
+        let whole = exact_dot3(&xs, &ys, &zs);
+
+        let mut left = ExactTripleAcc::new();
+        left.add_dot3_slice(&xs[..97], &ys[..97], &zs[..97]);
+        let mut right = ExactTripleAcc::new();
+        right.add_dot3_slice(&xs[97..], &ys[97..], &zs[97..]);
+
+        let mut lr = left;
+        lr.merge(&right);
+        let mut rl = right;
+        rl.merge(&left);
+        assert_eq!(lr.to_bytes(), rl.to_bytes());
+        assert_eq!(lr.finalize().to_bits(), whole.to_bits());
+        let decoded = ExactTripleAcc::from_bytes(&lr.to_bytes());
+        assert_eq!(decoded.finalize().to_bits(), whole.to_bits());
+        assert_eq!(
+            ExactTripleAcc::from_bytes_slice(&lr.to_bytes()),
+            Some(decoded)
+        );
+        assert_eq!(ExactTripleAcc::from_bytes_slice(&[0_u8; 32]), None);
+
+        // Specials & signed zero.
+        let mut s = ExactTripleAcc::new();
+        s.add_prod3(-0.0, 1.0, 1.0);
+        assert_eq!(s.finalize().to_bits(), (-0.0_f64).to_bits());
+        assert!(exact_dot3(&[0.0], &[f64::INFINITY], &[1.0]).is_nan());
+        assert_eq!(exact_dot3(&[], &[], &[]).to_bits(), 0);
+    }
+
+    #[test]
+    fn ifma_repro_dot_matches_accumulated_dot_bit_for_bit() {
+        let mut bits = Bits(91);
+        for n in [8usize, 9, 15, 16, 17, 63, 64, 65, 2048, 2056, 4096] {
+            for span in [0usize, 1, 20, 51, 52] {
+                let mut x = alloc::vec::Vec::with_capacity(n);
+                let mut y = alloc::vec::Vec::with_capacity(n);
+                for i in 0..n {
+                    let ea = 1023 + (bits.next() % (span as u64 / 2 + 1));
+                    let eb = 1023 + (bits.next() % (span as u64 - span as u64 / 2 + 1));
+                    let sa = (bits.next() & 1) << 63;
+                    let sb = (bits.next() & 1) << 63;
+                    let fa = bits.next() & ((1_u64 << 52) - 1);
+                    let fb = bits.next() & ((1_u64 << 52) - 1);
+                    if i % 13 == 0 {
+                        x.push(f64::from_bits(sa));
+                        y.push(f64::from_bits(sb | (eb << 52) | fb));
+                    } else {
+                        x.push(f64::from_bits(sa | (ea << 52) | fa));
+                        y.push(f64::from_bits(sb | (eb << 52) | fb));
+                    }
+                }
+                let want = accumulated_dot(&x, &y);
+                assert_eq!(repro_dot(&x, &y).to_bits(), want.to_bits());
+                if let Some(got) = ifma::dot(&x, &y) {
+                    assert_eq!(got.to_bits(), want.to_bits(), "n={n}, span={span}");
+                }
+            }
+        }
+
+        // Exact overflow cancellation with max-range normals inside a 51-bit band.
+        let mut ox = alloc::vec![f64::MAX; 32];
+        let mut oy = alloc::vec![f64::MAX; 32];
+        for i in (1..32).step_by(2) {
+            oy[i] = -f64::MAX;
+        }
+        ox[0] = f64::MAX.next_down();
+        let want_ov = accumulated_dot(&ox, &oy);
+        assert_eq!(repro_dot(&ox, &oy).to_bits(), want_ov.to_bits());
+        if let Some(got) = ifma::dot(&ox, &oy) {
+            assert_eq!(got.to_bits(), want_ov.to_bits());
+        }
+
+        // Negative underflow to -0.0 must match accumulated_dot bit-for-bit.
+        let ux = [-f64::MIN_POSITIVE; 16];
+        let uy = [f64::MIN_POSITIVE; 16];
+        let want_un = accumulated_dot(&ux, &uy);
+        assert_eq!(repro_dot(&ux, &uy).to_bits(), want_un.to_bits());
+        if let Some(got) = ifma::dot(&ux, &uy) {
+            assert_eq!(got.to_bits(), want_un.to_bits());
+        }
     }
 }

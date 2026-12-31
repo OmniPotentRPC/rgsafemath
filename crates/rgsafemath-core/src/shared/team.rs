@@ -10,7 +10,6 @@
 use super::Line;
 use super::place::{Place, Seat, Work, update};
 use super::sync::{AtomicPtr, AtomicUsize, Condvar, Mutex, Ordering};
-use crate::environment::in_default;
 use core::cell::Cell;
 use core::sync::atomic::AtomicU32;
 use std::panic::resume_unwind;
@@ -138,8 +137,7 @@ impl Call {
         let awake = match PLACES[self.place].sit() {
             Some(seat) => seat.help(|work| {
                 self.ask(others);
-                // The thread can have the environment of the one that has started the pool.
-                in_default(work);
+                work();
                 stay()
             }),
             None => Some(stay()),
@@ -178,7 +176,7 @@ impl Awake {
                 break;
             };
             let help = seat.help(|work| {
-                in_default(work);
+                work();
                 (last < turn).then(Self::new)
             });
             awake = help.flatten();

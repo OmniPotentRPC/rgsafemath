@@ -106,10 +106,14 @@ int main() {
           __enzyme_fwddiff((void *)objective, enzyme_dup, alpha, 0.75, enzyme_dup, beta, -2.0, enzyme_dup, v, along_v,
                            enzyme_dup, w, along_w, enzyme_const, N),
           along, 8.0);
-    check("forward, alpha",
-          __enzyme_fwddiff((void *)objective, enzyme_dup, alpha, 1.0, enzyme_const, beta, enzyme_const, v, enzyme_const,
-                           w, enzyme_const, N),
-          d_alpha, 1.0);
+    const double fwd_alpha =
+        __enzyme_fwddiff((void *)objective, enzyme_dup, alpha, 1.0, enzyme_const, beta, enzyme_const, v, enzyme_const,
+                         w, enzyme_const, N);
+    check("forward, alpha", fwd_alpha, d_alpha, 1.0);
+    const double fwd_beta =
+        __enzyme_fwddiff((void *)objective, enzyme_const, alpha, enzyme_dup, beta, 1.0, enzyme_const, v, enzyme_const,
+                         w, enzyme_const, N);
+    check("forward, beta", fwd_beta, d_beta, 2.0);
 
     // Enzyme gives a rule the vector itself as the shadow of a constant vector.
     const double v_before[N] = {v[0], v[1], v[2], v[3]};
@@ -135,11 +139,19 @@ int main() {
 
     const long double x = 1.0e6L;
     const long double asymptote = -(1.0L - 1.5L / (x * x)) / (std::sqrt(std::acos(-1.0L)) * x * x);
-    check("reverse, erfcx at 1e6", __enzyme_autodiff((void *)erfcx, enzyme_out, 1.0e6), asymptote, 2.0);
-    check("forward, erfcx at 1e6", __enzyme_fwddiff((void *)erfcx, enzyme_dup, 1.0e6, 1.0), asymptote, 2.0);
+    const double d_erfcx_enzyme_rev = __enzyme_autodiff((void *)erfcx, enzyme_out, 1.0e6);
+    const double d_erfcx_enzyme_fwd = __enzyme_fwddiff((void *)erfcx, enzyme_dup, 1.0e6, 1.0);
+    check("reverse, erfcx at 1e6", d_erfcx_enzyme_rev, asymptote, 2.0);
+    check("forward, erfcx at 1e6", d_erfcx_enzyme_fwd, asymptote, 2.0);
     check("reverse, phi1 at -1e6", __enzyme_autodiff((void *)phi1, enzyme_out, -1.0e6), 1.0L / (x * x), 2.0);
     check("forward, phi1 at -1e6", __enzyme_fwddiff((void *)phi1, enzyme_dup, -1.0e6, 1.0), 1.0L / (x * x), 2.0);
 
     std::printf("%s\n", failures == 0 ? "PASSED" : "FAILED");
+    std::printf(
+        "{\"enzyme_ok\": %s, \"d_alpha_rev\": %.17g, \"d_alpha_fwd\": %.17g, "
+        "\"d_beta_rev\": %.17g, \"d_beta_fwd\": %.17g, "
+        "\"d_erfcx_enzyme_rev\": %.17g, \"d_erfcx_enzyme_fwd\": %.17g}\n",
+        failures == 0 ? "true" : "false", d.alpha, fwd_alpha, d.beta, fwd_beta,
+        d_erfcx_enzyme_rev, d_erfcx_enzyme_fwd);
     return failures == 0 ? 0 : 1;
 }

@@ -45,6 +45,10 @@ impl Number for f64 {
     const NUMPY: NPY_TYPES = NPY_TYPES::NPY_DOUBLE;
 }
 
+impl Number for f32 {
+    const NUMPY: NPY_TYPES = NPY_TYPES::NPY_FLOAT;
+}
+
 impl Number for u16 {
     const NUMPY: NPY_TYPES = NPY_TYPES::NPY_USHORT;
 }
@@ -155,6 +159,19 @@ impl<T> Deref for Numbers<'_, T> {
 /// The real numbers in `value`.
 pub fn reals<'py>(value: &Bound<'py, PyAny>, name: &str) -> PyResult<Numbers<'py, f64>> {
     floats(value, name, f64::NUMPY)
+}
+
+/// The single-precision real numbers in `value`.
+pub fn singles<'py>(value: &Bound<'py, PyAny>, name: &str) -> PyResult<Numbers<'py, f32>> {
+    floats(value, name, f32::NUMPY)
+}
+
+/// Whether `value` is a NumPy array with dtype `float32`.
+pub fn is_f32_array(value: &Bound<'_, PyAny>) -> bool {
+    value
+        .cast::<PyUntypedArray>()
+        .map(|array| array.dtype().num() == NPY_TYPES::NPY_FLOAT as c_int)
+        .unwrap_or(false)
 }
 
 /// The bits of the real numbers in `value` in the format binary16.

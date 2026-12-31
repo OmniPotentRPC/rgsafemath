@@ -93,20 +93,30 @@ def test_threads_can_merge_two_ordered_sums_into_each_other():
 
 
 @pytest.mark.parametrize(
-    "call",
+    ("prepare", "call"),
     [
-        lambda x: sm.dot_k(x, x, k=40),
-        lambda x: sm.exact_sum(np.tile(x, 5)),
-        lambda x: sm.ozaki2_gemm(x.reshape(400, 1000), x.reshape(1000, 400)),
-        lambda x: sm.binary128_sum(np.ones((5 * x.size, 2), np.uint64), accumulate=2),
+        (lambda x: (x,), lambda y: sm.dot_k(y, y, k=40)),
+        (lambda x: (np.tile(x, 25),), sm.exact_sum),
+        (
+            lambda x: (
+                np.tile(x, 2).reshape(800, 1000),
+                np.tile(x, 2).reshape(1000, 800),
+            ),
+            sm.ozaki2_gemm,
+        ),
+        (
+            lambda x: (np.ones((20 * x.size, 2), np.uint64),),
+            lambda y: sm.binary128_sum(y, accumulate=2),
+        ),
     ],
 )
-def test_a_long_computation_lets_other_threads_run(call):
+def test_a_long_computation_lets_other_threads_run(prepare, call):
     x = np.random.default_rng(3).standard_normal(400_000)
+    args = prepare(x)
     done = threading.Event()
 
     def compute():
-        call(x)
+        call(*args)
         done.set()
 
     thread = threading.Thread(target=compute)

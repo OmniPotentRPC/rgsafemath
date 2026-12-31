@@ -1978,3 +1978,589 @@ fma_dispatch! {
     pub fn student_t_quantile_certified(p: f64, nu: f64) -> f64
         => #[inline(never)] student_t_quantile_inline;
 }
+
+// ============================================================================
+// 8. Certified Shannon / Miller-Madow entropy, Pebay covariance, and proper scoring rules
+// ============================================================================
+
+/// `1 / ln(2)` to ~106 bits for exact bit-entropy conversion.
+const INV_LN2_HI: f64 = f64::from_bits(0x3ff7_1547_652b_82fe);
+const INV_LN2_LO: f64 = f64::from_bits(0x3c77_77d0_ffda_0d24);
+/// `ln(2)` to ~106 bits.
+const LN2_DD_HI: f64 = crate::elem::LN2_HI;
+const LN2_DD_LO: f64 = crate::elem::LN2_LO;
+
+/// Rank-invariant certified Shannon entropy in bits (`-sum_{w_i > 0} p_i log2(p_i)`),
+/// optionally with the Miller--Madow finite-sample bias correction `(m - 1) / (2 W ln 2)`.
+///
+/// Uses exact superaccumulation (`ReproAcc`) for the total weight `W` and entropy sum,
+/// double-double `p_i = w_i / W`, and cancellation-free `ln1p` near `p_i -> 1`.
+/// Returns `0.0` for empty slices, zero total weight, or a single active category;
+/// returns `NaN` if any entry is negative, NaN, or infinite.
+#[must_use]
+pub fn entropy_bits_certified(weights: &[f64], miller_madow: bool) -> f64 {
+    use crate::repro::ReproAcc;
+
+    if weights.is_empty() {
+        return 0.0;
+    }
+    let mut total_acc = ReproAcc::new();
+    let mut active = 0usize;
+    for &w in weights {
+        if !(w >= 0.0) || !w.is_finite() {
+            return f64::NAN;
+        }
+        if w > 0.0 {
+            total_acc.add(w);
+            active += 1;
+        }
+    }
+    let w_total = total_acc.finalize();
+    if !(w_total > 0.0) || !w_total.is_finite() {
+        return if w_total == 0.0 { 0.0 } else { f64::NAN };
+    }
+    if active <= 1 {
+        return 0.0;
+    }
+
+    // Refine W = w_hi + w_lo so that w_total - w_i is accurate when one category dominates.
+    let mut rem_acc = ReproAcc::new();
+    rem_acc.add(-w_total);
+    for &w in weights {
+        if w > 0.0 {
+            rem_acc.add(w);
+        }
+    }
+    let w_dd = fast_two_sum(w_total, rem_acc.finalize());
+
+    let mut h_acc = ReproAcc::new();
+    for &w in weights {
+        if w == 0.0 {
+            continue;
+        }
+        let p = dd_div((w, 0.0), w_dd);
+        let ln_p = if w > 0.5 * w_dd.0 {
+            // Compute 1 - p = (W - w) / W without cancellation when p -> 1.
+            let mut other_acc = ReproAcc::new();
+            let mut skipped_self = false;
+            for &wj in weights {
+                if wj > 0.0 {
+                    if !skipped_self && wj.to_bits() == w.to_bits() {
+                        skipped_self = true;
+                        continue;
+                    }
+                    other_acc.add(wj);
+                }
+            }
+            let q = dd_div((other_acc.finalize(), 0.0), w_dd);
+            ln1p_fine((-q.0, -q.1), p)
+        } else {
+            ln_fine(p)
+        };
+        let log2_p = dd_mul(ln_p, (INV_LN2_HI, INV_LN2_LO));
+        let (term_hi, term_lo) = dd_mul((-p.0, -p.1), log2_p);
+        h_acc.add(term_hi);
+        h_acc.add(term_lo);
+    }
+
+    if miller_madow {
+        let denom = dd_mul((2.0 * w_dd.0, 2.0 * w_dd.1), (LN2_DD_HI, LN2_DD_LO));
+        let bias = dd_div(((active - 1) as f64, 0.0), denom);
+        h_acc.add(bias.0);
+        h_acc.add(bias.1);
+    }
+
+    let h = h_acc.finalize();
+    if h < 0.0 { 0.0 } else { h }
+}
+
+/// Pairwise-mergeable Pebay (2008) online mean, variance, and covariance accumulator.
+///
+/// Tracks `count`, means `(mean_x, mean_y)`, centered sums of squares `(m2_x, m2_y)`,
+/// and centered cross-product `c_xy = sum_i (x_i - mean_x)(y_i - mean_y)` with
+/// double-double step updates to suppress catastrophic cancellation on offset series.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PebayCovState {
+    pub count: u64,
+    pub mean_x: f64,
+    pub mean_y: f64,
+    pub m2_x: f64,
+    pub m2_y: f64,
+    pub c_xy: f64,
+}
+
+impl Default for PebayCovState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PebayCovState {
+    /// Create an empty `PebayCovState`.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            count: 0,
+            mean_x: 0.0,
+            mean_y: 0.0,
+            m2_x: 0.0,
+            m2_y: 0.0,
+            c_xy: 0.0,
+        }
+    }
+
+    /// Push one paired observation `(x, y)` using compensated Pebay updates.
+    #[inline]
+    pub fn push(&mut self, x: f64, y: f64) {
+        if self.count == 0 {
+            self.count = 1;
+            self.mean_x = x;
+            self.mean_y = y;
+            self.m2_x = 0.0;
+            self.m2_y = 0.0;
+            self.c_xy = 0.0;
+            return;
+        }
+        let n_prev = self.count as f64;
+        self.count += 1;
+        let n_next = self.count as f64;
+
+        let dx = two_sum(x, -self.mean_x);
+        let dy = two_sum(y, -self.mean_y);
+        let inv_n = quotient(1.0, n_next);
+        let step_x = dd_mul(dx, inv_n);
+        let step_y = dd_mul(dy, inv_n);
+
+        let mean_x_new = dd_add((self.mean_x, 0.0), step_x);
+        let mean_y_new = dd_add((self.mean_y, 0.0), step_y);
+        self.mean_x = mean_x_new.0 + mean_x_new.1;
+        self.mean_y = mean_y_new.0 + mean_y_new.1;
+
+        let weight = quotient(n_prev, n_next);
+        let d_m2_x = dd_mul(dd_mul(dx, dx), weight);
+        let d_m2_y = dd_mul(dd_mul(dy, dy), weight);
+        let d_c_xy = dd_mul(dd_mul(dx, dy), weight);
+
+        self.m2_x += d_m2_x.0 + d_m2_x.1;
+        self.m2_y += d_m2_y.0 + d_m2_y.1;
+        self.c_xy += d_c_xy.0 + d_c_xy.1;
+    }
+
+    /// Merge two disjoint [`PebayCovState`] accumulators via Pebay (2008) exact formulas.
+    #[inline]
+    #[must_use]
+    pub fn merge(a: Self, b: Self) -> Self {
+        if a.count == 0 {
+            return b;
+        }
+        if b.count == 0 {
+            return a;
+        }
+        let count = a.count.saturating_add(b.count);
+        let na = a.count as f64;
+        let nb = b.count as f64;
+        let nn = count as f64;
+        let dx = two_sum(b.mean_x, -a.mean_x);
+        let dy = two_sum(b.mean_y, -a.mean_y);
+
+        let (mean_x_dd, mean_y_dd) = if a.count >= b.count {
+            let f = quotient(nb, nn);
+            (
+                dd_add((a.mean_x, 0.0), dd_mul(dx, f)),
+                dd_add((a.mean_y, 0.0), dd_mul(dy, f)),
+            )
+        } else {
+            let f = quotient(na, nn);
+            (
+                dd_sub((b.mean_x, 0.0), dd_mul(dx, f)),
+                dd_sub((b.mean_y, 0.0), dd_mul(dy, f)),
+            )
+        };
+        let scale = dd_mul(quotient(na, nn), (nb, 0.0));
+        let add_m2_x = dd_mul(dd_mul(dx, dx), scale);
+        let add_m2_y = dd_mul(dd_mul(dy, dy), scale);
+        let add_c_xy = dd_mul(dd_mul(dx, dy), scale);
+
+        let m2_x = (a.m2_x + b.m2_x) + (add_m2_x.0 + add_m2_x.1);
+        let m2_y = (a.m2_y + b.m2_y) + (add_m2_y.0 + add_m2_y.1);
+        let c_xy = (a.c_xy + b.c_xy) + (add_c_xy.0 + add_c_xy.1);
+
+        Self {
+            count,
+            mean_x: mean_x_dd.0 + mean_x_dd.1,
+            mean_y: mean_y_dd.0 + mean_y_dd.1,
+            m2_x,
+            m2_y,
+            c_xy,
+        }
+    }
+
+    /// Population variance of `x` (`m2_x / count`), or `NaN` when empty.
+    #[inline]
+    #[must_use]
+    pub fn var_x_pop(&self) -> f64 {
+        if self.count == 0 {
+            f64::NAN
+        } else {
+            self.m2_x / (self.count as f64)
+        }
+    }
+
+    /// Population variance of `y` (`m2_y / count`), or `NaN` when empty.
+    #[inline]
+    #[must_use]
+    pub fn var_y_pop(&self) -> f64 {
+        if self.count == 0 {
+            f64::NAN
+        } else {
+            self.m2_y / (self.count as f64)
+        }
+    }
+
+    /// Sample variance of `x` (`m2_x / (count - 1)`), or `NaN` when `count < 2`.
+    #[inline]
+    #[must_use]
+    pub fn var_x_sample(&self) -> f64 {
+        if self.count < 2 {
+            f64::NAN
+        } else {
+            self.m2_x / ((self.count - 1) as f64)
+        }
+    }
+
+    /// Sample variance of `y` (`m2_y / (count - 1)`), or `NaN` when `count < 2`.
+    #[inline]
+    #[must_use]
+    pub fn var_y_sample(&self) -> f64 {
+        if self.count < 2 {
+            f64::NAN
+        } else {
+            self.m2_y / ((self.count - 1) as f64)
+        }
+    }
+
+    /// Population covariance (`c_xy / count`), or `NaN` when empty.
+    #[inline]
+    #[must_use]
+    pub fn cov_pop(&self) -> f64 {
+        if self.count == 0 {
+            f64::NAN
+        } else {
+            self.c_xy / (self.count as f64)
+        }
+    }
+
+    /// Sample covariance (`c_xy / (count - 1)`), or `NaN` when `count < 2`.
+    #[inline]
+    #[must_use]
+    pub fn cov_sample(&self) -> f64 {
+        if self.count < 2 {
+            f64::NAN
+        } else {
+            self.c_xy / ((self.count - 1) as f64)
+        }
+    }
+
+    /// Scale-invariant Pearson correlation coefficient `c_xy / sqrt(m2_x * m2_y)` clamped to
+    /// `[-1, 1]`, or `NaN` when `count < 2` or either variance is non-positive or non-finite.
+    #[inline]
+    #[must_use]
+    pub fn pearson_r(&self) -> f64 {
+        use crate::siam::{frexp_exp, ldexp_f64};
+
+        if self.count < 2
+            || !(self.m2_x > 0.0)
+            || !(self.m2_y > 0.0)
+            || !self.m2_x.is_finite()
+            || !self.m2_y.is_finite()
+            || !self.c_xy.is_finite()
+        {
+            return f64::NAN;
+        }
+        // Scale by even powers of two so m2_x * m2_y stays in [0.0625, 4.0) with no overflow or
+        // underflow, then evaluate c_xy / sqrt(m2_x * m2_y) in double-double before rounding once.
+        let hx = frexp_exp(self.m2_x) / 2;
+        let hy = frexp_exp(self.m2_y) / 2;
+        let mx_s = ldexp_f64(self.m2_x, -2 * hx);
+        let my_s = ldexp_f64(self.m2_y, -2 * hy);
+        let num = ldexp_f64(self.c_xy, -(hx + hy));
+        if !num.is_finite() {
+            return if self.c_xy.is_sign_negative() {
+                -1.0
+            } else {
+                1.0
+            };
+        }
+        let prod = crate::eft::two_prod(mx_s, my_s);
+        let denom = crate::special::dd_sqrt(prod);
+        let r = crate::special::dd_div((num, 0.0), denom).0;
+        r.clamp(-1.0, 1.0)
+    }
+}
+
+/// Rank-invariant, cancellation-free two-pass [`PebayCovState`] over paired slices `(x, y)`.
+///
+/// Computes exact `ReproAcc` double-double means before accumulating exact centered squares
+/// and cross-products in `ReproAcc`, eliminating catastrophic cancellation even on large-offset
+/// series (e.g. `1e12 + O(1)`).
+///
+/// # Panics
+/// Panics if `x.len() != y.len()`.
+#[must_use]
+pub fn pebay_cov_stats(x: &[f64], y: &[f64]) -> PebayCovState {
+    use crate::repro::{ReproAcc, repro_sum};
+
+    assert_eq!(x.len(), y.len(), "pebay_cov_stats: slice lengths differ");
+    let n = x.len();
+    if n == 0 {
+        return PebayCovState::new();
+    }
+    let nf = n as f64;
+    let sum_x = repro_sum(x);
+    let sum_y = repro_sum(y);
+    if !sum_x.is_finite() || !sum_y.is_finite() {
+        let mut st = PebayCovState::new();
+        for (&xi, &yi) in x.iter().zip(y.iter()) {
+            st.push(xi, yi);
+        }
+        return st;
+    }
+
+    let mx0 = sum_x / nf;
+    let my0 = sum_y / nf;
+    let mut rem_x = ReproAcc::new();
+    let mut rem_y = ReproAcc::new();
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        let (dx_hi, dx_lo) = two_sum(xi, -mx0);
+        rem_x.add(dx_hi);
+        rem_x.add(dx_lo);
+        let (dy_hi, dy_lo) = two_sum(yi, -my0);
+        rem_y.add(dy_hi);
+        rem_y.add(dy_lo);
+    }
+    let mean_x_dd = fast_two_sum(mx0, rem_x.finalize() / nf);
+    let mean_y_dd = fast_two_sum(my0, rem_y.finalize() / nf);
+
+    let mut m2_x = ReproAcc::new();
+    let mut m2_y = ReproAcc::new();
+    let mut c_xy = ReproAcc::new();
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        let dx = dd_sub((xi, 0.0), mean_x_dd);
+        let dy = dd_sub((yi, 0.0), mean_y_dd);
+        let (xx_hi, xx_lo) = dd_mul(dx, dx);
+        let (yy_hi, yy_lo) = dd_mul(dy, dy);
+        let (xy_hi, xy_lo) = dd_mul(dx, dy);
+        m2_x.add(xx_hi);
+        m2_x.add(xx_lo);
+        m2_y.add(yy_hi);
+        m2_y.add(yy_lo);
+        c_xy.add(xy_hi);
+        c_xy.add(xy_lo);
+    }
+
+    let vx = m2_x.finalize();
+    let vy = m2_y.finalize();
+    PebayCovState {
+        count: n as u64,
+        mean_x: mean_x_dd.0 + mean_x_dd.1,
+        mean_y: mean_y_dd.0 + mean_y_dd.1,
+        m2_x: if vx < 0.0 { 0.0 } else { vx },
+        m2_y: if vy < 0.0 { 0.0 } else { vy },
+        c_xy: c_xy.finalize(),
+    }
+}
+
+/// Certified lag-1 autocorrelation (Pearson correlation between `xs[0..n-1]` and `xs[1..n]`)
+/// computed via cancellation-free [`pebay_cov_stats`].
+///
+/// Returns `NaN` when `xs.len() < 3` or either lagged view has zero variance.
+#[must_use]
+pub fn lag1_autocorr_certified(xs: &[f64]) -> f64 {
+    if xs.len() < 3 {
+        return f64::NAN;
+    }
+    pebay_cov_stats(&xs[..xs.len() - 1], &xs[1..]).pearson_r()
+}
+
+/// Rank-invariant certified Brier score `(1 / n) * sum_i (p_i - y_i)^2`.
+///
+/// Evaluates every residual `(p_i - y_i)` in double-double and accumulates squares in
+/// `ReproAcc`. Returns `NaN` on empty input, mismatched lengths, or non-finite entries.
+#[must_use]
+pub fn brier_score_certified(probs: &[f64], outcomes: &[f64]) -> f64 {
+    use crate::repro::ReproAcc;
+
+    if probs.is_empty() || probs.len() != outcomes.len() {
+        return f64::NAN;
+    }
+    let mut acc = ReproAcc::new();
+    for (&p, &y) in probs.iter().zip(outcomes.iter()) {
+        if !p.is_finite() || !y.is_finite() {
+            return f64::NAN;
+        }
+        let d = two_sum(p, -y);
+        let (sq_hi, sq_lo) = dd_mul(d, d);
+        acc.add(sq_hi);
+        acc.add(sq_lo);
+    }
+    let sum = acc.finalize();
+    if sum < 0.0 {
+        0.0
+    } else {
+        sum / (probs.len() as f64)
+    }
+}
+
+/// Rank-invariant certified binary log-loss (cross-entropy):
+/// `-(1 / n) * sum_i [ y_i * ln(p_i) + (1 - y_i) * ln(1 - p_i) ]`.
+///
+/// Probabilities are clamped to `[eps, 1 - eps]` when `eps > 0` (`eps == 0` disables clamping).
+/// Uses cancellation-free `ln1p_certified(-p)` for `ln(1 - p)` when `p <= 0.5` and skips exact
+/// zero-weight terms so `0 * (-inf)` never becomes `NaN`. Returns `NaN` on empty/mismatched
+/// slices, invalid `eps` outside `[0, 0.5)`, or entries outside `[0, 1]`.
+#[must_use]
+pub fn log_loss_certified(probs: &[f64], outcomes: &[f64], eps: f64) -> f64 {
+    use crate::repro::ReproAcc;
+
+    if probs.is_empty() || probs.len() != outcomes.len() || !(0.0..0.5).contains(&eps) {
+        return f64::NAN;
+    }
+    let mut acc = ReproAcc::new();
+    let one_minus_eps = 1.0 - eps;
+    for (&p_raw, &y) in probs.iter().zip(outcomes.iter()) {
+        if !(0.0..=1.0).contains(&p_raw) || !(0.0..=1.0).contains(&y) {
+            return f64::NAN;
+        }
+        let p = if eps > 0.0 {
+            p_raw.clamp(eps, one_minus_eps)
+        } else {
+            p_raw
+        };
+        if y > 0.0 {
+            if p == 0.0 {
+                return f64::INFINITY;
+            }
+            let ln_p = if p >= 0.5 {
+                let q = two_sum(p, -1.0);
+                ln1p_fine(q, (p, 0.0))
+            } else {
+                ln_fine_of(p)
+            };
+            let (t_hi, t_lo) = dd_mul((-y, 0.0), ln_p);
+            acc.add(t_hi);
+            acc.add(t_lo);
+        }
+        let om_y = 1.0 - y;
+        if om_y > 0.0 {
+            if p == 1.0 {
+                return f64::INFINITY;
+            }
+            let ln_omp = if p <= 0.5 {
+                ln1p_fine((-p, 0.0), two_sum(1.0, -p))
+            } else {
+                ln_fine(two_sum(1.0, -p))
+            };
+            let (t_hi, t_lo) = dd_mul((-om_y, 0.0), ln_omp);
+            acc.add(t_hi);
+            acc.add(t_lo);
+        }
+    }
+    let sum = acc.finalize();
+    if sum < 0.0 {
+        0.0
+    } else {
+        sum / (probs.len() as f64)
+    }
+}
+
+#[cfg(test)]
+mod scimap_stats_tests {
+    use super::*;
+
+    #[test]
+    fn entropy_bits_exact_and_miller_madow() {
+        assert_eq!(entropy_bits_certified(&[], false), 0.0);
+        assert_eq!(entropy_bits_certified(&[0.0, 0.0], false), 0.0);
+        assert_eq!(entropy_bits_certified(&[5.0], true), 0.0);
+        assert!(entropy_bits_certified(&[-1.0, 2.0], false).is_nan());
+        assert!(entropy_bits_certified(&[1.0, f64::INFINITY], false).is_nan());
+
+        // Uniform 8-bin distribution -> exact 3.0 bits.
+        let unif = [10.0; 8];
+        let h = entropy_bits_certified(&unif, false);
+        assert!((h - 3.0).abs() <= 2.0 * f64::EPSILON);
+
+        // Miller-Madow adds (8 - 1) / (2 * 80 * ln 2).
+        let h_mm = entropy_bits_certified(&unif, true);
+        let expected_bias = 7.0 / (160.0 * core::f64::consts::LN_2);
+        assert!((h_mm - (3.0 + expected_bias)).abs() <= 4.0 * f64::EPSILON);
+
+        // Extreme skew p0 = 1 - 1e-12, p1 = 1e-12 without cancellation.
+        let skewed = [1.0, 1e-12];
+        let hs = entropy_bits_certified(&skewed, false);
+        let hs_rev = entropy_bits_certified(&[1e-12, 1.0], false);
+        assert_eq!(hs.to_bits(), hs_rev.to_bits());
+        assert!(hs > 4e-11 && hs < 5e-11);
+    }
+
+    #[test]
+    fn pebay_cov_offset_cancellation_merge_and_lag1() {
+        // Large constant offset 1e12 + small signal where naive E[XY] - E[X]E[Y] collapses.
+        let base = 1e12;
+        let x = [base + 1.0, base + 2.0, base + 3.0, base + 4.0, base + 5.0];
+        let y = [base + 2.0, base + 4.0, base + 6.0, base + 8.0, base + 10.0];
+        let st = pebay_cov_stats(&x, &y);
+        assert_eq!(st.count, 5);
+        assert!((st.var_x_pop() - 2.0).abs() <= 1e-12);
+        assert!((st.var_y_pop() - 8.0).abs() <= 1e-12);
+        assert!((st.cov_pop() - 4.0).abs() <= 1e-12);
+        assert!((st.cov_sample() - 5.0).abs() <= 1e-12);
+        assert!((st.pearson_r() - 1.0).abs() <= 1e-15);
+
+        // Online push + split merge matches two-pass.
+        let mut left = PebayCovState::new();
+        for i in 0..2 {
+            left.push(x[i], y[i]);
+        }
+        let mut right = PebayCovState::new();
+        for i in 2..5 {
+            right.push(x[i], y[i]);
+        }
+        let merged = PebayCovState::merge(left, right);
+        let merged_rev = PebayCovState::merge(right, left);
+        assert!((merged.cov_pop() - 4.0).abs() <= 1e-11);
+        assert!((merged_rev.cov_pop() - 4.0).abs() <= 1e-11);
+        assert!((merged.pearson_r() - 1.0).abs() <= 1e-14);
+
+        // Lag-1 autocorrelation of alternating +/-1 sequence is -1.
+        let alt = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
+        assert!((lag1_autocorr_certified(&alt) + 1.0).abs() <= 1e-15);
+        // Constant sequence -> NaN.
+        assert!(lag1_autocorr_certified(&[3.0, 3.0, 3.0, 3.0]).is_nan());
+        assert!(lag1_autocorr_certified(&[1.0, 2.0]).is_nan());
+    }
+
+    #[test]
+    fn brier_and_log_loss_certified_edge_cases() {
+        let p = [0.2, 0.8, 0.5];
+        let y = [0.0, 1.0, 1.0];
+        let brier = brier_score_certified(&p, &y);
+        assert!((brier - (0.04 + 0.04 + 0.25) / 3.0).abs() <= 4.0 * f64::EPSILON);
+
+        // Permutation invariance for Brier and log-loss.
+        let brier_rev = brier_score_certified(&[0.5, 0.8, 0.2], &[1.0, 1.0, 0.0]);
+        assert_eq!(brier.to_bits(), brier_rev.to_bits());
+
+        // Exact boundary y = 0, p = 0 with eps = 0 must return 0.0 (not NaN from 0 * -inf).
+        assert_eq!(log_loss_certified(&[0.0, 1.0], &[0.0, 1.0], 0.0), 0.0);
+        // Tiny p = 1e-16, y = 0 -> -ln(1 - 1e-16) ~= 1e-16 (naive ln(1 - 1e-16) gives 0.0!).
+        let ll_tiny = log_loss_certified(&[1e-16], &[0.0], 0.0);
+        assert!((ll_tiny - 1e-16).abs() <= 1e-30);
+        // Invalid inputs -> NaN.
+        assert!(log_loss_certified(&[1.5], &[0.0], 1e-15).is_nan());
+        assert!(log_loss_certified(&[0.5], &[0.0], 0.5).is_nan());
+        assert!(brier_score_certified(&[], &[]).is_nan());
+    }
+}

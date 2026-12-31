@@ -5,9 +5,12 @@
 
 #include "../integrations/gpu_ozaki/paired24.hpp"
 #include "../integrations/gpu_ozaki/range24.hpp"
+#include "../integrations/gpu_ozaki/round24.hpp"
 #include "../integrations/gpu_ozaki/triple24.hpp"
 
+#include <algorithm>
 #include <array>
+#include <climits>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -68,6 +71,127 @@ static void compare_pair(const int *c, const q::Integer &expected) {
 }
 
 namespace tab = rgsm::lookup64;
+
+// Compare all exits with the exact integer before scaling. For reduced
+// residues outside the short interval compare the representative modulo P/8.
+static void check_adaptive(const int *c, int shift, q::u64 bits,
+                           unsigned exit_at = 0) {
+  static const auto full =
+      tab::make_plan24<tab::Order::Reordered, tab::Storage::ByResidue>();
+  static const auto reduced = rgsm::range24::make_plan();
+  static const auto view = tab::view(full, full.entries.data());
+  static const auto small = rgsm::range24::view(reduced, reduced.entries.data());
+  const auto a = rgsm::round24::rounded_bits(view, c, shift);
+  const auto b = rgsm::round24::rounded_reduced_bits(small, c, shift);
+  const auto z = rgsm::range24::recover_reduced(reduced, c);
+  require(a.bits == bits, "adaptive full rounding");
+  require(b.bits == q::rounded_bits(z, shift), "adaptive reduced rounding");
+  require(a.lookups == 24 || a.lookups == 40 || a.lookups == 49,
+          "full table count");
+  require(b.lookups == 24 || b.lookups == 40 || b.lookups == 48,
+          "reduced table count");
+  if (exit_at) {
+    require(a.lookups == exit_at && b.lookups == (exit_at == 49 ? 48 : exit_at),
+            "unexpected rounding stage");
+    require(b.bits == bits, "short integer in both ranges");
+  }
+}
+
+// Cover every low-bit pattern around both ends of a binade, including
+// carries, ties with either parity, normal boundaries and overflow.
+static void check_first_interval() {
+  for (int top = 4; top <= 62; ++top) {
+    const auto unit = q::u64{1} << top;
+    const auto reach = std::min(unit, q::u64{1} << 11);
+    for (q::u64 i = 0; i < reach; ++i) {
+      for (q::u64 z : {unit + i, 2 * unit - 1 - i}) {
+        for (int power : {0, -1022 - top, -1023 - top, 1023 - top,
+                          1024 - top, -1075 - top, -1076 - top}) {
+          for (bool negative : {false, true}) {
+            q::u64 bits = 0;
+            const bool ok = rgsm::round24::detail::first_word(
+                z, negative, power, bits);
+            const auto lo = q::rounded_bits({{z - 10, 0, 0}, negative}, power);
+            const auto hi = q::rounded_bits({{z + 10, 0, 0}, negative}, power);
+            require(ok == (lo == hi), "first interval acceptance");
+            require(!ok || bits == lo, "first interval encoding");
+          }
+        }
+      }
+    }
+  }
+}
+
+static void check_input_radius() {
+  namespace rd = rgsm::round24;
+  static const auto p = rgsm::range24::make_plan();
+  const auto plan = rgsm::range24::view(p, p.entries.data());
+  auto inspect = [&](q::Integer z, int shift, q::u128 radius, bool certain) {
+    int c[24];
+    for (int i = 0; i < 24; ++i)
+      c[i] = residue(z, q::moduli[i]);
+    const auto result = rd::certify_reduced_bits(plan, c, shift, radius);
+    require(result.certain == certain, "wrong input certificate");
+    require(result.value.bits == q::rounded_bits(z, shift),
+            "wrong scaled word with input error");
+    require(certain || result.value.lookups == 48,
+            "undecided before integer recovery");
+    return result.value.lookups;
+  };
+  inspect({}, 0, 1, false);
+  inspect({}, INT_MIN, 1, false);
+  inspect({{1, 0, 0}, false}, -1077, 1, true);
+  inspect({{1, 0, 0}, true}, -1077, 1, false);
+  inspect({{1, 0, 0}, true}, -1077, 2, false);
+  for (bool negative : {false, true}) {
+    const q::Integer high{{0, 0, 1ULL << 49}, negative};
+    require(inspect(high, 0, rd::scaled_radius, true) == 24, "first radius");
+    const q::u128 half_spacing = q::u128{1} << 124;
+    inspect(high, 0, half_spacing / 2, true);
+    inspect(high, 0, half_spacing / 2 + 1, false);
+    inspect(high, 0, ~q::u128{0}, false);
+    const q::Integer tie{{0, 1ULL << 60, 1ULL << 49}, negative};
+    inspect(tie, 0, 0, true);
+    inspect(tie, 0, 1, false);
+    const q::Integer next{{1, 1ULL << 60, 1ULL << 49}, negative};
+    inspect(next, 0, 1, false);
+    const q::Integer prev{{~q::u64{0}, (1ULL << 60) - 1, 1ULL << 49}, negative};
+    inspect(prev, 0, 1, true);
+  }
+}
+
+static void check_adaptive_midpoints() {
+  auto trial = [](const q::Integer &z, int shift, unsigned exit_at = 0) {
+    int c[24];
+    for (int i = 0; i < 24; ++i)
+      c[i] = residue(z, q::moduli[i]);
+    check_adaptive(c, shift, q::rounded_bits(z, shift), exit_at);
+  };
+  trial({}, 0, 49);
+  for (bool neg : {false, true}) {
+    trial({{1, 0, 0}, neg}, -1075, 49);
+    trial({{0, 0, 1ULL << 49}, neg}, 0, 24);
+    trial({{0, 0, 1ULL << 12}, neg}, 0, 40);
+    trial({{0, 1ULL << 23, 1ULL << 12}, neg}, 0, 49);
+    for (int e = 53; e <= 178; ++e) {
+      // Both midpoint parities, a carry into the next binade and
+      // the adjacent integers. Test exactly representable powers too.
+      for (q::u64 offset : {0ULL, 1ULL, 3ULL, (1ULL << 53) - 1}) {
+        const auto center =
+            q::multiply((q::u128{1} << 53) + offset, q::u128{1} << (e - 53));
+        for (int delta : {-1, 0, 1}) {
+          const auto a = delta < 0 ? q::subtract(center, {1, 0})
+                                   : q::add(center, delta);
+          const q::Integer z{{q::u64(a.lo), q::u64(a.lo >> 64), q::u64(a.hi)},
+                             neg};
+          for (int shift : {0, 1023 - e, 1024 - e, -1022 - e, -1023 - e,
+                            -1075 - e, -1076 - e, INT_MIN, INT_MAX})
+            trial(z, shift);
+        }
+      }
+    }
+  }
+}
 
 template <tab::Order O, tab::Storage S>
 static void check_layout(const int *c, const q::Integer &expected) {
@@ -148,6 +272,8 @@ static void check(const q::Plan &p, const rgsm::prefix64::Plan &chain,
   for (int i = 0; i < p.count; ++i) sum.append(p, i, c[i]);
   const auto z = sum.recover(p);
   compare_chain(chain, lookup, c.data(), z);
+  if (p.count == 24)
+    check_adaptive(c.data(), 0, q::rounded_bits(z, 0));
   const q::u128 lo = (q::u128(z.word[1]) << 64) | z.word[0];
   const auto hi = z.word[2];
   require(hi < p.half.hi ||
@@ -194,6 +320,8 @@ static void compare_vectors(const char *path) {
     for (int i = 0; i < 3; ++i)
       require(z.word[i] == expected.word[i], "wrong magnitude");
     require(q::rounded_bits(z, shift) == bits, "wrong rounded word");
+    if (n == 24)
+      check_adaptive(residues.data(), shift, bits);
     ++count;
   }
   require(file.eof() && count, "empty or malformed vector file");
@@ -233,6 +361,7 @@ static void check_reduced_cuts(const q::Plan &p) {
       q::Sum sum{};
       for (int i = 0; i < 24; ++i) sum.append(p, i, c[i]);
       const auto target = sum.recover(p);
+      check_adaptive(c.data(), 0, q::rounded_bits(target, 0));
       require(full_z.negative == target.negative, "wrong high digit sign");
       for (int i = 0; i < 3; ++i)
         require(full_z.word[i] == target.word[i], "wrong lifted result");
@@ -309,6 +438,9 @@ int main(int argc, char **argv) {
       check_table_domain<triple::Method::Table65>();
       check_words(p, chain, lookup);
       check_reduced_cuts(p);
+      check_first_interval();
+      check_input_radius();
+      check_adaptive_midpoints();
       // Visit every entry, including the one-sided endpoint at modulus 256.
       c.fill(0);
       for (int r = 0; r < s; ++r) {
@@ -337,6 +469,7 @@ int main(int argc, char **argv) {
   require(q::rounded_bits({{(1ULL << 54) - 1, 0, 0}, false}, 970) == 0x7ff0000000000000ULL,
           "overflow tie");
   std::cout << "Residues, range and rounding checked for all 24 prefixes\n";
-  if (argc == 2) compare_vectors(argv[1]);
+  for (int i = 1; i < argc; ++i)
+    compare_vectors(argv[i]);
   return 0;
 }

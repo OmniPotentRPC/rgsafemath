@@ -272,6 +272,89 @@ pub fn ozaki2_gemm<'py>(
     Ok((product.finish()?, bounds.map(Output::finish).transpose()?))
 }
 
+/// Minimum exact FP8 slice count guaranteeing relative quantization error at most
+/// ``target_rel_tol`` across inner dimension ``k``.
+///
+/// >>> rgsafemath.plan_ozaki_fp8_slices(1e-12, 64)
+/// 10
+#[pyfunction]
+#[pyo3(signature = (target_rel_tol, k, e5m2=false))]
+pub fn plan_ozaki_fp8_slices(target_rel_tol: f64, k: usize, e5m2: bool) -> usize {
+    rgsafemath_core::plan_ozaki_fp8_slices(target_rel_tol, k, e5m2)
+}
+
+/// Product of the matrices ``a`` and ``b`` via adaptive OCP FP8 E4M3-sliced Ozaki summation.
+///
+/// Returns ``(product, bounds)``. ``bounds`` has an upper bound of the error of each element, or
+/// it is None if ``certified`` is False.
+///
+/// >>> product, bounds = rgsafemath.ozaki_fp8_e4m3_gemm([[1.0, 2.0]], [[3.0], [4.0]])
+/// >>> product
+/// array([[11.]])
+#[pyfunction]
+#[pyo3(signature = (a, b, slices=14, certified=true))]
+pub fn ozaki_fp8_e4m3_gemm<'py>(
+    a: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    slices: usize,
+    certified: bool,
+) -> PyResult<(Array<'py>, Option<Array<'py>>)> {
+    let py = a.py();
+    let mode = ozaki_mode(certified);
+    let (a, b) = (reals(a, "a")?, reals(b, "b")?);
+    let sizes @ [m, k, n] = product_sizes(&a, &b)?;
+    let (a, b) = (&a[..], &b[..]);
+    let res = run(py, product_work(slices.max(1) * 4, sizes), || {
+        rgsafemath_core::ozaki_fp8_e4m3_gemm(a, b, m, k, n, slices, mode)
+    });
+    let mut product = Output::new(py, &[m, n])?;
+    product.elements().copy_from_slice(&res.value);
+    let bounds = if let Some(bvec) = res.abs_bound {
+        let mut out_b = Output::new(py, &[m, n])?;
+        out_b.elements().copy_from_slice(&bvec);
+        Some(out_b.finish()?)
+    } else {
+        None
+    };
+    Ok((product.finish()?, bounds))
+}
+
+/// Product of the matrices ``a`` and ``b`` via adaptive IEEE FP8 E5M2-sliced Ozaki summation.
+///
+/// Returns ``(product, bounds)``. ``bounds`` has an upper bound of the error of each element, or
+/// it is None if ``certified`` is False.
+///
+/// >>> product, bounds = rgsafemath.ozaki_fp8_e5m2_gemm([[1.0, 2.0]], [[3.0], [4.0]])
+/// >>> product
+/// array([[11.]])
+#[pyfunction]
+#[pyo3(signature = (a, b, slices=18, certified=true))]
+pub fn ozaki_fp8_e5m2_gemm<'py>(
+    a: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    slices: usize,
+    certified: bool,
+) -> PyResult<(Array<'py>, Option<Array<'py>>)> {
+    let py = a.py();
+    let mode = ozaki_mode(certified);
+    let (a, b) = (reals(a, "a")?, reals(b, "b")?);
+    let sizes @ [m, k, n] = product_sizes(&a, &b)?;
+    let (a, b) = (&a[..], &b[..]);
+    let res = run(py, product_work(slices.max(1) * 4, sizes), || {
+        rgsafemath_core::ozaki_fp8_e5m2_gemm(a, b, m, k, n, slices, mode)
+    });
+    let mut product = Output::new(py, &[m, n])?;
+    product.elements().copy_from_slice(&res.value);
+    let bounds = if let Some(bvec) = res.abs_bound {
+        let mut out_b = Output::new(py, &[m, n])?;
+        out_b.elements().copy_from_slice(&bvec);
+        Some(out_b.finish()?)
+    } else {
+        None
+    };
+    Ok((product.finish()?, bounds))
+}
+
 /// Exact Gram matrix of the columns of ``rows``, whose elements fit in uint16.
 ///
 /// Returns ``(gram, sums)`` as uint64 arrays: ``rows.T @ rows`` on and above the diagonal and

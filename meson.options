@@ -5,3 +5,4 @@ option('with_highway', type: 'feature', value: 'auto', description: 'Build optio
 option('with_par', type: 'boolean', value: true, description: 'Enable rayon thread-pool parallelism inside rgsafemath-capi')
 option('with_mpi', type: 'feature', value: 'auto', description: 'Build the tests with MPI when an MPI C compiler is available')
 option('with_ucx', type: 'feature', value: 'auto', description: 'Build the test with UCX when UCX is installed')
+option('localize_static', type: 'boolean', value: true, description: 'Hide Rust runtime symbols in the Linux static archive')

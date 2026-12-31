@@ -46,12 +46,12 @@ pub(super) fn ranges(n: usize, threads: usize) -> Vec<(usize, usize)> {
 
 /// Split `items` into the row ranges of `rows` records of `width` elements.
 /// Each invocation owns its mutable rows and no other.
-pub(super) fn for_rows(
+pub(super) fn for_rows<T: Send>(
     rows: usize,
     width: usize,
     requested: u32,
-    items: &mut [super::Binary128],
-    body: impl Fn(usize, usize, &mut [super::Binary128]) + Sync,
+    items: &mut [T],
+    body: impl Fn(usize, usize, &mut [T]) + Sync,
 ) {
     let mut rest = items;
     let mut parts = Vec::new();

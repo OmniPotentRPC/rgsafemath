@@ -4,6 +4,25 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-30
+
+### Added
+- Exact reductions add `ExactTripleAcc` (6400-bit 3-factor superaccumulator), canonical wire serialization for `ReproAcc`, and AVX-512 Integer Fused Multiply-Add (IFMA) `repro_dot`.
+- Matrix multiplication adds Open Compute Project (OCP) 8-bit floating-point (`E4M3` and `E5M2`) Ozaki GEMM, `Binary128` Ozaki-II Chinese Remainder Theorem (CRT) GEMM, plus `SVE2` and IFMA hardware capability probes.
+- Matrix solvers add adaptive Ozaki-II Cholesky (`spd_factor_ozaki_adaptive`), certified Schur rank-1 Determinantal Point Process (DPP) greedy maximum a posteriori (MAP) selection (`dpp_greedy_map_certified`), and symmetric matrix exponential and square root (`sym_matrix_exp_certified`, `sym_matrix_sqrt_certified`).
+- Spectral solvers add Compact-WY subset eigenvector refinement (`sym_gev_subset_refine_compact_wy`), clustered subspace bounds, and Generalized Singular Value Decomposition (GSVD) bounds (`gsvd_certified_bounds`).
+- Graph and M-matrix solvers add triplet Grassmann-Taksar-Heyman (GTH) and Friedkin-Johnsen solvers with certified interval enclosures, High-Relative-Accuracy (HRA) graph-Laplacian effective resistance, and certified Weiszfeld geometric medians.
+- Statistics kernels add weighted West-Chan Welford moments, weighted Flyvbjerg-Petersen blocking, Marginal Standard Error Rule (MSER-1) suffix-scatter equilibration, Shannon and Miller-Madow entropy, Pebay covariance, lag-1 autocorrelation, Brier score, and log-loss.
+- Special and geometry kernels add `erf_diff_certified`, degree-based trigonometry, triclinic 3-by-3 cell geometry and rank checks, 13 tight interval elementary maps, and C11 scalar inverse trigonometric exports (`rgsafemath_asin_certified`, `rgsafemath_acos_certified`, `rgsafemath_atan_certified`, `rgsafemath_atan2_certified`).
+- Array and tensor kernels add certified means, row-wise reductions (`sum2_rows`, `dot2_rows`, `repro_dot_rows`, `blue_norm2_rows`), `sigmoid` and `log_sigmoid` slices, non-contiguous DLPack views, PyTorch dimension reductions and nested transforms, Q112 adaptive rounding with deferred updates and 256-bit CUDA panels, and static C/Fortran interface checks (`scripts/check_c_interfaces.py`).
+
+### Changed
+- Vectorized paths tile byte residue products, parallelize `gemv_dot2` across rows, equilibrate eight columns at a time, scan log-sum-exp in vector lanes, accumulate exact half-precision products, and keep exact reference oracles on the stack.
+
+### Fixed
+- The `welford_stats` kernel uses a shifted two-pass `ReproAcc` double-double mean and `m2` accumulator so high-offset series retain full double-double variance accuracy.
+- The `spd_solve_refine` solver checks forward step size so ill-conditioned systems refine beyond Cholesky backward stability. The `dot2_tuned` span overloads support `-fno-exceptions`, and empty `vmap` batches preserve zero-shaped gradients.
+
 ## [0.24.0] - 2026-12-30
 
 ### Added

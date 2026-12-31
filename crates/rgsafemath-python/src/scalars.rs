@@ -6,15 +6,15 @@
 use pyo3::prelude::*;
 use rgsafemath_core::WelfordState;
 
-use crate::arguments::count;
+use crate::arguments::{count, extract_named};
 
 /// Functions of real numbers that have the same name in the library.
 macro_rules! real_functions {
     ($($(#[$doc:meta])* $name:ident($($x:ident),*) -> $result:ty;)*) => {$(
         $(#[$doc])*
         #[pyfunction]
-        pub fn $name($($x: f64),*) -> $result {
-            rgsafemath_core::$name($($x),*)
+        pub fn $name($($x: &Bound<'_, PyAny>),*) -> PyResult<$result> {
+            Ok(rgsafemath_core::$name($(extract_named::<f64>($x, stringify!($x))?),*))
         }
     )*};
 }
@@ -384,8 +384,16 @@ real_functions! {
 /// >>> rgsafemath.exact_fma(0.1, 10.0, -1.0)
 /// 5.551115123125783e-17
 #[pyfunction]
-pub fn exact_fma(a: f64, b: f64, c: f64) -> f64 {
-    rgsafemath_core::exact_fma_ro(a, b, c)
+pub fn exact_fma(
+    a: &Bound<'_, PyAny>,
+    b: &Bound<'_, PyAny>,
+    c: &Bound<'_, PyAny>,
+) -> PyResult<f64> {
+    Ok(rgsafemath_core::exact_fma_ro(
+        extract_named(a, "a")?,
+        extract_named(b, "b")?,
+        extract_named(c, "c")?,
+    ))
 }
 
 /// ``x * 2**exp`` with a single rounding. An overflow gives an infinity.
@@ -393,9 +401,11 @@ pub fn exact_fma(a: f64, b: f64, c: f64) -> f64 {
 /// >>> rgsafemath.ldexp_f64(0.75, 3)
 /// 6.0
 #[pyfunction]
-pub fn ldexp_f64(x: f64, exp: i64) -> f64 {
+pub fn ldexp_f64(x: &Bound<'_, PyAny>, exp: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let x: f64 = extract_named(x, "x")?;
+    let exp: i64 = extract_named(exp, "exp")?;
     // Beyond these limits the result for a finite number is always zero or infinite.
-    rgsafemath_core::ldexp_f64(x, exp.clamp(-5000, 5000) as i32)
+    Ok(rgsafemath_core::ldexp_f64(x, exp.clamp(-5000, 5000) as i32))
 }
 
 /// Merges the statistics of two samples into those of all their values.
@@ -426,4 +436,111 @@ pub fn chan_merge(
     };
     let merged = rgsafemath_core::chan_merge(a, b);
     Ok((merged.count, merged.mean, merged.m2))
+}
+
+/// Merges two weighted Welford states into those of their combined sample.
+///
+/// Each state is given by ``(count, w_sum, w_sum2, mean, m2)``, matching the first five elements
+/// returned by ``weighted_welford_stats``.
+///
+/// >>> rgsafemath.weighted_chan_merge(2, 2.0, 2.0, 1.0, 2.0, 2, 2.0, 2.0, 3.0, 2.0)
+/// (4, 4.0, 4.0, 2.0, 8.0)
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn weighted_chan_merge(
+    a_count: i64,
+    a_w_sum: f64,
+    a_w_sum2: f64,
+    a_mean: f64,
+    a_m2: f64,
+    b_count: i64,
+    b_w_sum: f64,
+    b_w_sum2: f64,
+    b_mean: f64,
+    b_m2: f64,
+) -> PyResult<(u64, f64, f64, f64, f64)> {
+    let a = rgsafemath_core::WeightedWelfordState {
+        count: count(a_count, "a_count")?,
+        w_sum: a_w_sum,
+        w_sum2: a_w_sum2,
+        mean: a_mean,
+        m2: a_m2,
+    };
+    let b = rgsafemath_core::WeightedWelfordState {
+        count: count(b_count, "b_count")?,
+        w_sum: b_w_sum,
+        w_sum2: b_w_sum2,
+        mean: b_mean,
+        m2: b_m2,
+    };
+    let merged = rgsafemath_core::weighted_chan_merge(a, b);
+    Ok((
+        merged.count,
+        merged.w_sum,
+        merged.w_sum2,
+        merged.mean,
+        merged.m2,
+    ))
+}
+
+/// Certified sine of ``deg`` in degrees with exact quadrant and 30-degree reduction.
+///
+/// >>> rgsafemath.sin_deg_certified(30.0)
+/// 0.5
+#[pyfunction]
+pub fn sin_deg_certified(deg: &Bound<'_, PyAny>) -> PyResult<f64> {
+    Ok(rgsafemath_core::sin_deg_certified(extract_named(
+        deg, "deg",
+    )?))
+}
+
+/// Certified cosine of ``deg`` in degrees with exact quadrant and 30-degree reduction.
+///
+/// >>> rgsafemath.cos_deg_certified(120.0)
+/// -0.5
+#[pyfunction]
+pub fn cos_deg_certified(deg: &Bound<'_, PyAny>) -> PyResult<f64> {
+    Ok(rgsafemath_core::cos_deg_certified(extract_named(
+        deg, "deg",
+    )?))
+}
+
+/// Certified ``(sin_deg, cos_deg)`` of ``deg`` in degrees from one exact reduction.
+///
+/// >>> rgsafemath.sincos_deg_certified(90.0)
+/// (1.0, 0.0)
+#[pyfunction]
+pub fn sincos_deg_certified(deg: &Bound<'_, PyAny>) -> PyResult<(f64, f64)> {
+    Ok(rgsafemath_core::sincos_deg_certified(extract_named(
+        deg, "deg",
+    )?))
+}
+
+/// Cancellation-free certified difference ``erf(a) - erf(b)``.
+///
+/// >>> rgsafemath.erf_diff_certified(3.0, 3.0)
+/// 0.0
+#[pyfunction]
+pub fn erf_diff_certified(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<f64> {
+    Ok(rgsafemath_core::erf_diff_certified(
+        extract_named(a, "a")?,
+        extract_named(b, "b")?,
+    ))
+}
+
+/// Certified Ewald Coulomb splitting ``(erf(alpha * r) - erf(beta * r)) / r``.
+///
+/// >>> round(rgsafemath.ewald_split_lambda_certified(1.0, 0.0, 0.0), 6)
+/// 1.128379
+#[pyfunction]
+pub fn ewald_split_lambda_certified(
+    alpha: &Bound<'_, PyAny>,
+    beta: &Bound<'_, PyAny>,
+    r: &Bound<'_, PyAny>,
+) -> PyResult<f64> {
+    Ok(rgsafemath_core::ewald_split_lambda_certified(
+        extract_named(alpha, "alpha")?,
+        extract_named(beta, "beta")?,
+        extract_named(r, "r")?,
+    ))
 }

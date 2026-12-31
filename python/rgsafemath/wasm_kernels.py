@@ -265,6 +265,92 @@ def torch_gemm_exact_residual(left: ArrayLike, right: ArrayLike, target: ArrayLi
     return sm.gemm_exact_residual(_f64(left), _f64(right), _f64(target))
 
 
+def torch_mean2(values: ArrayLike) -> np.ndarray:
+    """Compensated mean. A complex value averages each half."""
+    data = _array(values)
+    if np.iscomplexobj(data):
+        real = sm.mean2(np.asarray(data.real, dtype=np.float64).reshape(-1))
+        imag = sm.mean2(np.asarray(data.imag, dtype=np.float64).reshape(-1))
+        return np.asarray(complex(real, imag), dtype=np.complex128)
+    flat = np.asarray(data, dtype=np.float64).reshape(-1)
+    return np.asarray(sm.mean2(flat), dtype=np.float64)
+
+
+def torch_mean2_by(values: ArrayLike, count: ArrayLike) -> np.ndarray:
+    """``mean2`` with the caller's divisor."""
+    flat = _f64(values).reshape(-1)
+    divisor = float(np.asarray(_array(count), dtype=np.float64).reshape(-1)[0])
+    return np.asarray(sm.mean2_by(flat, divisor), dtype=np.float64)
+
+
+def torch_sum2_dim(values: ArrayLike, dim: int, keepdim: bool) -> np.ndarray:
+    return _reduce_rows(_f64(values), dim, keepdim, sm.sum2)
+
+
+def torch_mean2_dim(values: ArrayLike, dim: int, keepdim: bool) -> np.ndarray:
+    return _reduce_rows(_f64(values), dim, keepdim, sm.mean2)
+
+
+def torch_log_sum_exp_dim(values: ArrayLike, dim: int, keepdim: bool) -> np.ndarray:
+    return _reduce_rows(_f64(values), dim, keepdim, sm.log_sum_exp_certified)
+
+
+def torch_log_softmax_dim(values: ArrayLike, dim: int) -> np.ndarray:
+    """Log-softmax along one axis. Each row matches ``log_softmax_rows``."""
+    data = _f64(values)
+    axis = normalize_axes(data.ndim, dim)[0]
+    moved = moveaxis(data, axis, -1)
+    rows = np.ascontiguousarray(moved).reshape(-1, moved.shape[-1])
+    soft = sm.log_softmax_rows(rows).reshape(moved.shape)
+    return moveaxis(soft, -1, axis)
+
+
+def torch_dot2_dim(left: ArrayLike, right: ArrayLike, dim: int) -> np.ndarray:
+    return _dot_rows(_f64(left), _f64(right), dim, False, sm.dot2)
+
+
+def torch_repro_dot_rows(left: ArrayLike, right: ArrayLike) -> np.ndarray:
+    """One ``repro_dot`` per row of two matrices that share a shape."""
+    a = np.ascontiguousarray(_f64(left))
+    b = np.ascontiguousarray(_f64(right))
+    if a.shape != b.shape:
+        raise ValueError(f"repro_dot rows differ: {a.shape} and {b.shape}")
+    if a.ndim == 1:
+        a = a.reshape(1, -1)
+        b = b.reshape(1, -1)
+    return sm.repro_dot_rows(a.reshape(-1, a.shape[-1]), b.reshape(-1, b.shape[-1]))
+
+
+def torch_broadcast_dim(values: ArrayLike, dim: int, size: int) -> np.ndarray:
+    """Copy ``values`` with one axis repeated out to ``size``."""
+    data = np.array(_array(values), copy=True)
+    axis = dim if dim >= 0 else data.ndim + dim
+    if data.shape[axis] == size:
+        return data
+    if data.shape[axis] != 1:
+        raise ValueError(
+            f"broadcast_dim needs size 1 or {size} on axis {axis}, got {data.shape[axis]}"
+        )
+    return np.repeat(data, size, axis=axis)
+
+
+def torch_log1mexp(values: ArrayLike) -> np.ndarray:
+    data = _f64(values)
+    return sm.log1mexp_slice(data.reshape(-1)).reshape(data.shape)
+
+
+def torch_sigmoid(values: ArrayLike) -> np.ndarray:
+    data = _f64(values)
+    out = sm.sigmoid_slice(data.reshape(-1)).reshape(data.shape)
+    return _round_like(out, values)
+
+
+def torch_log_sigmoid(values: ArrayLike) -> np.ndarray:
+    data = _f64(values)
+    out = sm.log_sigmoid_slice(data.reshape(-1)).reshape(data.shape)
+    return _round_like(out, values)
+
+
 def sum2_grad(grad: ArrayLike, shape: tuple[int, ...]) -> np.ndarray:
     return np.broadcast_to(np.asarray(grad, dtype=np.float64), shape).copy()
 

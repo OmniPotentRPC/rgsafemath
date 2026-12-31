@@ -139,7 +139,7 @@ impl Kernel<2> for SinCos {
 }
 
 /// `64` zeros and then the first `1216` binary digits of `1 / pi` behind the point.
-static FRAC_1_PI_BITS: [u64; 20] = [
+pub(crate) static FRAC_1_PI_BITS: [u64; 20] = [
     0x0000_0000_0000_0000,
     0x517c_c1b7_2722_0a94,
     0xfe13_abe8_fa9a_6ee0,

@@ -164,6 +164,9 @@ int main() {
     CHECK(std::fabs(rgsafemath::exp_certified(1.0) - std::exp(1.0)) < 1e-15);
     CHECK(std::fabs(rgsafemath::expm1_certified(1e-12) - 1e-12) < 1e-23);
     CHECK(std::fabs(rgsafemath::atan_certified(1.0) - std::atan(1.0)) < 1e-15);
+    CHECK(std::fabs(rgsafemath::asin_certified(0.5) - std::asin(0.5)) < 1e-15);
+    CHECK(std::fabs(rgsafemath::acos_certified(0.5) - std::acos(0.5)) < 1e-15);
+    CHECK(std::fabs(rgsafemath::atan2_certified(1.0, 1.0) - std::atan2(1.0, 1.0)) < 1e-15);
     CHECK(std::fabs(rgsafemath::half_minus_atan_over_pi(1.0e8) - 1.0 / (M_PI * 1.0e8)) < 1e-22);
 
     CHECK(std::fabs(rgsafemath::erfcx_certified(1.0) - 0.42758357615580706) < 1e-15);
@@ -466,6 +469,18 @@ int main() {
 
     const std::vector<double> nrm = {3.0, 4.0};
     CHECK(std::fabs(rgsafemath::blue_norm2(nrm) - 5.0) < 1e-15);
+    CHECK(rgsafemath::blue_norm2_tuned(nrm) == rgsafemath::blue_norm2(nrm));
+    rgsafemath::ReduceTune tune;
+    tune.twosum_prefix = 2048;
+    tune.norm_tail = 0;
+    tune.proof = 2;
+    CHECK(rgsafemath::blue_norm2_tuned(nrm, tune) == rgsafemath::blue_norm2(nrm));
+    CHECK(rgsafemath::dot2_tuned(xs, ys) == rgsafemath::dot2(xs, ys));
+    CHECK(rgsafemath::dot2_tuned(xs, ys, tune) == rgsafemath::dot2(xs, ys));
+    CHECK(rgsafemath::dot2_tuned_floor(xs, ys) == rgsafemath::dot2_tuned(xs, ys));
+    for (std::uint32_t code = 0; code < 7; ++code) {
+        CHECK(rgsafemath::dot2_tuned_floor(xs, ys, tune, code) == rgsafemath::dot2(xs, ys));
+    }
     const std::vector<double> axis_x = {1.0, 0.0};
     const std::vector<double> axis_y = {0.0, 1.0};
     CHECK(std::fabs(rgsafemath::angle_rad(axis_x, axis_y) - std::acos(-1.0) * 0.5) < 1e-14);
@@ -1372,6 +1387,29 @@ int main() {
         const auto spanned = rgsafemath::dot2_rows(row3, row3, 2, 3);
         CHECK(spanned.size() == 2);
         CHECK(same(spanned[0], rgsafemath_dot2(row3.data(), row3.data(), 3)));
+
+        double row_out[6];
+        rgsafemath::sum2_rows(row3.data(), 2, 3, row_out);
+        CHECK(row_out[0] == 1.0 && row_out[1] == 1.0);
+        rgsafemath::mean2_rows(row3.data(), 2, 3, row_out);
+        CHECK(row_out[1] == rgsafemath::mean2(row3.data(), 3));
+        CHECK(row_out[1] == rgsafemath::mean2_by(row3.data(), 3, 3.0) && row_out[1] == 1.0 / 3.0);
+        rgsafemath::repro_dot_rows(row3.data(), row3.data(), 2, 3, row_out);
+        CHECK(same(row_out[1], rgsafemath_repro_dot(row3.data(), row3.data(), 3)));
+        rgsafemath::log_sum_exp_rows(row3.data(), 2, 3, row_out);
+        CHECK(row_out[0] == 1.0e16);
+        rgsafemath::log_softmax_rows(row3.data(), 2, 3, row_out);
+        CHECK(row_out[3] == 0.0 && row_out[4] == -1.0e16);
+        CHECK(rgsafemath::sigmoid_certified(0.0) == 0.5);
+        CHECK(rgsafemath::log_sigmoid_certified(-1.0e5) == -1.0e5);
+        double unit[3] = {-1.0, 0.0, 40.0};
+        double image[3];
+        CHECK(rgsafemath_sigmoid_slice(unit, image, 3) == RGSAFEMATH_OK);
+        CHECK(image[0] == rgsafemath::sigmoid_certified(-1.0) && image[1] == 0.5);
+        CHECK(rgsafemath_log_sigmoid_slice(unit, image, 3) == RGSAFEMATH_OK);
+        CHECK(image[2] == rgsafemath::log_sigmoid_certified(40.0));
+        CHECK(rgsafemath_log1mexp_slice(unit, unit, 3) == RGSAFEMATH_OK);
+        CHECK(unit[2] == rgsafemath::log1mexp(40.0));
 
     }
 

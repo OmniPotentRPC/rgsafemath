@@ -69,6 +69,58 @@ impl HardwareTopology {
         cfg!(target_feature = "simd128")
     }
 
+    /// Whether the host supports AVX-512 IFMA (`vpmadd52luq` / `vpmadd52huq`).
+    #[must_use]
+    pub fn has_avx512ifma(&self) -> bool {
+        #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            std::arch::is_x86_feature_detected!("avx512ifma")
+        }
+        #[cfg(not(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64"))))]
+        {
+            cfg!(target_feature = "avx512ifma")
+        }
+    }
+
+    /// Whether the host supports Armv8.4 dot-product (`sdot` / `udot`) instructions.
+    #[must_use]
+    pub fn has_arm_dotprod(&self) -> bool {
+        #[cfg(all(feature = "std", target_arch = "aarch64"))]
+        {
+            std::arch::is_aarch64_feature_detected!("dotprod")
+        }
+        #[cfg(not(all(feature = "std", target_arch = "aarch64")))]
+        {
+            cfg!(target_feature = "dotprod")
+        }
+    }
+
+    /// Whether the host supports Armv8.6 Int8 Matrix Multiply (`smmla` / `ummla`).
+    #[must_use]
+    pub fn has_arm_i8mm(&self) -> bool {
+        #[cfg(all(feature = "std", target_arch = "aarch64"))]
+        {
+            std::arch::is_aarch64_feature_detected!("i8mm")
+        }
+        #[cfg(not(all(feature = "std", target_arch = "aarch64")))]
+        {
+            cfg!(target_feature = "i8mm")
+        }
+    }
+
+    /// Whether the host supports Arm Scalable Vector Extension 2 (`sve2`).
+    #[must_use]
+    pub fn has_sve2(&self) -> bool {
+        #[cfg(all(feature = "std", target_arch = "aarch64"))]
+        {
+            std::arch::is_aarch64_feature_detected!("sve2")
+        }
+        #[cfg(not(all(feature = "std", target_arch = "aarch64")))]
+        {
+            cfg!(target_feature = "sve2")
+        }
+    }
+
     /// Profile selected from the detected ISA, not from `-C target-cpu`.
     #[must_use]
     pub const fn runtime_cpu_profile(&self) -> CpuTunedProfile {

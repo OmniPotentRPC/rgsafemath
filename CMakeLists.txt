@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.22)
-project(rgsafemath VERSION 0.24.0 LANGUAGES C CXX)
+project(rgsafemath VERSION 0.25.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 option(RGSAFEMATH_BUILD_TESTS "Build C/C++ tests" ON)
 option(RGSAFEMATH_BUILD_FORTRAN "Build Fortran 2008 bindings" ON)
+option(RGSAFEMATH_LOCALIZE_STATIC "Hide Rust runtime symbols in the Linux static archive" ON)
 option(RGSAFEMATH_WITH_HIGHWAY "Build optional Google Highway portable multi-ISA SIMD library when libhwy is available" OFF)
 set(RGSAFEMATH_WITH_MPI "AUTO" CACHE STRING "Tests with MPI: AUTO, ON, or OFF")
 set(RGSAFEMATH_WITH_UCX "AUTO" CACHE STRING "Test with UCX: AUTO, ON, or OFF")
@@ -105,7 +106,7 @@ else()
   set(RGSAFEMATH_SHARED_NAME "librgsafemath.so")
 endif()
 # find_program keeps a value that is already set, including an empty one.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND RGSAFEMATH_LOCALIZE_STATIC)
   foreach(_rgsafemath_tool RGSAFEMATH_OBJCOPY RGSAFEMATH_NM)
     if(DEFINED ${_rgsafemath_tool} AND NOT ${_rgsafemath_tool})
       unset(${_rgsafemath_tool} CACHE)

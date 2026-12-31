@@ -33,13 +33,13 @@ void rgsafemath_wasm_mpi_set_world(int size) { world_size = size; }
 void rgsafemath_wasm_mpi_bind(int rank) { world_rank = rank; }
 
 static size_t basic_extent(MPI_Datatype datatype) {
-    if (datatype == MPI_UINT64_T || datatype == MPI_DOUBLE) {
+    if (datatype == MPI_UINT64_T || datatype == MPI_INT64_T || datatype == MPI_DOUBLE) {
         return 8;
     }
     if (datatype == MPI_INT) {
         return 4;
     }
-    if (datatype == MPI_UNSIGNED_CHAR) {
+    if (datatype == MPI_UNSIGNED_CHAR || datatype == MPI_BYTE) {
         return 1;
     }
     if (datatype > 0 && datatype < SLOT_N && type_used[datatype]) {
@@ -94,6 +94,41 @@ static int apply(MPI_Op op, void *invec, void *inoutvec, int count, MPI_Datatype
         }
         return MPI_SUCCESS;
     }
+    if (op == MPI_SUM) {
+        if (datatype == MPI_INT64_T) {
+            const int64_t *in = (const int64_t *)invec;
+            int64_t *out = (int64_t *)inoutvec;
+            for (int i = 0; i < count; ++i) {
+                out[i] += in[i];
+            }
+            return MPI_SUCCESS;
+        }
+        if (datatype == MPI_UINT64_T) {
+            const uint64_t *in = (const uint64_t *)invec;
+            uint64_t *out = (uint64_t *)inoutvec;
+            for (int i = 0; i < count; ++i) {
+                out[i] += in[i];
+            }
+            return MPI_SUCCESS;
+        }
+        if (datatype == MPI_DOUBLE) {
+            const double *in = (const double *)invec;
+            double *out = (double *)inoutvec;
+            for (int i = 0; i < count; ++i) {
+                out[i] += in[i];
+            }
+            return MPI_SUCCESS;
+        }
+        if (datatype == MPI_INT) {
+            const int *in = (const int *)invec;
+            int *out = (int *)inoutvec;
+            for (int i = 0; i < count; ++i) {
+                out[i] += in[i];
+            }
+            return MPI_SUCCESS;
+        }
+        return MPI_ERR_ARG;
+    }
     if (op <= 0 || op >= SLOT_N || !op_used[op] || op_fn[op] == NULL) {
         return MPI_ERR_ARG;
     }
@@ -111,20 +146,36 @@ static int collective(
     MPI_Op op,
     int root,
     int allreduce) {
-    if (count < 0 || sendbuf == NULL) {
+    if (count < 0) {
+        return MPI_ERR_ARG;
+    }
+    if (!allreduce && (root < 0 || root >= world_size)) {
+        return MPI_ERR_ROOT;
+    }
+    if (count == 0) {
+        return MPI_SUCCESS;
+    }
+    const void *src = sendbuf;
+    if (src == MPI_IN_PLACE) {
+        if (!allreduce && world_rank != root) {
+            return MPI_ERR_ARG;
+        }
+        src = recvbuf;
+    }
+    if (src == NULL) {
         return MPI_ERR_ARG;
     }
     if ((allreduce || world_rank == root) && recvbuf == NULL) {
         return MPI_ERR_ARG;
     }
     size_t extent = basic_extent(datatype);
-    if (extent == 0 || count > (int)(SIZE_MAX / extent)) {
+    if (extent == 0 || (size_t)count > SIZE_MAX / extent) {
         return MPI_ERR_ARG;
     }
     size_t bytes = (size_t)count * extent;
     if (world_size == 1) {
-        if (recvbuf != NULL && bytes > 0) {
-            memcpy(recvbuf, sendbuf, bytes);
+        if ((allreduce || root == 0) && recvbuf != NULL && recvbuf != src && bytes > 0) {
+            memcpy(recvbuf, src, bytes);
         }
         return MPI_SUCCESS;
     }
@@ -135,7 +186,7 @@ static int collective(
         return MPI_ERR_NO_MEM;
     }
     if (bytes > 0) {
-        memcpy(slot[world_rank], sendbuf, bytes);
+        memcpy(slot[world_rank], src, bytes);
     }
     barrier();
     if (world_rank == 0) {
@@ -267,4 +318,198 @@ int MPI_Comm_rank(MPI_Comm comm, int *rank) {
     }
     *rank = world_rank;
     return MPI_SUCCESS;
+}
+
+int MPI_Comm_size(MPI_Comm comm, int *size) {
+    (void)comm;
+    if (size == NULL) {
+        return MPI_ERR_ARG;
+    }
+    *size = world_size;
+    return MPI_SUCCESS;
+}
+
+int MPI_Comm_test_inter(MPI_Comm comm, int *flag) {
+    (void)comm;
+    if (flag == NULL) {
+        return MPI_ERR_ARG;
+    }
+    *flag = 0;
+    return MPI_SUCCESS;
+}
+
+int MPI_Comm_call_errhandler(MPI_Comm comm, int errorcode) {
+    (void)comm;
+    (void)errorcode;
+    return MPI_SUCCESS;
+}
+
+int MPI_Type_size(MPI_Datatype datatype, int *size) {
+    if (size == NULL) {
+        return MPI_ERR_ARG;
+    }
+    size_t ext = basic_extent(datatype);
+    if (ext == 0) {
+        return MPI_ERR_ARG;
+    }
+    *size = (int)ext;
+    return MPI_SUCCESS;
+}
+
+int MPI_Alltoall(
+    const void *sendbuf,
+    int sendcount,
+    MPI_Datatype sendtype,
+    void *recvbuf,
+    int recvcount,
+    MPI_Datatype recvtype,
+    MPI_Comm comm) {
+    (void)comm;
+    if (sendcount < 0 || recvcount < 0) {
+        return MPI_ERR_ARG;
+    }
+    if (sendcount == 0 && recvcount == 0) {
+        return MPI_SUCCESS;
+    }
+    if (sendbuf == NULL || recvbuf == NULL) {
+        return MPI_ERR_ARG;
+    }
+    size_t send_ext = basic_extent(sendtype);
+    size_t recv_ext = basic_extent(recvtype);
+    if (send_ext == 0 || recv_ext == 0 || (size_t)sendcount > SIZE_MAX / send_ext ||
+        (size_t)recvcount > SIZE_MAX / recv_ext) {
+        return MPI_ERR_ARG;
+    }
+    size_t chunk = (size_t)sendcount * send_ext;
+    if (chunk != (size_t)recvcount * recv_ext) {
+        return MPI_ERR_ARG;
+    }
+    if (world_size == 1) {
+        if (recvbuf != sendbuf) {
+            memcpy(recvbuf, sendbuf, chunk);
+        }
+        return MPI_SUCCESS;
+    }
+    if (world_size > WORLD_MAX || world_rank < 0 || world_rank >= world_size) {
+        return MPI_ERR_INTERN;
+    }
+    if ((size_t)world_size > SIZE_MAX / chunk) {
+        return MPI_ERR_NO_MEM;
+    }
+    size_t total = (size_t)world_size * chunk;
+    if (ensure(&slot[world_rank], &slot_cap[world_rank], total) != MPI_SUCCESS) {
+        return MPI_ERR_NO_MEM;
+    }
+    memcpy(slot[world_rank], sendbuf, total);
+    barrier();
+    for (int src = 0; src < world_size; ++src) {
+        memcpy(
+            (unsigned char *)recvbuf + (size_t)src * chunk,
+            slot[src] + (size_t)world_rank * chunk,
+            chunk);
+    }
+    barrier();
+    return MPI_SUCCESS;
+}
+
+static int gather_collective(
+    const void *sendbuf,
+    int sendcount,
+    MPI_Datatype sendtype,
+    void *recvbuf,
+    int recvcount,
+    MPI_Datatype recvtype,
+    int root,
+    int allgather) {
+    if (sendcount < 0 || recvcount < 0) {
+        return MPI_ERR_ARG;
+    }
+    if (!allgather && (root < 0 || root >= world_size)) {
+        return MPI_ERR_ROOT;
+    }
+    const void *src;
+    size_t bytes;
+    if (sendbuf == MPI_IN_PLACE) {
+        if (!allgather && world_rank != root) {
+            return MPI_ERR_ARG;
+        }
+        if (recvcount == 0) {
+            return MPI_SUCCESS;
+        }
+        if (recvbuf == NULL) {
+            return MPI_ERR_ARG;
+        }
+        size_t recv_ext = basic_extent(recvtype);
+        if (recv_ext == 0 || (size_t)recvcount > SIZE_MAX / recv_ext) {
+            return MPI_ERR_ARG;
+        }
+        bytes = (size_t)recvcount * recv_ext;
+        src = (const unsigned char *)recvbuf + (size_t)world_rank * bytes;
+    } else {
+        if (sendcount == 0) {
+            return MPI_SUCCESS;
+        }
+        if (sendbuf == NULL || ((allgather || world_rank == root) && recvbuf == NULL)) {
+            return MPI_ERR_ARG;
+        }
+        size_t send_ext = basic_extent(sendtype);
+        if (send_ext == 0 || (size_t)sendcount > SIZE_MAX / send_ext) {
+            return MPI_ERR_ARG;
+        }
+        bytes = (size_t)sendcount * send_ext;
+        if (allgather || world_rank == root) {
+            size_t recv_ext = basic_extent(recvtype);
+            if (recv_ext == 0 || (size_t)recvcount > SIZE_MAX / recv_ext ||
+                bytes != (size_t)recvcount * recv_ext) {
+                return MPI_ERR_ARG;
+            }
+        }
+        src = sendbuf;
+    }
+    if (world_size == 1) {
+        if ((allgather || root == 0) && recvbuf != src) {
+            memcpy(recvbuf, src, bytes);
+        }
+        return MPI_SUCCESS;
+    }
+    if (world_size > WORLD_MAX || world_rank < 0 || world_rank >= world_size) {
+        return MPI_ERR_INTERN;
+    }
+    if (ensure(&slot[world_rank], &slot_cap[world_rank], bytes) != MPI_SUCCESS) {
+        return MPI_ERR_NO_MEM;
+    }
+    memcpy(slot[world_rank], src, bytes);
+    barrier();
+    if (allgather || world_rank == root) {
+        for (int rank = 0; rank < world_size; ++rank) {
+            memcpy((unsigned char *)recvbuf + (size_t)rank * bytes, slot[rank], bytes);
+        }
+    }
+    barrier();
+    return MPI_SUCCESS;
+}
+
+int MPI_Allgather(
+    const void *sendbuf,
+    int sendcount,
+    MPI_Datatype sendtype,
+    void *recvbuf,
+    int recvcount,
+    MPI_Datatype recvtype,
+    MPI_Comm comm) {
+    (void)comm;
+    return gather_collective(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, 0, 1);
+}
+
+int MPI_Gather(
+    const void *sendbuf,
+    int sendcount,
+    MPI_Datatype sendtype,
+    void *recvbuf,
+    int recvcount,
+    MPI_Datatype recvtype,
+    int root,
+    MPI_Comm comm) {
+    (void)comm;
+    return gather_collective(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, root, 0);
 }

@@ -169,6 +169,9 @@ int main(void) {
     CHECK(fabs(rgsafemath_exp_certified(1.0) - exp(1.0)) < 1e-15);
     CHECK(fabs(rgsafemath_expm1_certified(1e-12) - 1e-12) < 1e-23);
     CHECK(fabs(rgsafemath_atan_certified(1.0) - atan(1.0)) < 1e-15);
+    CHECK(fabs(rgsafemath_asin_certified(0.5) - asin(0.5)) < 1e-15);
+    CHECK(fabs(rgsafemath_acos_certified(0.5) - acos(0.5)) < 1e-15);
+    CHECK(fabs(rgsafemath_atan2_certified(1.0, 1.0) - atan2(1.0, 1.0)) < 1e-15);
     CHECK(fabs(rgsafemath_half_minus_atan_over_pi(1.0e15) - 1.0 / (3.14159265358979323846 * 1.0e15)) < 1e-29);
 
     /* v0.2.0 AAA/Mobius & Sollya special functions */
@@ -204,6 +207,34 @@ int main(void) {
             CHECK(fabs(rgsafemath_erfcx_deriv(rule[i].x) / rule[i].want - 1.0) <= 4e-16);
         }
         CHECK(rgsafemath_erfcx_deriv(-30.0) == -INFINITY);
+    }
+
+    /* Every row has the bits of the vector function. The output must not overlap the input. */
+    {
+        enum { ROWS = 3, COLS = 17 };
+        double x[ROWS * COLS], out[ROWS * COLS];
+        for (size_t i = 0; i < ROWS * COLS; ++i) x[i] = (double)((i * 37) % 23) * 0.37 - 3.0;
+        x[4] = INFINITY;
+        CHECK(rgsafemath_sum2_rows(x, ROWS, COLS, out) == RGSAFEMATH_OK);
+        for (size_t r = 0; r < ROWS; ++r) CHECK(out[r] == rgsafemath_sum2(x + r * COLS, COLS));
+        CHECK(rgsafemath_mean2_rows(x, ROWS, COLS, out) == RGSAFEMATH_OK);
+        for (size_t r = 0; r < ROWS; ++r) {
+            CHECK(out[r] == rgsafemath_mean2(x + r * COLS, COLS));
+            CHECK(out[r] == rgsafemath_mean2_by(x + r * COLS, COLS, COLS));
+        }
+        CHECK(rgsafemath_log_sum_exp_rows(x, ROWS, COLS, out) == RGSAFEMATH_OK);
+        for (size_t r = 0; r < ROWS; ++r) {
+            CHECK(out[r] == rgsafemath_log_sum_exp_certified(x + r * COLS, COLS));
+        }
+        const double total = out[1];
+        CHECK(rgsafemath_log_softmax_rows(x, ROWS, COLS, out) == RGSAFEMATH_OK);
+        CHECK(out[COLS] == x[COLS] - total);
+        CHECK(rgsafemath_sum2_rows(x, ROWS, COLS, x + 1) == RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_sum2_rows(NULL, ROWS, COLS, out) != RGSAFEMATH_OK);
+        CHECK(rgsafemath_sum2_rows(x, SIZE_MAX, 2, out) != RGSAFEMATH_OK);
+        CHECK(rgsafemath_sum2_rows(NULL, 2, 0, out) == RGSAFEMATH_OK && out[0] == 0.0);
+        CHECK(rgsafemath_mean2_rows(NULL, 2, 0, out) == RGSAFEMATH_OK && isnan(out[1]));
+        CHECK(isnan(rgsafemath_mean2(NULL, 0)));
     }
 
     /* A compensated sum that is not finite is that of plain arithmetic. */

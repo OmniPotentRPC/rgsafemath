@@ -56,7 +56,6 @@ static MPI_Datatype g_datatype = MPI_DATATYPE_NULL;
 static MPI_Op g_op = MPI_OP_NULL;
 static int g_root = 0;
 static int g_all = 1;
-static int g_is_min = 0;
 static MPI_User_function *g_user_fn = NULL;
 static unsigned char *g_inbox = NULL;
 static unsigned char *g_reduced = NULL;
@@ -66,11 +65,14 @@ static size_t predefined_extent(MPI_Datatype dt) {
     switch (dt) {
     case MPI_UINT64_T:
         return sizeof(uint64_t);
+    case MPI_INT64_T:
+        return sizeof(int64_t);
     case MPI_DOUBLE:
         return sizeof(double);
     case MPI_INT:
         return sizeof(int);
     case MPI_UNSIGNED_CHAR:
+    case MPI_BYTE:
         return 1;
     default:
         return 0;
@@ -137,6 +139,35 @@ int MPI_Comm_size(MPI_Comm comm, int *size) {
     }
     ensure_world();
     *size = g_world.size;
+    return MPI_SUCCESS;
+}
+
+int MPI_Comm_test_inter(MPI_Comm comm, int *flag) {
+    if (!flag || comm != MPI_COMM_WORLD) {
+        return MPI_ERR_ARG;
+    }
+    *flag = 0;
+    return MPI_SUCCESS;
+}
+
+int MPI_Comm_call_errhandler(MPI_Comm comm, int errorcode) {
+    (void)comm;
+    (void)errorcode;
+    return MPI_SUCCESS;
+}
+
+int MPI_Type_size(MPI_Datatype datatype, int *size) {
+    size_t ext;
+    if (!size) {
+        return MPI_ERR_ARG;
+    }
+    pthread_mutex_lock(&g_meta);
+    ext = datatype_extent(datatype);
+    pthread_mutex_unlock(&g_meta);
+    if (ext == 0) {
+        return MPI_ERR_TYPE;
+    }
+    *size = (int)ext;
     return MPI_SUCCESS;
 }
 
@@ -240,7 +271,7 @@ int MPI_Op_free(MPI_Op *op) {
     if (!op) {
         return MPI_ERR_ARG;
     }
-    if (*op == MPI_MIN || *op == MPI_OP_NULL) {
+    if (*op == MPI_MIN || *op == MPI_SUM || *op == MPI_OP_NULL) {
         *op = MPI_OP_NULL;
         return MPI_SUCCESS;
     }
@@ -259,7 +290,10 @@ int MPI_Op_free(MPI_Op *op) {
 }
 
 static int apply_op(const unsigned char *in, unsigned char *inout, int count, MPI_Datatype datatype) {
-    if (g_is_min) {
+    if (g_op == MPI_MIN) {
+        if (datatype != MPI_INT) {
+            return MPI_ERR_ARG;
+        }
         const int *src = (const int *)in;
         int *dst = (int *)inout;
         int i;
@@ -269,6 +303,42 @@ static int apply_op(const unsigned char *in, unsigned char *inout, int count, MP
             }
         }
         return MPI_SUCCESS;
+    }
+    if (g_op == MPI_SUM) {
+        int i;
+        if (datatype == MPI_INT64_T) {
+            const int64_t *src = (const int64_t *)in;
+            int64_t *dst = (int64_t *)inout;
+            for (i = 0; i < count; ++i) {
+                dst[i] += src[i];
+            }
+            return MPI_SUCCESS;
+        }
+        if (datatype == MPI_UINT64_T) {
+            const uint64_t *src = (const uint64_t *)in;
+            uint64_t *dst = (uint64_t *)inout;
+            for (i = 0; i < count; ++i) {
+                dst[i] += src[i];
+            }
+            return MPI_SUCCESS;
+        }
+        if (datatype == MPI_DOUBLE) {
+            const double *src = (const double *)in;
+            double *dst = (double *)inout;
+            for (i = 0; i < count; ++i) {
+                dst[i] += src[i];
+            }
+            return MPI_SUCCESS;
+        }
+        if (datatype == MPI_INT) {
+            const int *src = (const int *)in;
+            int *dst = (int *)inout;
+            for (i = 0; i < count; ++i) {
+                dst[i] += src[i];
+            }
+            return MPI_SUCCESS;
+        }
+        return MPI_ERR_ARG;
     }
     if (g_user_fn) {
         int len = count;
@@ -306,6 +376,7 @@ static int collective(
     int size;
     int rank;
     int rc = MPI_SUCCESS;
+    const void *src;
 
     if (comm != MPI_COMM_WORLD || count < 0) {
         return MPI_ERR_ARG;
@@ -317,12 +388,19 @@ static int collective(
         return MPI_ERR_ARG;
     }
     if (!all && (root < 0 || root >= size)) {
-        return MPI_ERR_ARG;
+        return MPI_ERR_ROOT;
     }
     if (count == 0) {
         return MPI_SUCCESS;
     }
-    if (!sendbuf || (all && !recvbuf) || (!all && rank == root && !recvbuf)) {
+    src = sendbuf;
+    if (src == MPI_IN_PLACE) {
+        if (!all && rank != root) {
+            return MPI_ERR_BUFFER;
+        }
+        src = recvbuf;
+    }
+    if (!src || (all && !recvbuf) || (!all && rank == root && !recvbuf)) {
         return MPI_ERR_BUFFER;
     }
     pthread_mutex_lock(&g_meta);
@@ -334,8 +412,8 @@ static int collective(
     bytes = extent * (size_t)count;
     if (size == 1) {
         if (all || root == 0) {
-            if (recvbuf != sendbuf) {
-                memcpy(recvbuf, sendbuf, bytes);
+            if (recvbuf != src) {
+                memcpy(recvbuf, src, bytes);
             }
         }
         return MPI_SUCCESS;
@@ -367,9 +445,8 @@ static int collective(
                 g_op = op;
                 g_root = root;
                 g_all = all;
-                g_is_min = (op == MPI_MIN && datatype == MPI_INT);
                 g_user_fn = NULL;
-                if (!g_is_min && op >= OP_BASE && op < OP_BASE + MAX_SLOTS) {
+                if (op >= OP_BASE && op < OP_BASE + MAX_SLOTS) {
                     pthread_mutex_lock(&g_meta);
                     if (g_ops[op - OP_BASE].used) {
                         g_user_fn = g_ops[op - OP_BASE].fn;
@@ -380,7 +457,7 @@ static int collective(
         }
     }
     if (g_failed == MPI_SUCCESS) {
-        memcpy(g_inbox + (size_t)rank * g_bytes, sendbuf, g_bytes);
+        memcpy(g_inbox + (size_t)rank * g_bytes, src, g_bytes);
     }
     g_phase_in += 1;
     if (g_phase_in == size) {
@@ -437,4 +514,263 @@ int MPI_Reduce(
     int root,
     MPI_Comm comm) {
     return collective(sendbuf, recvbuf, count, datatype, op, root, 0, comm);
+}
+
+int MPI_Alltoall(
+    const void *sendbuf,
+    int sendcount,
+    MPI_Datatype sendtype,
+    void *recvbuf,
+    int recvcount,
+    MPI_Datatype recvtype,
+    MPI_Comm comm) {
+    size_t send_ext;
+    size_t recv_ext;
+    size_t chunk;
+    int size;
+    int rank;
+    int rc = MPI_SUCCESS;
+
+    if (comm != MPI_COMM_WORLD || sendcount < 0 || recvcount < 0) {
+        return MPI_ERR_ARG;
+    }
+    ensure_world();
+    size = g_world.size;
+    rank = current_rank();
+    if (rank < 0 || rank >= size) {
+        return MPI_ERR_ARG;
+    }
+    if (sendcount == 0 && recvcount == 0) {
+        return MPI_SUCCESS;
+    }
+    if (!sendbuf || !recvbuf) {
+        return MPI_ERR_BUFFER;
+    }
+    pthread_mutex_lock(&g_meta);
+    send_ext = datatype_extent(sendtype);
+    recv_ext = datatype_extent(recvtype);
+    pthread_mutex_unlock(&g_meta);
+    if (send_ext == 0 || recv_ext == 0 || (size_t)sendcount > SIZE_MAX / send_ext ||
+        (size_t)recvcount > SIZE_MAX / recv_ext) {
+        return MPI_ERR_TYPE;
+    }
+    chunk = (size_t)sendcount * send_ext;
+    if (chunk != (size_t)recvcount * recv_ext) {
+        return MPI_ERR_COUNT;
+    }
+    if (size == 1) {
+        if (recvbuf != sendbuf) {
+            memcpy(recvbuf, sendbuf, chunk);
+        }
+        return MPI_SUCCESS;
+    }
+
+    pthread_mutex_lock(&g_mu);
+    while (g_ready) {
+        pthread_cond_wait(&g_cv, &g_mu);
+    }
+    if (g_phase_in == 0) {
+        if ((size_t)size > SIZE_MAX / chunk ||
+            (size_t)size > SIZE_MAX / ((size_t)size * chunk)) {
+            g_failed = MPI_ERR_NO_MEM;
+        } else {
+            size_t per_rank = (size_t)size * chunk;
+            g_inbox = (unsigned char *)malloc((size_t)size * per_rank);
+            if (!g_inbox) {
+                g_failed = MPI_ERR_NO_MEM;
+            } else {
+                g_failed = MPI_SUCCESS;
+                g_bytes = chunk;
+            }
+        }
+    }
+    if (g_failed == MPI_SUCCESS) {
+        size_t per_rank = (size_t)size * g_bytes;
+        memcpy(g_inbox + (size_t)rank * per_rank, sendbuf, per_rank);
+    }
+    g_phase_in += 1;
+    if (g_phase_in == size) {
+        g_ready = 1;
+        pthread_cond_broadcast(&g_cv);
+    } else {
+        while (!g_ready) {
+            pthread_cond_wait(&g_cv, &g_mu);
+        }
+    }
+    rc = g_failed;
+    if (rc == MPI_SUCCESS) {
+        int src_rank;
+        for (src_rank = 0; src_rank < size; ++src_rank) {
+            const unsigned char *from =
+                g_inbox + ((size_t)src_rank * (size_t)size + (size_t)rank) * g_bytes;
+            memcpy((unsigned char *)recvbuf + (size_t)src_rank * g_bytes, from, g_bytes);
+        }
+    }
+    g_phase_out += 1;
+    if (g_phase_out == size) {
+        free(g_inbox);
+        g_inbox = NULL;
+        g_phase_in = 0;
+        g_phase_out = 0;
+        g_ready = 0;
+        g_failed = MPI_SUCCESS;
+        pthread_cond_broadcast(&g_cv);
+    } else {
+        while (g_ready) {
+            pthread_cond_wait(&g_cv, &g_mu);
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    return rc;
+}
+
+static int gather_collective(
+    const void *sendbuf,
+    int sendcount,
+    MPI_Datatype sendtype,
+    void *recvbuf,
+    int recvcount,
+    MPI_Datatype recvtype,
+    int root,
+    int all,
+    MPI_Comm comm) {
+    size_t send_ext;
+    size_t recv_ext;
+    size_t bytes;
+    int size;
+    int rank;
+    int rc = MPI_SUCCESS;
+    const void *src;
+
+    if (comm != MPI_COMM_WORLD || sendcount < 0 || recvcount < 0) {
+        return MPI_ERR_ARG;
+    }
+    ensure_world();
+    size = g_world.size;
+    rank = current_rank();
+    if (rank < 0 || rank >= size) {
+        return MPI_ERR_ARG;
+    }
+    if (!all && (root < 0 || root >= size)) {
+        return MPI_ERR_ROOT;
+    }
+    pthread_mutex_lock(&g_meta);
+    send_ext = (sendbuf == MPI_IN_PLACE) ? 0 : datatype_extent(sendtype);
+    recv_ext = (all || rank == root) ? datatype_extent(recvtype) : send_ext;
+    pthread_mutex_unlock(&g_meta);
+    if (sendbuf == MPI_IN_PLACE) {
+        if (!all && rank != root) {
+            return MPI_ERR_BUFFER;
+        }
+        if (recvcount == 0) {
+            return MPI_SUCCESS;
+        }
+        if (!recvbuf) {
+            return MPI_ERR_BUFFER;
+        }
+        if (recv_ext == 0 || (size_t)recvcount > SIZE_MAX / recv_ext) {
+            return MPI_ERR_TYPE;
+        }
+        bytes = (size_t)recvcount * recv_ext;
+        src = (const unsigned char *)recvbuf + (size_t)rank * bytes;
+    } else {
+        if (sendcount == 0) {
+            return MPI_SUCCESS;
+        }
+        if (!sendbuf || ((all || rank == root) && !recvbuf)) {
+            return MPI_ERR_BUFFER;
+        }
+        if (send_ext == 0 || (size_t)sendcount > SIZE_MAX / send_ext) {
+            return MPI_ERR_TYPE;
+        }
+        bytes = (size_t)sendcount * send_ext;
+        if ((all || rank == root) &&
+            (recv_ext == 0 || (size_t)recvcount > SIZE_MAX / recv_ext ||
+             bytes != (size_t)recvcount * recv_ext)) {
+            return MPI_ERR_COUNT;
+        }
+        src = sendbuf;
+    }
+    if (size == 1) {
+        if ((all || root == 0) && recvbuf != src) {
+            memcpy(recvbuf, src, bytes);
+        }
+        return MPI_SUCCESS;
+    }
+
+    pthread_mutex_lock(&g_mu);
+    while (g_ready) {
+        pthread_cond_wait(&g_cv, &g_mu);
+    }
+    if (g_phase_in == 0) {
+        if ((size_t)size > SIZE_MAX / bytes) {
+            g_failed = MPI_ERR_NO_MEM;
+        } else {
+            g_inbox = (unsigned char *)malloc((size_t)size * bytes);
+            if (!g_inbox) {
+                g_failed = MPI_ERR_NO_MEM;
+            } else {
+                g_failed = MPI_SUCCESS;
+                g_bytes = bytes;
+                g_root = root;
+                g_all = all;
+            }
+        }
+    }
+    if (g_failed == MPI_SUCCESS) {
+        memcpy(g_inbox + (size_t)rank * g_bytes, src, g_bytes);
+    }
+    g_phase_in += 1;
+    if (g_phase_in == size) {
+        g_ready = 1;
+        pthread_cond_broadcast(&g_cv);
+    } else {
+        while (!g_ready) {
+            pthread_cond_wait(&g_cv, &g_mu);
+        }
+    }
+    rc = g_failed;
+    if (rc == MPI_SUCCESS && (g_all || rank == g_root)) {
+        memcpy(recvbuf, g_inbox, (size_t)size * g_bytes);
+    }
+    g_phase_out += 1;
+    if (g_phase_out == size) {
+        free(g_inbox);
+        g_inbox = NULL;
+        g_phase_in = 0;
+        g_phase_out = 0;
+        g_ready = 0;
+        g_failed = MPI_SUCCESS;
+        pthread_cond_broadcast(&g_cv);
+    } else {
+        while (g_ready) {
+            pthread_cond_wait(&g_cv, &g_mu);
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    return rc;
+}
+
+int MPI_Allgather(
+    const void *sendbuf,
+    int sendcount,
+    MPI_Datatype sendtype,
+    void *recvbuf,
+    int recvcount,
+    MPI_Datatype recvtype,
+    MPI_Comm comm) {
+    return gather_collective(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, 0, 1, comm);
+}
+
+int MPI_Gather(
+    const void *sendbuf,
+    int sendcount,
+    MPI_Datatype sendtype,
+    void *recvbuf,
+    int recvcount,
+    MPI_Datatype recvtype,
+    int root,
+    MPI_Comm comm) {
+    return gather_collective(
+        sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, root, 0, comm);
 }

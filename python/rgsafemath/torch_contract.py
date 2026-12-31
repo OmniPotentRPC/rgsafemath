@@ -5,8 +5,8 @@ Reductions, dots, ``log_sum_exp``, and both GEMMs run the certified
 ``float64`` kernel and return ``float64``.
 Casting that result back to the source dtype can overflow: ``1000`` times
 ``float16(65504)`` is ``65504000`` in ``float64`` and ``inf`` in ``float16``.
-``erfcx``, ``erfcx_deriv``, and ``lambert_w0`` upcast, evaluate in
-``float64``, and round once to the input dtype.
+``erfcx``, ``erfcx_deriv``, ``lambert_w0``, ``log_sigmoid``, and ``sigmoid``
+upcast, evaluate in ``float64``, and round once to the input dtype.
 ``complex64`` and ``complex128`` are bilinear sums and dots only.
 Sums run the real kernel on each half.
 A dot puts every bilinear product in one real reduction.
@@ -15,10 +15,11 @@ Complex ``erfcx``, Lambert W, ``log_sum_exp``, and the GEMMs raise
 ``TypeError``.
 ``sum2``, ``repro_sum``, ``dot2``, ``repro_dot``, ``erfcx``, and
 ``erfcx_deriv`` have CUDA kernels and require ``float64``.
+Row reductions and the compensated mean do too.
 That check raises ``TypeError`` before the CUDA library lookup.
-``lambert_w0``, ``log_sum_exp``, ``ozaki2_matmul``, and
-``gemm_exact_residual`` have no CUDA kernel.
-Any CUDA tensor on those four raises ``DeviceContractError`` before the
+``lambert_w0``, ``log_sum_exp``, ``log_sigmoid``, ``sigmoid``,
+``ozaki2_matmul``, and ``gemm_exact_residual`` have no CUDA kernel.
+Any CUDA tensor on those six raises ``DeviceContractError`` before the
 dtype check.
 Neither path copies to the host.
 Integers, bools, float8, and mixed dtypes raise ``TypeError``.
@@ -52,30 +53,60 @@ _REAL_DTYPES = (
 )
 _COMPLEX_DTYPES = (torch.complex64, torch.complex128)
 _COMPLEX_OPS = frozenset({"sum2", "repro_sum", "dot2", "repro_dot"})
+# ``dot2_dim`` stays out of this set. ``_dot2_vmap`` packs a complex row and
+# calls the real operator twice.
 _WIDE_OUTPUT_OPS = frozenset(
     {
         "sum2",
+        "sum2_dim",
+        "mean2",
+        "mean2_dim",
+        "mean2_by",
         "repro_sum",
         "dot2",
+        "dot2_dim",
         "repro_dot",
         "log_sum_exp",
+        "log_sum_exp_dim",
+        "log_softmax_dim",
+        "log1mexp",
         "ozaki2_matmul",
         "gemm_exact_residual",
     }
 )
-_ELEMENTWISE_OPS = frozenset({"erfcx", "erfcx_deriv", "lambert_w0"})
+_ELEMENTWISE_OPS = frozenset(
+    {"as_float64", "erfcx", "erfcx_deriv", "lambert_w0", "log1mexp", "log_sigmoid", "sigmoid"}
+)
 _CUDA_KERNEL_OPS = frozenset(
     {
         "sum2",
+        "sum2_dim",
+        "mean2",
+        "mean2_dim",
+        "mean2_by",
         "repro_sum",
         "dot2",
+        "dot2_dim",
         "repro_dot",
+        "log_sum_exp_dim",
+        "log_softmax_dim",
         "erfcx",
         "erfcx_deriv",
     }
 )
 _SPARSE_SUM_OPS = frozenset({"sum2", "repro_sum"})
-_ZERO_SHORT_CIRCUIT_OPS = frozenset({"sum2", "repro_sum", "log_sum_exp"})
+_ZERO_SHORT_CIRCUIT_OPS = frozenset(
+    {
+        "sum2",
+        "sum2_dim",
+        "mean2",
+        "mean2_dim",
+        "mean2_by",
+        "repro_sum",
+        "log_sum_exp",
+        "log_sum_exp_dim",
+    }
+)
 _SPARSE_LAYOUTS = frozenset(
     {
         torch.sparse_coo,
@@ -101,7 +132,17 @@ for _name in (
     "repro_sum",
     "dot2",
     "repro_dot",
+    "sum2_dim",
+    "mean2",
+    "mean2_dim",
+    "mean2_by",
+    "dot2_dim",
     "log_sum_exp",
+    "log_sum_exp_dim",
+    "log_softmax_dim",
+    "log1mexp",
+    "log_sigmoid",
+    "sigmoid",
     "ozaki2_matmul",
     "gemm_exact_residual",
     "erfcx",
@@ -402,7 +443,13 @@ def _install_dtensor_strategies(op_names: tuple[str, ...]) -> None:
 
     for op_name in op_names:
         elementwise = op_name in _ELEMENTWISE_OPS
-        overload = getattr(torch.ops.rgsafemath, op_name).default
+        namespace = getattr(torch.ops, "rgsafemath", None)
+        if namespace is None or not hasattr(namespace, op_name):
+            # The stable library does not define every Python kernel.
+            # Skip the missing schema instead of dropping the strategies
+            # already registered for the ops that do exist.
+            continue
+        overload = getattr(namespace, op_name).default
 
         def strategy(*args: object, _elementwise: bool = elementwise) -> list:
             from torch.distributed.tensor import Replicate, Shard

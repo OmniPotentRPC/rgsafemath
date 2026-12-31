@@ -29,7 +29,7 @@ const _: () = assert!(size_of::<Binary128>() == 16 && align_of::<Binary128>() ==
 pub fn binary128_add<'py>(
     a: &Bound<'py, PyAny>,
     b: &Bound<'py, PyAny>,
-    threads: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_threads)] threads: i64,
     out: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Array<'py>> {
     let py = a.py();
@@ -63,8 +63,8 @@ pub fn binary128_add<'py>(
 #[pyo3(signature = (values, threads=1, accumulate=0))]
 pub fn binary128_sum(
     values: &Bound<'_, PyAny>,
-    threads: i64,
-    accumulate: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_threads)] threads: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_accumulate)] accumulate: i64,
 ) -> PyResult<(u64, u64)> {
     let options = options(threads, accumulate)?;
     let values = words(values, "values")?;
@@ -89,8 +89,8 @@ pub fn binary128_sum(
 pub fn binary128_dot(
     x: &Bound<'_, PyAny>,
     y: &Bound<'_, PyAny>,
-    threads: i64,
-    accumulate: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_threads)] threads: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_accumulate)] accumulate: i64,
 ) -> PyResult<(u64, u64)> {
     let options = options(threads, accumulate)?;
     let (x, y) = (words(x, "x")?, words(y, "y")?);
@@ -100,6 +100,60 @@ pub fn binary128_dot(
         binary128::dot(xs, ys, options)
     });
     Ok((dot.lo, dot.hi))
+}
+
+/// Matrix product of the binary128 arrays ``a`` of shape ``(m, k, 2)`` and ``b`` of shape
+/// ``(k, n, 2)`` via Ozaki Scheme II CRT over 15-bit primes.
+///
+/// Returns a uint64 array of shape ``(m, n, 2)``.
+///
+/// >>> one = rgsafemath.binary128_from_f64(1.0)
+/// >>> two = rgsafemath.binary128_from_f64(2.0)
+/// >>> a = np.array([[one, two]], dtype=np.uint64)
+/// >>> b = np.array([[two], [one]], dtype=np.uint64)
+/// >>> rgsafemath.binary128_format(*rgsafemath.binary128_gemm_ozaki2(a, b)[0, 0])
+/// '4.00000000000000000000000000000000000e+0'
+#[pyfunction]
+#[pyo3(signature = (a, b, threads=1, *, out=None))]
+pub fn binary128_gemm_ozaki2<'py>(
+    a: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_threads)] threads: i64,
+    out: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Array<'py>> {
+    let py = a.py();
+    let opts = options(threads, 2)?;
+    let (a, b) = (integers(a, "a")?, integers(b, "b")?);
+    let [m, k, 2] = *a.shape() else {
+        return Err(value_error(format!(
+            "a must have the shape (m, k, 2), got {:?}",
+            a.shape()
+        )));
+    };
+    let [kb, n, 2] = *b.shape() else {
+        return Err(value_error(format!(
+            "b must have the shape (k, n, 2), got {:?}",
+            b.shape()
+        )));
+    };
+    if kb != k {
+        return Err(value_error(format!(
+            "a and b inner dimensions disagree: a has k={k}, b has k={kb}"
+        )));
+    }
+    let inputs = [addresses(&a), addresses(&b)];
+    let mut out = Output::<u64>::place(py, out, &[m, n, 2], &inputs)?;
+    let words_out = out.elements();
+    // SAFETY: the assertion above, and all bits are values of both types.
+    let c_slice =
+        unsafe { slice::from_raw_parts_mut(words_out.as_mut_ptr().cast(), words_out.len() / 2) };
+    let (a_slice, b_slice) = (numbers(&a), numbers(&b));
+    let work = m.saturating_mul(n).saturating_mul(k).saturating_mul(32);
+    run(py, work, || {
+        binary128::gemm_ozaki2(a_slice, b_slice, c_slice, m, n, k, opts)
+    })
+    .map_err(value_error)?;
+    out.finish()
 }
 
 /// The binary128 number nearest to the decimal or hexadecimal number ``text``.

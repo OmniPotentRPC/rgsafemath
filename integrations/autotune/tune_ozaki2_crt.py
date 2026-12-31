@@ -680,7 +680,7 @@ def _valid_profiles(results, keys: tuple[str, ...]) -> list[dict]:
         if not isinstance(row, dict) or "__error__" in row:
             continue
         timing = row.get("time")
-        if not isinstance(timing, (int, float)) or isinstance(timing, bool):
+        if not isinstance(timing, int | float) or isinstance(timing, bool):
             continue
         if not math.isfinite(float(timing)) or float(timing) <= 0.0:
             continue

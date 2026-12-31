@@ -52,6 +52,18 @@ def _samples() -> list[tuple[str, object, tuple[torch.Tensor, ...]]]:
 
 
 _SAMPLES = _samples()
+_OP_NAMES = {op: name for name, op, _args in _SAMPLES}
+
+
+def _checkable(op: object) -> object:
+    """opcheck requires an overload.
+
+    With the stable library loaded the public wrapper is a function. The
+    registered operator is ``torch.ops.rgsafemath``.
+    """
+    if isinstance(op, torch._ops.OpOverload):
+        return op
+    return getattr(torch.ops.rgsafemath, _OP_NAMES[op]).default
 
 
 def _as_noncontiguous(tensor: torch.Tensor) -> torch.Tensor:
@@ -74,7 +86,7 @@ def test_opcheck(
             )
         else:
             args = tuple(_as_noncontiguous(tensor) for tensor in args)
-    result = torch.library.opcheck(op, args, test_utils=_UTILS)
+    result = torch.library.opcheck(_checkable(op), args, test_utils=_UTILS)
     assert result == {key: "SUCCESS" for key in _UTILS}
 
 
@@ -88,7 +100,14 @@ def test_opcheck_zero_dim_elementwise(dtype: torch.dtype) -> None:
         (torch_ops.erfcx_deriv_op, (point, other)),
     ):
         assert op(*args).shape == ()
-        result = torch.library.opcheck(op, args, test_utils=_UTILS)
+        checked = _checkable(op)
+        check_args = args
+        if checked is not op and dtype != torch.float64:
+            # The C++ kernel is float64. The wrapper upcasts and casts back.
+            check_args = tuple(
+                tensor.detach().to(dtype=torch.float64).requires_grad_(True) for tensor in args
+            )
+        result = torch.library.opcheck(checked, check_args, test_utils=_UTILS)
         assert result == {key: "SUCCESS" for key in _UTILS}
 
 
@@ -102,5 +121,5 @@ def test_opcheck_bf16_sums() -> None:
         (torch_ops.sum2_op, (skipped,)),
         (torch_ops.repro_sum_op, (skipped,)),
     ):
-        result = torch.library.opcheck(op, args, test_utils=_UTILS)
+        result = torch.library.opcheck(_checkable(op), args, test_utils=_UTILS)
         assert result == {key: "SUCCESS" for key in _UTILS}

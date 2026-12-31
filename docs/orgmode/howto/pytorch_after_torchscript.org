@@ -158,25 +158,24 @@ That page documents =grad=, =vmap=, and =vjp=.
 It says those transforms compose.
 The 2.16 release notes also mention =torch.func.jvp=.
 PyTorch 2.16 has no Python =register_jvp=.
-These ops install a single-level autograd kernel.
+These ops install one autograd kernel that runs once per active transform.
 =setup_context= is present, so =grad= and =jacrev= accept the raw op.
-=jvp= and =jacfwd= linearize the registered backward.
+=jvp= and =jacfwd= apply the transpose of the registered backward.
 A scalar reduction contracts that backward with =repro_dot=.
 =torch.sum= would drop a cancelled unit.
 =jvp= of =repro_sum([1e16, 1, -1e16])= along itself is 1.
-=vmap= is registered for all ten ops.
+=vmap= is registered for every op.
 The batch dimension is not folded into a reduction.
-=jvp(grad(op))= raises =RuntimeError=.
-The message says the composition is refused.
-It does not return a silent zero tangent.
-=jvp(jvp(op))= and =jacfwd(jacfwd(op))= are refused the same way.
-=jacrev(jacrev(op))=, =jacrev(grad(op))=, and =grad(grad(op))= are refused too.
-The op output carries only the inner reverse level.
-An outer derivative would hold that output fixed and drop the chain.
-For a second derivative, call =torch.autograd.grad= with ~create_graph=True~.
-=torch.func= reverse mode is refused on a tensor that autograd records.
-An outer =backward= would hold the op output fixed the same way.
-For a first derivative, detach that input or use =torch.no_grad()=.
+Each transform records the op at its own level.
+Two transforms therefore nest in any order.
+=hessian=, =jacrev(jacrev(op))=, and =jacfwd(jacfwd(op))= agree.
+The tests compare every op with a =torch= formula in five nestings.
+They also compare third derivatives.
+A backward spreads its cotangent with =broadcast_dim=.
+The adjoint of that op is =sum2_dim=.
+The reductions inside a second derivative are compensated too.
+A plain =backward= through =torch.func.grad(op)= reaches the op output too.
+=torch.compile= of a function that calls =hessian= gives the eager values.
 =jvp= when the input already requires grad keeps the reverse edge.
 
 * Write ONNX

@@ -11,7 +11,7 @@
 
 use core::arch::wasm32::*;
 
-use crate::eft::{Sum2, finish_dot, finish_sum, fma_f64, settle_rows, two_prod_fma, two_sum};
+use crate::eft::{Sum2, finish_dot, fma_f64, settle_rows, two_prod_fma, two_sum};
 
 #[inline(always)]
 unsafe fn load2(ptr: *const f64) -> v128 {
@@ -193,9 +193,9 @@ fn finish_max(value: v128) -> f64 {
     if hi > lo { hi } else { lo }
 }
 
-/// `n >= 8`. The lane tree matches [`crate::eft::sum2_canonical_scalar`].
+/// `n >= 8`. The lane tree matches [`crate::eft::sum2_canonical_acc`].
 #[inline]
-pub(crate) unsafe fn sum2_simd128(values: &[f64]) -> f64 {
+pub(crate) unsafe fn sum2_simd128(values: &[f64]) -> Sum2 {
     let n = values.len();
     let ptr = values.as_ptr();
     let mut sum = [zero(); 4];
@@ -242,7 +242,7 @@ pub(crate) unsafe fn sum2_simd128(values: &[f64]) -> f64 {
         acc.step(unsafe { *ptr.add(i) });
         i += 1;
     }
-    finish_sum(acc.raw_sum(), acc.raw_comp(), values)
+    acc
 }
 
 /// `n >= 8` and the slices have one length.
@@ -693,8 +693,12 @@ mod tests {
             infinite[n - 2] = f64::INFINITY;
             for values in [cancel, normal, wide, large, infinite] {
                 let simd = unsafe { sum2_simd128(&values) };
-                let scalar = crate::eft::sum2_canonical_scalar(&values);
-                assert!(same(simd, scalar), "sum2 n={}", values.len());
+                let scalar = crate::eft::sum2_canonical_acc(&values);
+                assert!(
+                    same(simd.value(), scalar.value()),
+                    "sum2 n={}",
+                    values.len()
+                );
                 let simd = unsafe { dot2_simd128(&values, &values) };
                 let scalar = crate::eft::dot2_canonical_scalar(&values, &values);
                 assert!(same(simd, scalar), "dot2 n={}", values.len());

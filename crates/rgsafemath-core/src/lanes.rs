@@ -127,6 +127,11 @@ pub trait Lanes:
     fn pick(bits: Self, pair: &'static [u64; 2]) -> Self {
         Self::blend(bits, Self::splat_bits(pair[0]), Self::splat_bits(pair[1]))
     }
+    /// `a` in the lanes with the sign bit of `mask` set, `b` in the others.
+    #[inline(always)]
+    fn select(mask: Self, a: Self, b: Self) -> Self {
+        Self::blend(mask.shr_bits::<63>(), b, a)
+    }
     /// Flips the sign of the lanes with bit number `bit` of `bits` set. Bit 63 is the
     /// sign of `bits`.
     fn negate_by_bit(self, bits: Self, bit: u32) -> Self;
@@ -2186,6 +2191,8 @@ pub(crate) mod neon {
         lanes
     }
 
+    /// # Safety
+    /// This binary was compiled with NEON.
     #[target_feature(enable = "neon")]
     #[inline(never)]
     fn separate_neon<V: Vector, F: Kernel<OUT>, const OUT: usize>(x: V) -> [V; OUT] {
@@ -2193,11 +2200,13 @@ pub(crate) mod neon {
     }
 
     #[inline(always)]
-    fn eval_lanes<V: Vector, F: Kernel<OUT>, const OUT: usize>(x: V) -> ([V; OUT], Option<V>) {
+    unsafe fn eval_lanes<V: Vector, F: Kernel<OUT>, const OUT: usize>(
+        x: V,
+    ) -> ([V; OUT], Option<V>) {
         if !F::SEPARATE {
             return F::eval_checked(x);
         }
-        (separate_neon::<V, F, OUT>(x), None)
+        (unsafe { separate_neon::<V, F, OUT>(x) }, None)
     }
 
     #[inline(always)]

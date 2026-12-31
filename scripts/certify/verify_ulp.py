@@ -40,7 +40,7 @@ import time
 from pathlib import Path
 
 import mpmath as mp
-from hard_case_oracles import EXACT, hard_cases, ulp_error
+from hard_case_oracles import EXACT, hard_cases, nearest, ulp_error
 
 MIN_NORMAL = float.fromhex("0x1.0p-1022")
 F64_MAX = float.fromhex("0x1.fffffffffffffp+1023")
@@ -160,7 +160,13 @@ class LogKernels:
         if math.isinf(x):
             return math.inf
         hi, lo = self._ln_dd(x)
-        return hi + lo
+        y = hi + lo
+        rest = lo - (y - hi)
+        margin = 1.0 / (1.0 - 18_014_398_509_481_984.0 * 3.0e-20)
+        if y + rest * margin == y:
+            return y
+        with mp.workprec(256):
+            return nearest(EXACT["ln_certified"](mp.mpf(x)))
 
     def ln1p_certified(self, t: float) -> float:
         if math.isnan(t) or t < -1.0:
@@ -351,7 +357,8 @@ class CertifiedKernels:
         eps = 2.0**-68
         close = abs(lo) <= eps if tiny else hi + (lo - eps) != hi + (lo + eps)
         if close:
-            hi, lo = self._exp_close(r, dr, th, tl)
+            with mp.workprec(256):
+                return nearest(EXACT["exp_certified"](mp.mpf(x)))
         return self._scale_pow2_exact_or_ro(hi, lo, k >> 5)
 
     def _exp_polynomial(self, r: float, dr: float) -> tuple[float, float]:

@@ -14,9 +14,66 @@ fn main() {
     let three = Binary128::ONE.fma(Binary128::TWO, Binary128::ONE);
     assert_eq!(three, Binary128::from_f64(3.0));
     println!("binary128 self-check passed");
+    recorded_bits();
     if std::env::args().any(|arg| arg == "--bench") {
         bench();
     }
+}
+
+/// In-tree narrow and mixed dots, length 16384.
+/// Plain and reproducible accumulation differ in the low limb.
+/// A reproducible dot does not change when four threads are requested.
+fn recorded_bits() {
+    let (x, y) = narrow_pair(16_384, 3, 9);
+    let plain = dot(&x, &y, plain_opts(1));
+    let repro = dot(&x, &y, repro_opts(1));
+    let repro4 = dot(&x, &y, repro_opts(4));
+    assert_eq!(
+        (plain.hi, plain.lo),
+        (0x4020_63a3_1587_b9cf, 0xe3a7_671f_3b3d_d1b3)
+    );
+    assert_eq!(
+        (repro.hi, repro.lo),
+        (0x4020_63a3_1587_b9cf, 0xe3a7_671f_3b3d_d1d8)
+    );
+    assert_eq!(repro4, repro);
+    let (x, y) = mixed_pair(16_384, 21);
+    let plain = dot(&x, &y, plain_opts(1));
+    let repro = dot(&x, &y, repro_opts(1));
+    let repro4 = dot(&x, &y, repro_opts(4));
+    println!(
+        "mixed seed 21 n 16384 bits {:016x}:{:016x}",
+        repro.hi, repro.lo
+    );
+    assert_eq!(
+        (plain.hi, plain.lo),
+        (0x4025_f4c1_ae44_c5b6, 0x3134_9727_23b4_c50d)
+    );
+    assert_eq!(
+        (repro.hi, repro.lo),
+        (0x4025_f4c1_ae44_c5b6, 0x3134_9727_23b4_c51d)
+    );
+    assert_eq!(repro4, repro);
+}
+
+fn narrow_pair(n: usize, salt_x: u64, salt_y: u64) -> (Vec<Binary128>, Vec<Binary128>) {
+    let mut x = Vec::with_capacity(n);
+    let mut y = Vec::with_capacity(n);
+    for i in 0..n {
+        let sx = salt_x.wrapping_add((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let sy = salt_y.wrapping_add((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let fx = 0x3ff0 + ((sx >> 17) & 31);
+        let fy = 0x3ff0 + ((sy >> 17) & 31);
+        x.push(Binary128::from_bits(
+            sx,
+            ((sx & 4) << 61) | (fx << 48) | (sx & 0x0000_ffff_ffff_ffff),
+        ));
+        y.push(Binary128::from_bits(
+            sy,
+            ((sy & 4) << 61) | (fy << 48) | (sy & 0x0000_ffff_ffff_ffff),
+        ));
+    }
+    (x, y)
 }
 
 fn bench() {

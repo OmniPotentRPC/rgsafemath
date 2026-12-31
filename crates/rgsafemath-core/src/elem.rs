@@ -65,6 +65,12 @@ pub(crate) fn pow2_normal(m: i32) -> f64 {
     f64::from_bits(((m + 1023) as u64) << 52)
 }
 
+/// Set the quiet-NaN bit (`1 << 51`) without raising floating-point exceptions.
+#[inline(always)]
+pub(crate) fn quiet_nan(x: f64) -> f64 {
+    f64::from_bits(x.to_bits() | (1u64 << 51))
+}
+
 /// Scale positive `(hi + lo)` (with `|hi| >= |lo|`) by `2^m` with single
 /// rounding across both normal and subnormal ranges.
 ///
@@ -1099,7 +1105,7 @@ fn exp_subnormal(hi: f64, lo: f64, m: i32) -> f64 {
 #[inline(always)]
 fn exp_boundary_inline(x: f64) -> f64 {
     if x.is_nan() {
-        return x;
+        return quiet_nan(x);
     }
     if x > EXP_OVF_THRESHOLD {
         return f64::INFINITY;
@@ -1346,7 +1352,10 @@ pub(crate) fn expm1_dd(x: f64) -> (f64, f64) {
 /// Body of [`expm1_certified`].
 #[inline(always)]
 pub(crate) fn expm1_inline(x: f64) -> f64 {
-    if x.is_nan() || x == 0.0 {
+    if x.is_nan() {
+        return quiet_nan(x);
+    }
+    if x == 0.0 {
         return x;
     }
     if x > EXP_OVF_THRESHOLD {
@@ -1595,7 +1604,10 @@ fn mul_hi_lo(a_hi: f64, a_lo: f64, b_hi: f64, b_lo: f64) -> (f64, f64) {
 /// Body of [`atan_certified`].
 #[inline(always)]
 fn atan_inline(x: f64) -> f64 {
-    if x.is_nan() || x == 0.0 {
+    if x.is_nan() {
+        return quiet_nan(x);
+    }
+    if x == 0.0 {
         return x;
     }
     let ax = abs_f64(x);
@@ -2504,7 +2516,7 @@ pub fn atan2_certified_slice_parallel(ys: &[f64], xs: &[f64], out: &mut [f64]) {
 #[inline(always)]
 fn half_minus_atan_over_pi_inline(t: f64) -> f64 {
     if t.is_nan() {
-        return t;
+        return quiet_nan(t);
     }
     if t == f64::INFINITY {
         return 0.0;

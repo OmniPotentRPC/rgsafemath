@@ -4153,9 +4153,24 @@ pub fn robust_complex_div(ar: f64, ai: f64, br: f64, bi: f64) -> (f64, f64) {
         return (0.0, 0.0);
     }
     if !aa.is_finite() || !ab.is_finite() {
-        // Defer non-finite inputs to IEEE-754 arithmetic
-        let denom = br * br + bi * bi;
-        return ((ar * br + ai * bi) / denom, (ai * br - ar * bi) / denom);
+        // C99 Annex G section G.5.1 rules for infinite complex operands.
+        if ab.is_infinite() && aa.is_finite() {
+            let br_i = copysign_f64(if br.is_infinite() { 1.0 } else { 0.0 }, br);
+            let bi_i = copysign_f64(if bi.is_infinite() { 1.0 } else { 0.0 }, bi);
+            return (0.0 * (ar * br_i + ai * bi_i), 0.0 * (ai * br_i - ar * bi_i));
+        }
+        if aa.is_infinite() && ab.is_finite() {
+            let exp_b = normalize_exponent(ab);
+            let c = ldexp_f64(br, -exp_b);
+            let d = ldexp_f64(bi, -exp_b);
+            let ar_i = copysign_f64(if ar.is_infinite() { 1.0 } else { 0.0 }, ar);
+            let ai_i = copysign_f64(if ai.is_infinite() { 1.0 } else { 0.0 }, ai);
+            return (
+                f64::INFINITY * (ar_i * c + ai_i * d),
+                f64::INFINITY * (ai_i * c - ar_i * d),
+            );
+        }
+        return (f64::NAN, f64::NAN);
     }
     let exp_a = normalize_exponent(aa);
     let exp_b = normalize_exponent(ab);

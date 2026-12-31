@@ -37,7 +37,7 @@ use crate::eft::{Sum2, fma_dispatch, fma_f64, sum2, two_prod_fma};
 use crate::elem::{
     abs_f64, copysign_f64, exp_certified, exp_certified_slice, exp_dd, exp_dd_unscaled,
     exp_dd_unscaled_lanes, exp_fine_dd, exp_inline, ln_dd, ln_inline, ln1p_certified, ln1p_dd,
-    pow2_normal, scale_pow2_exact_or_ro,
+    pow2_normal, quiet_nan, scale_pow2_exact_or_ro,
 };
 use crate::elem::{exp_close_unscaled, exp_scale_exponent};
 use crate::lanes::{
@@ -330,7 +330,7 @@ fn exp_square_dd(x: f64) -> ((f64, f64), i32) {
 #[inline(always)]
 fn erfcx_inline(x: f64) -> f64 {
     if x.is_nan() {
-        return x;
+        return quiet_nan(x);
     }
     if x == f64::INFINITY {
         return 0.0;
@@ -393,7 +393,7 @@ impl Kernel<1> for ErfcxDeriv {
 #[inline(always)]
 fn erfcx_deriv_certified_inline(x: f64) -> f64 {
     if x.is_nan() {
-        return x;
+        return quiet_nan(x);
     }
     if x > 1.0e15 {
         // The exact value is below half of the smallest binary64 number.
@@ -607,7 +607,7 @@ fn correct_square<L: Lanes>(e: (L, L), l: L) -> (L, L) {
 #[inline(always)]
 fn erfc_inline(x: f64) -> f64 {
     if x.is_nan() {
-        return x;
+        return quiet_nan(x);
     }
     let ax = abs_f64(x);
     if ax <= 0.5 {
@@ -644,7 +644,10 @@ fma_dispatch! {
 /// Body of [`erf_certified`].
 #[inline(always)]
 fn erf_inline(x: f64) -> f64 {
-    if x.is_nan() || x == 0.0 {
+    if x.is_nan() {
+        return quiet_nan(x);
+    }
+    if x == 0.0 {
         return x;
     }
     let ax = abs_f64(x);
@@ -1129,7 +1132,7 @@ fn lambert_log_correction(w: f64, lz: (f64, f64)) -> f64 {
 #[inline(always)]
 fn lambert_w0_inline(z: f64) -> f64 {
     if z.is_nan() {
-        return z;
+        return quiet_nan(z);
     }
     if z == f64::INFINITY {
         return f64::INFINITY;
@@ -1369,7 +1372,7 @@ fn phi1_inline(x: f64) -> f64 {
         return Phi1::eval(x)[0];
     }
     if x.is_nan() {
-        return x;
+        return quiet_nan(x);
     }
     // exp(-45) < 2^-64
     if x < -45.0 {
@@ -1404,7 +1407,7 @@ fn phi2_inline(x: f64) -> f64 {
         return Phi2::eval(x)[0];
     }
     if x.is_nan() {
-        return x;
+        return quiet_nan(x);
     }
     if x < -1.0e18 {
         return -1.0 / x;
@@ -1849,7 +1852,7 @@ fn log_add_exp_inline(a: f64, b: f64) -> f64 {
     let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
     let (d, d_lo) = two_sum(lo, -hi);
     if d <= -746.0 {
-        return hi;
+        return hi + 0.0;
     }
     if d < -700.0 {
         // exp(d) is below 2^-1009.

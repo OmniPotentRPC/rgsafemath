@@ -4,6 +4,14 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- `dot2` with AVX-512 stops a proof early when it cannot hold.
+  A block of `2048` products that failed its proof was added twice before.
+  On a Xeon, 512 to 4096 products of both signs take about `0.55` to `0.8`
+  times as long.
+  The bits stay the same.
+  `gemv_dot2` and `dot2_rows` gain where the proof of a row fails.
+
 ## [0.26.0] - 2026-12-31
 
 ### Added

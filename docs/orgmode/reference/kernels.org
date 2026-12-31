@@ -1385,6 +1385,9 @@ On AVX-512, =dot2= uses one product step on a proved tail.
 The sign test is one or of the product sign bits.
 A negative lane or a negative product uses the mixed-sign bound.
 A chunk that fails that proof returns to Knuth's two-sum.
+The step looks at the proof after 32, 128 and 512 entries of a chunk.
+It stops there when the products so far rule the proof out.
+Rounding at the limit can leave the stop to a later look.
 =ReduceProof::Knuth= still selects that two-sum tail.
 The default proof uses the proved tail and honors a non-default prefix.
 The dominating dot uses that proved tail and honors the prefix.

@@ -2589,6 +2589,8 @@ fn dot_chunk_proved(lane_min: f64, prod_max: f64, steps: usize, same_sign: bool)
 /// A product that underflows to zero has a residual of zero on both steps.
 /// `FLOOR` is a [`ProductFloor`] discriminant.
 /// A chunk that fails is added with Knuth's two-sum, and so is the rest.
+/// Looks after 32, 128 and 512 entries stop a chunk early when its products so far rule
+/// out the proof, apart from rounding at the limit.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
 unsafe fn dot2_avx512_dominating<const ON: bool, const FLOOR: u8>(
@@ -2602,8 +2604,9 @@ unsafe fn dot2_avx512_dominating<const ON: bool, const FLOOR: u8>(
         __m512d, __m512i, __mmask8, _CMP_NEQ_UQ, _mm512_add_pd, _mm512_and_si512,
         _mm512_castpd_si512, _mm512_cmp_pd_mask, _mm512_cmpeq_epi64_mask, _mm512_cmpgt_epu64_mask,
         _mm512_fmsub_pd, _mm512_loadu_pd, _mm512_max_epu64, _mm512_min_epu64, _mm512_mul_pd,
-        _mm512_or_si512, _mm512_set1_epi64, _mm512_setzero_pd, _mm512_setzero_si512,
-        _mm512_storeu_pd, _mm512_storeu_si512, _mm512_sub_epi64, _mm512_sub_pd, _mm512_xor_si512,
+        _mm512_or_si512, _mm512_reduce_max_epu64, _mm512_reduce_min_epu64, _mm512_set1_epi64,
+        _mm512_setzero_pd, _mm512_setzero_si512, _mm512_sub_epi64, _mm512_sub_pd,
+        _mm512_test_epi64_mask, _mm512_xor_si512,
     };
 
     #[inline(always)]
@@ -2621,28 +2624,12 @@ unsafe fn dot2_avx512_dominating<const ON: bool, const FLOOR: u8>(
 
     #[inline(always)]
     unsafe fn hmax_u64(v: __m512i) -> u64 {
-        let mut a = [0_u64; 8];
-        unsafe { _mm512_storeu_si512(a.as_mut_ptr().cast(), v) };
-        let mut m = a[0];
-        for &w in &a[1..] {
-            if w > m {
-                m = w;
-            }
-        }
-        m
+        unsafe { _mm512_reduce_max_epu64(v) }
     }
 
     #[inline(always)]
     unsafe fn hmin_u64(v: __m512i) -> u64 {
-        let mut a = [0_u64; 8];
-        unsafe { _mm512_storeu_si512(a.as_mut_ptr().cast(), v) };
-        let mut m = a[0];
-        for &w in &a[1..] {
-            if w < m {
-                m = w;
-            }
-        }
-        m
+        unsafe { _mm512_reduce_min_epu64(v) }
     }
 
     /// `hb - 1` is below `DOT_PROD_MIN - 1` when `hb` is a nonzero magnitude
@@ -2751,22 +2738,10 @@ unsafe fn dot2_avx512_dominating<const ON: bool, const FLOOR: u8>(
         }
         let end = aligned.min(i + DOT_PROOF_CHUNK);
         let steps = (end - i) / 16;
-        let mut lanes = [0.0_f64; 16];
-        unsafe {
-            _mm512_storeu_pd(lanes.as_mut_ptr(), p0);
-            _mm512_storeu_pd(lanes.as_mut_ptr().add(8), p1);
-        }
-        let mut lane_min = lanes[0].abs();
-        let mut lanes_finite = lanes[0].is_finite();
-        for &v in &lanes[1..] {
-            let av = v.abs();
-            if av < lane_min {
-                lane_min = av;
-            }
-            lanes_finite &= v.is_finite();
-        }
-        let s0 = _mm512_and_si512(_mm512_castpd_si512(p0), sign_mask);
-        let s1 = _mm512_and_si512(_mm512_castpd_si512(p1), sign_mask);
+        let l0 = _mm512_and_si512(_mm512_castpd_si512(p0), abs_mask);
+        let l1 = _mm512_and_si512(_mm512_castpd_si512(p1), abs_mask);
+        let lane_min = f64::from_bits(unsafe { hmin_u64(_mm512_min_epu64(l0, l1)) });
+        let lane_max = f64::from_bits(unsafe { hmax_u64(_mm512_max_epu64(l0, l1)) });
         let mut sp0 = p0;
         let mut sc0 = c0;
         let mut sp1 = p1;
@@ -2778,6 +2753,15 @@ unsafe fn dot2_avx512_dominating<const ON: bool, const FLOOR: u8>(
         let mut bits = zero;
         let mut signs = zero;
         let mut j = i;
+        let mut look = i + 32;
+        let lane_signs = _mm512_and_si512(
+            _mm512_or_si512(_mm512_castpd_si512(p0), _mm512_castpd_si512(p1)),
+            sign_mask,
+        );
+        // The largest product that each bound of the proof allows, up to rounding.
+        let mixed_min = lane_min / (2 * (steps + 1)) as f64;
+        let same_limit = _mm512_set1_epi64(lane_min.to_bits() as i64);
+        let mixed_limit = _mm512_set1_epi64(mixed_min.to_bits() as i64);
         unsafe {
             // Two 16-element steps per turn. Each lane still adds its products
             // in order. The sign word is one or, not a compare on every lane.
@@ -2901,6 +2885,25 @@ unsafe fn dot2_avx512_dominating<const ON: bool, const FLOOR: u8>(
                     bits = differ(bits, v1, h3);
                 }
                 j += 32;
+                // Look at the proof after 32, 128 and 512 entries. The largest product only grows
+                // and a sign bit stays set, so a bound that fails here fails at the end too.
+                if j == look {
+                    look = i + 4 * (j - i);
+                    let negative = _mm512_or_si512(signs, lane_signs);
+                    let same_sign = _mm512_test_epi64_mask(negative, sign_mask) == 0;
+                    let limit = if same_sign { same_limit } else { mixed_limit };
+                    // A product above the limit can fail the bound, which then decides.
+                    if _mm512_cmpgt_epu64_mask(mx, limit) != 0 {
+                        let prod_max = f64::from_bits(hmax_u64(mx));
+                        if !dot_chunk_proved(lane_min, prod_max, steps, same_sign) {
+                            speculating = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !speculating {
+                continue;
             }
             while j + 16 <= end {
                 serial_prefetch::<ON>(px, j, ahead, n, hint);
@@ -2975,18 +2978,8 @@ unsafe fn dot2_avx512_dominating<const ON: bool, const FLOOR: u8>(
         }
         let mxb = unsafe { hmax_u64(mx) };
         // A negative lane or a negative product can shrink a sum, so the
-        // proof uses the mixed-sign bound. Zeros keep a clear sign bit.
-        let flip = u8::from(unsafe {
-            let signs = if FLOOR == ProductFloor::Rescan as u8
-                || FLOOR == ProductFloor::Dropped as u8
-                || FLOOR == ProductFloor::Bits as u8
-            {
-                _mm512_and_si512(signs, sign_mask)
-            } else {
-                signs
-            };
-            hmax_u64(signs) != 0 || hmax_u64(_mm512_or_si512(s0, s1)) != 0
-        });
+        // proof uses the mixed-sign bound. A negative zero keeps its sign bit.
+        let same_sign = _mm512_test_epi64_mask(_mm512_or_si512(signs, lane_signs), sign_mask) == 0;
         let prod_max = f64::from_bits(mxb);
         // A nonzero product below DOT_PROD_MIN drops the multiplication
         // residual. That chunk stays on two-sum.
@@ -3028,7 +3021,7 @@ unsafe fn dot2_avx512_dominating<const ON: bool, const FLOOR: u8>(
             mnb >= DOT_PROD_MIN.to_bits() - 1
         };
         let band = floor_ok && mxb < 0x7ff0_0000_0000_0000 && mxb <= DOT_PROD_MAX.to_bits();
-        if lanes_finite && band && dot_chunk_proved(lane_min, prod_max, steps, flip == 0) {
+        if lane_max.is_finite() && band && dot_chunk_proved(lane_min, prod_max, steps, same_sign) {
             p0 = sp0;
             c0 = sc0;
             p1 = sp1;
@@ -5928,6 +5921,31 @@ mod tests {
                         assert_eq!(got.to_bits(), old.to_bits(), "avx2 n={n}");
                         assert_eq!(got.to_bits(), want.to_bits(), "scalar n={n}");
                     }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[test]
+    fn a_product_that_ends_the_proof_keeps_twosum_bits() {
+        if !isa_flags().avx512f {
+            return;
+        }
+        // The proof is looked at 32, 128 and 512 entries after the prefix.
+        let start = DOT_TWOSUM_PREFIX;
+        for n in [start + 32, start + 47, start + 600, start + 2048 + 40] {
+            let y: Vec<f64> = (0..n).map(|i| 0.2 + (i % 89) as f64 * 0.01).collect();
+            for at in [0, 15, 31, 32, 127, 128, 511, 512, 2047, 2048] {
+                for scale in [-1.0, -1.0e-9, 40.0, 1.0e3, 1.0e290] {
+                    let mut x: Vec<f64> = (0..n).map(|i| 0.1 + (i % 97) as f64 * 0.01).collect();
+                    let Some(v) = x.get_mut(start + at) else {
+                        continue;
+                    };
+                    *v *= scale;
+                    let want = unsafe { dot2_avx512_twosum::<false>(&x, &y, 0, 0) };
+                    let got = dot2(&x, &y);
+                    assert_eq!(got.to_bits(), want.to_bits(), "n={n} at={at} scale={scale}");
                 }
             }
         }

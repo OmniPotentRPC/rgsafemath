@@ -15,6 +15,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 ### Changed
 - `sincospi_certified_slice` takes vector instructions from two numbers on.
 - `atan2_certified` and its slice divide less often, with the same bits.
+- `angle_rad` and `acute_angle_rad` handle vectors of length 3 in one function.
+  The bits stay the same.
 
 ## [0.25.0] - 2026-12-30
 

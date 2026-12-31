@@ -3254,6 +3254,47 @@ pub fn angle_rad(x: &[f64], y: &[f64]) -> f64 {
     angle_rad_with_norms(x, y).0
 }
 
+/// Body of [`angle3`]. The norms, the chords and the arctangent share one
+/// frame, with the operations of the general path in the same order.
+#[inline(always)]
+fn angle3_inline<const FUSED: bool>(
+    x: &[f64; 3],
+    y: &[f64; 3],
+    acute: bool,
+) -> Option<(f64, f64, f64)> {
+    let norm = |v: &[f64; 3]| {
+        let (maxv, acc) = blue_norm2_pass_scalar(v);
+        finish_fast(maxv, acc).filter(|n| (NORM_SAFE_MIN..=NORM_SAFE_MAX).contains(n))
+    };
+    let (nx, ny) = (norm(x)?, norm(y)?);
+    let (max_d, diff_sq, max_s, sum_sq) = chord_pass_safe_scalar(x, y, 1.0 / nx, 1.0 / ny);
+    if max_d < NORM_SAFE_MIN || max_s < NORM_SAFE_MIN {
+        return None;
+    }
+    let nd = sqrt_f64(diff_sq.value().max(0.0));
+    let ns = sqrt_f64(sum_sq.value().max(0.0));
+    let (num, den) = if acute && nd > ns { (ns, nd) } else { (nd, ns) };
+    Some((2.0 * atan2_inline::<FUSED>(num, den), nx, ny))
+}
+
+fma_dispatch! {
+    /// Angle of two space vectors with both norms. `None` leaves a zero, a
+    /// non-finite value, an extreme norm and a vanishing chord to the general path.
+    pub fn angle3(x: &[f64; 3], y: &[f64; 3], acute: bool) -> Option<(f64, f64, f64)> {
+        fused => angle3_inline::<true>(x, y, acute),
+        other => angle3_inline::<false>(x, y, acute),
+    }
+}
+
+/// [`angle3`] for slices of length 3.
+#[inline(always)]
+fn angle3_slices(x: &[f64], y: &[f64], acute: bool) -> Option<(f64, f64, f64)> {
+    match (x.try_into(), y.try_into()) {
+        (Ok(x), Ok(y)) => angle3(x, y, acute),
+        _ => None,
+    }
+}
+
 /// Angle in radians together with both input Euclidean norms.
 ///
 /// The angle matches [`angle_rad`]. Each norm matches [`blue_norm2`] on that
@@ -3262,6 +3303,9 @@ pub fn angle_rad(x: &[f64], y: &[f64]) -> f64 {
 pub fn angle_rad_with_norms(x: &[f64], y: &[f64]) -> (f64, f64, f64) {
     if x.len() != y.len() {
         return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    if let Some(result) = angle3_slices(x, y, false) {
+        return result;
     }
     let nx = blue_norm2(x);
     let ny = blue_norm2(y);
@@ -3293,6 +3337,9 @@ pub fn acute_angle_rad(x: &[f64], y: &[f64]) -> f64 {
 pub fn acute_angle_rad_with_norms(x: &[f64], y: &[f64]) -> (f64, f64, f64) {
     if x.len() != y.len() {
         return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    if let Some(result) = angle3_slices(x, y, true) {
+        return result;
     }
     let nx = blue_norm2(x);
     let ny = blue_norm2(y);
@@ -6191,6 +6238,47 @@ mod tests {
         assert!(wide > core::f64::consts::FRAC_PI_2);
         assert!(ang <= core::f64::consts::FRAC_PI_2);
         assert_ne!(ang.to_bits(), wide.to_bits());
+    }
+
+    #[test]
+    fn short_angles_match_the_general_path() {
+        let general = |x: &[f64], y: &[f64], acute: bool| {
+            let (nx, ny) = (blue_norm2(x), blue_norm2(y));
+            let angle = chord_from_norms(x, y, nx, ny).map_or(f64::NAN, |(nd, ns)| {
+                let swap = acute && nd > ns;
+                let (num, den) = if swap { (ns, nd) } else { (nd, ns) };
+                2.0 * atan2_certified(num, den)
+            });
+            (angle, nx, ny)
+        };
+        let bits = |t: (f64, f64, f64)| (t.0.to_bits(), t.1.to_bits(), t.2.to_bits());
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut unit = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 * f64::EPSILON - 1.0
+        };
+        let scales = [1.0, 1e-9, 1e130, 1e150, 1e-130, 1e-160, 1e-310, 0.0];
+        let mut pairs: Vec<([f64; 3], [f64; 3])> = vec![
+            ([f64::NAN, 1.0, 0.0], [1.0, 0.0, 0.0]),
+            ([1.0, f64::INFINITY, 0.0], [1.0, 0.0, 0.0]),
+            ([1.0, 0.0, 0.0], [0.0; 3]),
+        ];
+        for i in 0..20_000 {
+            let x = [unit(), unit(), unit()];
+            let y = [unit(), unit(), unit()];
+            let (s, t) = (scales[i % 8], scales[(i / 8) % 8]);
+            pairs.push((x.map(|v| v * s), y.map(|v| v * t)));
+            pairs.push((x, core::array::from_fn(|k| t * y[k] + x[k])));
+            pairs.push((x, core::array::from_fn(|k| t * y[k] - x[k])));
+        }
+        for (x, y) in &pairs {
+            let (got, want) = (angle_rad_with_norms(x, y), general(x, y, false));
+            assert_eq!(bits(got), bits(want), "{x:?} {y:?}");
+            let (got, want) = (acute_angle_rad_with_norms(x, y), general(x, y, true));
+            assert_eq!(bits(got), bits(want), "acute {x:?} {y:?}");
+        }
     }
 
     #[test]

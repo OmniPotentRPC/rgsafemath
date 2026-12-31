@@ -5,6 +5,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+mod assignment;
 mod binary128;
 mod buffers;
 mod ordered;

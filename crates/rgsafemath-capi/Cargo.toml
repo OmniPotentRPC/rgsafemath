@@ -25,6 +25,7 @@ par = ["rgsafemath-core/par"]
 capi = []
 
 [dependencies]
+rgsafemath-algo = { workspace = true }
 rgsafemath-core = { workspace = true, features = ["std"] }
 
 [package.metadata.capi.header]

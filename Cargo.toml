@@ -24,6 +24,7 @@ categories = ["science", "mathematics", "algorithms"]
 
 [workspace.dependencies]
 rgsafemath-core = { path = "crates/rgsafemath-core", version = "0.25.0", default-features = false }
+rgsafemath-algo = { path = "crates/rgsafemath-algo", version = "0.25.0" }
 ndarray = "0.17"
 rayon = "1.12"
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }

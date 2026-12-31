@@ -621,6 +621,7 @@ dependencies = [
 name = "rgsafemath-capi"
 version = "0.25.0"
 dependencies = [
+ "rgsafemath-algo",
  "rgsafemath-core",
 ]
 

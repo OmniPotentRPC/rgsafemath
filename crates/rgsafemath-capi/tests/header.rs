@@ -12,8 +12,9 @@ const HEADERS: [&str; 2] = [
 ];
 
 /// The exported functions, and the structures that they take or return.
-const SOURCES: [&str; 13] = [
+const SOURCES: [&str; 14] = [
     include_str!("../src/lib.rs"),
+    include_str!("../src/assignment.rs"),
     include_str!("../src/binary128.rs"),
     include_str!("../src/ordered.rs"),
     include_str!("../src/partial.rs"),
@@ -29,7 +30,7 @@ const SOURCES: [&str; 13] = [
 ];
 
 /// Names in Rust and in C, where they differ.
-const NAMES: [(&str, &str); 35] = [
+const NAMES: [(&str, &str); 36] = [
     ("f64", "double"),
     ("f32", "float"),
     ("usize", "size_t"),
@@ -71,6 +72,10 @@ const NAMES: [(&str, &str); 35] = [
         "rgsafemath_cluster_subspace_bound_t",
     ),
     ("GsvdCertBound", "rgsafemath_gsvd_cert_bound_t"),
+    (
+        "RgsafemathAssignmentConfig",
+        "rgsafemath_assignment_config_t",
+    ),
 ];
 
 /// `text` without the parts from each `open` to the next `close`.
@@ -229,7 +234,7 @@ fn structures() {
             count += 1;
         }
     }
-    assert_eq!(count, 24);
+    assert_eq!(count, 25);
 }
 
 #[test]

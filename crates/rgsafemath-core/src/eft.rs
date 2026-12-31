@@ -19,7 +19,7 @@
 use crate::environment::in_default;
 use crate::exact::product_like;
 use crate::repro::{repro_dot, repro_sum};
-use crate::shared::for_rows;
+use crate::shared::{for_parts, for_rows};
 use crate::wide_sum::exact_sum_of;
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
@@ -3509,14 +3509,30 @@ pub fn dot_k(x: &[f64], y: &[f64], k: usize) -> f64 {
 
 /// Compensated row-major dense matrix-vector product `y = A * x` via SIMD [`dot2`].
 ///
-/// `a` has shape `m x k` (row-major), `x` has length `k`, `out` has length `m`.
+/// `a` has shape `m x k` (row-major), `x` has length `k`, `out` has length `m`. Threads of the
+/// pool share the rows of a large matrix.
 pub fn gemv_dot2(a: &[f64], m: usize, k: usize, x: &[f64], out: &mut [f64]) {
     assert_eq!(a.len(), m * k, "gemv_dot2: a.len() != m * k");
     assert_eq!(x.len(), k, "gemv_dot2: x.len() != k");
     assert_eq!(out.len(), m, "gemv_dot2: out.len() != m");
+    // Fewer entries do not repay the wake of the threads on every CPU.
+    if a.len() >= 1 << 22 {
+        return shared_rows_dot2(a, m, k, x, out);
+    }
     for i in 0..m {
         out[i] = dot2(&a[i * k..(i + 1) * k], x);
     }
+}
+
+/// [`gemv_dot2`] on the pool, whose frame stays out of a short call.
+#[cold]
+#[inline(never)]
+fn shared_rows_dot2(a: &[f64], m: usize, k: usize, x: &[f64], out: &mut [f64]) {
+    for_parts(out, 1, dot2_ns(m, k), |at, out| {
+        for (a, out) in a[at * k..].chunks_exact(k).zip(out) {
+            *out = dot2(a, x);
+        }
+    });
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]

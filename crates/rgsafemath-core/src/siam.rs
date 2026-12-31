@@ -3716,14 +3716,102 @@ impl Default for WelfordState {
     }
 }
 
-/// Compute cancellation-free `(count, mean, m2)` over `xs` using Welford's algorithm.
+/// Compute rank-invariant, cancellation-free `(count, mean, m2)` over `xs`.
+///
+/// Uses an exact [`ReproAcc`] shifted double-double mean anchored at `min(xs)` and exact
+/// centered squared deviations on finite inputs, falling back to [`WelfordState::push`] when
+/// inputs overflow the superaccumulator or include infinities.
 #[must_use]
 pub fn welford_stats(xs: &[f64]) -> WelfordState {
-    let mut st = WelfordState::new();
-    for &x in xs {
-        st.push(x);
+    let fallback = || {
+        let mut st = WelfordState::new();
+        for &x in xs {
+            st.push(x);
+        }
+        st
+    };
+
+    if xs.is_empty() {
+        return WelfordState::new();
     }
-    st
+    let mut x0 = f64::INFINITY;
+    for &x in xs {
+        if x.is_nan() {
+            return WelfordState {
+                count: xs.len() as u64,
+                mean: f64::NAN,
+                m2: f64::NAN,
+            };
+        }
+        if !x.is_finite() {
+            return fallback();
+        }
+        if x < x0 {
+            x0 = x;
+        }
+    }
+    if xs.len() == 1 {
+        return WelfordState {
+            count: 1,
+            mean: xs[0],
+            m2: 0.0,
+        };
+    }
+
+    let nd = xs.len() as f64;
+    let mut num = ReproAcc::new();
+    for &x in xs {
+        let (d_hi, d_lo) = two_sum(x, -x0);
+        if !d_hi.is_finite() {
+            return fallback();
+        }
+        num.add(d_hi);
+        num.add(d_lo);
+    }
+    let shift0 = num.finalize() / nd;
+    if !shift0.is_finite() {
+        return fallback();
+    }
+    let mean0 = two_sum(x0, shift0);
+    if !mean0.0.is_finite() || !mean0.1.is_finite() {
+        return fallback();
+    }
+
+    let mut rem = ReproAcc::new();
+    for &x in xs {
+        let d = crate::special::dd_add((x, 0.0), (-mean0.0, -mean0.1));
+        if !d.0.is_finite() {
+            return fallback();
+        }
+        rem.add(d.0);
+        rem.add(d.1);
+    }
+    let corr = rem.finalize() / nd;
+    let mean_dd = if corr.is_finite() {
+        crate::special::dd_add(mean0, (corr, 0.0))
+    } else {
+        mean0
+    };
+
+    let mut m2_acc = ReproAcc::new();
+    for &x in xs {
+        let d = crate::special::dd_add((x, 0.0), (-mean_dd.0, -mean_dd.1));
+        let sq = crate::special::dd_mul(d, d);
+        if !sq.0.is_finite() {
+            return fallback();
+        }
+        m2_acc.add(sq.0);
+        m2_acc.add(sq.1);
+    }
+    let m2 = m2_acc.finalize();
+    if !m2.is_finite() {
+        return fallback();
+    }
+    WelfordState {
+        count: xs.len() as u64,
+        mean: mean_dd.0 + mean_dd.1,
+        m2: clamp_negative(m2),
+    }
 }
 
 /// Chan--Golub--LeVeque (1983) parallel variance merger for two disjoint blocks `a` and `b`.

@@ -27,7 +27,9 @@ use crate::exact::{
     scan_ns, small_product, wants_live_operands,
 };
 use crate::scan::{self, Fields};
+use crate::shared::{for_rows, threads};
 use alloc::{vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 use residues::{Moduli, Span};
 
 mod residues;
@@ -248,6 +250,26 @@ fn l2_product_radius_i128(a: &[i128], b: &[i128], m: usize, k: usize, n: usize) 
         }
     }
     Some(lo)
+}
+
+/// [`l2_product_radius_i128`] for narrow entries, or `None` if a sum of squares needs more than
+/// 128 bits.
+fn l2_product_radius_i64(a: &[i64], b: &[i64], k: usize, n: usize) -> Option<u128> {
+    let add = |sum: u128, v: &i64| {
+        let v = u128::from(v.unsigned_abs());
+        sum.checked_add(v * v)
+    };
+    let mut row = 0;
+    for a in a.chunks_exact(k) {
+        row = a.iter().try_fold(0, add)?.max(row);
+    }
+    let mut columns = vec![0; n];
+    for b in b.chunks_exact(n) {
+        for (sum, v) in columns.iter_mut().zip(b) {
+            *sum = add(*sum, v)?;
+        }
+    }
+    isqrt_ceil_u256(mul_u128(row, columns.into_iter().max()?))
 }
 
 fn max_row_sqr(a: &[i128], m: usize, k: usize) -> Option<U256> {
@@ -487,6 +509,11 @@ fn compute_center_and_radius(
     if k == 0 || m == 0 || n == 0 {
         return Ok((c, 0));
     }
+    if mode == CenterMode::Zero
+        && let Some(radius) = l2_product_radius_i64(a, b, k, n)
+    {
+        return Ok((c, radius));
+    }
 
     let mut a_work: Vec<i128> = a.iter().copied().map(i128::from).collect();
     let mut b_work: Vec<i128> = b.iter().copied().map(i128::from).collect();
@@ -664,15 +691,36 @@ fn mode_cost_rank(mode: CenterMode) -> u8 {
 
 fn matmul_mod(a: &[i64], b: &[i64], m: usize, k: usize, n: usize, modulus: u64) -> Vec<u64> {
     if modulus <= 256 {
-        let mp = modulus as i64;
-        let a_m: Vec<u8> = a.iter().map(|&v| v.rem_euclid(mp) as u8).collect();
-        let b_m: Vec<u8> = b.iter().map(|&v| v.rem_euclid(mp) as u8).collect();
-        return residue_gemm_mod_u8(&a_m, &b_m, m, k, n, modulus as u32, false)
+        let [a, b] = [a, b].map(|values| in_default(|| bytes_mod(values, modulus)));
+        return residue_gemm_mod_u8(&a, &b, m, k, n, modulus as u32, false)
             .into_iter()
             .map(u64::from)
             .collect();
     }
     residue_gemm_scalar_u64(a, b, m, k, n, modulus)
+}
+
+/// Residues modulo at most 256. An entry is expected to take 1.5 ns.
+fn bytes_mod(values: &[i64], modulus: u64) -> Vec<u8> {
+    const PART: usize = 4096;
+    let byte = |v: &i64| v.rem_euclid(modulus as i64) as u8;
+    let ns = 1.5 * values.len() as f64;
+    if threads(ns) == 1 {
+        return values.iter().map(byte).collect();
+    }
+    let mut out = vec![0; values.len()];
+    for_rows(
+        &mut out,
+        PART,
+        ns,
+        || (),
+        |(), at, out| {
+            for (out, v) in out.iter_mut().zip(&values[at * PART..]) {
+                *out = byte(v);
+            }
+        },
+    );
+    out
 }
 
 fn residue_gemm_scalar_u64(
@@ -729,7 +777,19 @@ pub fn residue_gemm_mod_u8(
         return vec![0; m.saturating_mul(n)];
     }
     let (a, b) = (&a[..m * k], &b[..k * n]);
-    let sums = if force_scalar {
+    // Few products do not pay for vectors, and neither do one or two rows of few columns.
+    let products = a.len().saturating_mul(n);
+    let few = products < 512 || (m < 3 && m * n < 16);
+    // More of them pay for the packing as well.
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if !(force_scalar || few)
+        && products >= 2048
+        && modulus <= 256
+        && let Some(isa) = crate::residue_u8::isa()
+    {
+        return in_default(|| crate::residue_u8::gemm(isa, a, b, m, k, n, modulus));
+    }
+    let sums = if force_scalar || few {
         product_of_bytes(a, b, k, n)
     } else {
         in_default(|| residues::product_of_bytes(a, b, [k, n]))
@@ -765,24 +825,43 @@ fn reconstruct_centered(
         }
         return Ok(out);
     }
+    // Some outputs pay for a table of the multiples of a weight.
+    let tables = mn >= 48;
     let mut weights = Vec::with_capacity(s);
     for &m in &CENTERED_MODULI[..s] {
         let mu = u128::from(m);
         let mp = big_p / mu;
         let inv = mod_inv_u128(mp % mu, mu);
-        weights.push((mp, inv, mu));
+        let mut table = Vec::new();
+        if tables {
+            let mut multiple = 0;
+            table.extend((0..m).map(|_| {
+                let last = multiple;
+                multiple = add_mod_u128(multiple, inv * mp, big_p);
+                last
+            }));
+        }
+        weights.push((mp, inv, mu, table));
     }
 
     let half_p = big_p / 2;
-    let mut out = Vec::with_capacity(mn);
-    for (idx, c_val) in center.iter().copied().enumerate() {
+    let one = |idx: usize| {
         let mut z_mod_p: u128 = 0;
-        for (r, &(mp, inv, mu)) in weights.iter().enumerate() {
-            let coeff = (u128::from(residues[r][idx]) * inv) % mu;
-            let term = (coeff * mp) % big_p;
+        for (residues, (mp, inv, mu, table)) in residues.iter().zip(&weights) {
+            let residue = residues[idx];
+            let term = if tables {
+                table[residue as usize]
+            } else {
+                (u128::from(residue) * inv) % mu * mp
+            };
             z_mod_p = add_mod_u128(z_mod_p, term, big_p);
         }
-        let c_mod_p = i256_rem_euclid(c_val, big_p);
+        let c_val = center[idx];
+        let c_mod_p = if (c_val.hi, c_val.lo) == (0, 0) {
+            0
+        } else {
+            i256_rem_euclid(c_val, big_p)
+        };
         let diff = if z_mod_p >= c_mod_p {
             z_mod_p - c_mod_p
         } else {
@@ -793,10 +872,31 @@ fn reconstruct_centered(
         } else {
             -((big_p - diff) as i128)
         };
-        let wide = i256_add(c_val, i256_from_i128(signed_delta));
-        out.push(i256_to_i128(wide).ok_or(CenteredCrtError::RadiusExceedsBasis)?);
+        i256_to_i128(i256_add(c_val, i256_from_i128(signed_delta)))
+    };
+    // Expected nanoseconds for a modulus of an output.
+    let ns = 2.5 * (mn * s) as f64;
+    let fits = AtomicBool::new(true);
+    let mut out = vec![0; mn];
+    for_rows(
+        &mut out,
+        256,
+        ns,
+        || (),
+        |(), at, out| {
+            for (h, out) in out.iter_mut().enumerate() {
+                match one(256 * at + h) {
+                    Some(value) => *out = value,
+                    None => fits.store(false, Ordering::Relaxed),
+                }
+            }
+        },
+    );
+    if fits.into_inner() {
+        Ok(out)
+    } else {
+        Err(CenteredCrtError::RadiusExceedsBasis)
     }
-    Ok(out)
 }
 
 fn reconstruct_centered_wide(
@@ -862,8 +962,8 @@ pub fn centered_crt_gemm_i64(
         residues.push(matmul_mod(a, b, m, k, n, modulus));
     }
     let value = match big_p {
-        Some(p) => reconstruct_centered(&center, &residues, s, p)?,
-        None => reconstruct_centered_wide(&center, &residues, s)?,
+        Some(p) => in_default(|| reconstruct_centered(&center, &residues, s, p))?,
+        None => in_default(|| reconstruct_centered_wide(&center, &residues, s))?,
     };
     Ok(CenteredCrtGemm {
         value,
@@ -1032,7 +1132,7 @@ pub fn merge_split_k_partials(
         }
         sum_residues.push(acc);
     }
-    let value = reconstruct_centered(&center, &sum_residues, s, big_p)?;
+    let value = in_default(|| reconstruct_centered(&center, &sum_residues, s, big_p))?;
     Ok(CenteredCrtGemm {
         value,
         moduli_used: s,
@@ -2778,7 +2878,29 @@ mod tests {
     }
 
     #[test]
-    fn vnni_residue_gemm_matches_scalar_on_ragged_shapes() {
+    fn i64_radius_matches_the_widened_radius() {
+        let wide = [i64::MIN, i64::MAX, 0, -3, 5, 9, -11, 13];
+        let small: Vec<i64> = (0..64).map(|i| i * 3 - 20).collect();
+        for (x, m, k, n) in [(&wide[..], 1, 8, 1), (&wide, 2, 4, 2), (&small, 4, 16, 4)] {
+            let i128s: Vec<i128> = x.iter().map(|&v| v.into()).collect();
+            let expect = l2_product_radius_i128(&i128s, &i128s, m, k, n);
+            assert_eq!(l2_product_radius_i64(x, x, k, n), expect);
+        }
+        let largest = [i64::MIN; 8];
+        assert_eq!(l2_product_radius_i64(&largest, &largest, 8, 1), None);
+    }
+
+    #[test]
+    fn threaded_residue_matches_the_i128_oracle() {
+        let (m, k, n) = (64usize, 512, 128);
+        let a: Vec<i64> = (0..m * k).map(|i| (i * 17 % 200) as i64 - 100).collect();
+        let b: Vec<i64> = (0..k * n).map(|i| (i * 13 % 180) as i64 - 40).collect();
+        let got = centered_crt_gemm_i64(&a, &b, m, k, n, CenterMode::Zero).unwrap();
+        assert_eq!(got.value, i128_oracle(&a, &b, m, k, n));
+    }
+
+    #[test]
+    fn simd_residue_gemm_matches_scalar_on_ragged_shapes() {
         let mut state = 0x1234_5678_9abc_def0u64;
         let mut next = || {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -2786,17 +2908,42 @@ mod tests {
         };
         for (m, k, n) in [
             (1usize, 1, 1),
+            (1, 511, 1),
+            (1, 512, 1),
+            (2, 1, 7),
+            (2, 512, 1),
+            (1, 2047, 1),
+            (1, 2048, 1),
+            (1, 17, 47),
+            (1, 9000, 19),
+            (4, 16, 31),
+            (4, 16, 32),
+            (8, 8, 12),
             (3, 5, 7),
             (8, 7, 17),
             (15, 64, 31),
             (4, 128, 16),
+            (4, 4096, 16),
+            (32, 5000, 20),
+            (5, 13, 32),
+            (6, 4097, 48),
+            (3, 33000, 49),
+            (170, 130, 199),
+            (7, 3, 33),
+            (9, 64, 64),
         ] {
             let a: Vec<u8> = (0..m * k).map(|_| next()).collect();
             let b: Vec<u8> = (0..k * n).map(|_| next()).collect();
-            for &modulus in &[251u32, 256, 179, 255] {
+            for &modulus in &[251u32, 256, 179, 255, 2, 3] {
                 let scalar = residue_gemm_mod_u8(&a, &b, m, k, n, modulus, true);
                 let auto = residue_gemm_mod_u8(&a, &b, m, k, n, modulus, false);
                 assert_eq!(scalar, auto, "m={m} k={k} n={n} p={modulus}");
+                #[cfg(all(feature = "std", target_arch = "x86_64"))]
+                if std::is_x86_feature_detected!("avx2") {
+                    use crate::residue_u8::{Isa, gemm};
+                    let avx2 = gemm(Isa::Avx2, &a, &b, m, k, n, modulus);
+                    assert_eq!(scalar, avx2, "avx2 m={m} k={k} n={n} p={modulus}");
+                }
             }
         }
     }

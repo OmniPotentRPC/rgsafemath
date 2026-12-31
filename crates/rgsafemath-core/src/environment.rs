@@ -174,7 +174,7 @@ pub(crate) mod tests {
     use crate::goal_cert::{goal_cert_pcg_refine, goal_cert_pcg_refine_colmajor};
     use crate::half::{repro_sum_bf16, repro_sum_f16};
     use crate::lanes::packed::testing::Bits;
-    use crate::repro::{ReproAcc, repro_dot, repro_sum};
+    use crate::repro::{ReproAcc, repro_dot, repro_dot_rows, repro_sum};
     use crate::siam::{exact_sum_sign, fast_acc_sum};
     use alloc::{vec, vec::Vec};
 
@@ -510,6 +510,55 @@ pub(crate) mod tests {
             let want = certificates(&matrices, n);
             for (name, got) in in_every_environment(|| certificates(&matrices, n)) {
                 assert_eq!(got, want, "{name}, {n} rows");
+            }
+        }
+    }
+
+    #[test]
+    fn rows_and_residues_do_not_depend_on_the_environment() {
+        let mut bits = Bits(10);
+        for (rows, width) in [(1, 1), (3, 2), (5, 7), (4, 70), (2, 600)] {
+            let [x, y] = [(); 2]
+                .map(|()| -> Vec<f64> { (0..rows * width).map(|_| bits.number(45)).collect() });
+            let results = || {
+                let mut out = vec![0.0; rows];
+                repro_dot_rows(&x, &y, width, &mut out);
+                out.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            };
+            let rows = x.chunks(width).zip(y.chunks(width));
+            let want: Vec<u64> = rows.map(|(x, y)| exact_dot_f64(x, y).to_bits()).collect();
+            assert_eq!(results(), want, "{width}");
+            for (name, got) in in_every_environment(results) {
+                assert_eq!(got, want, "{name}, {width}");
+            }
+        }
+        // One product at a time, the vectors, the tiles, and a loop for several threads.
+        for [m, k, n] in [[2, 3, 4], [9, 20, 5], [16, 40, 33], [130, 128, 130]] {
+            let [a, b] = [m * k, k * n]
+                .map(|len| -> Vec<u8> { (0..len).map(|_| bits.next() as u8).collect() });
+            for modulus in [251, 256, 65_521] {
+                let want = residue_gemm_mod_u8(&a, &b, m, k, n, modulus, true);
+                let product = || residue_gemm_mod_u8(&a, &b, m, k, n, modulus, false);
+                assert_eq!(product(), want, "{m} {k} {n}, {modulus}");
+                for (name, got) in in_every_environment(product) {
+                    assert_eq!(got, want, "{name}, {m} {k} {n}, {modulus}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_sums_of_halves_do_not_depend_on_the_environment() {
+        let mut bits = Bits(11);
+        for len in [0, 1, 63, 64, 65, 511, 512, 513, 5000] {
+            // All bit patterns, and finite ones.
+            for mask in [0xffff, 0x83ff, 0xbfff] {
+                let halves: Vec<u16> = (0..len).map(|_| bits.next() as u16 & mask).collect();
+                let sums = || [repro_sum_f16(&halves), repro_sum_bf16(&halves)].map(f64::to_bits);
+                let want = sums();
+                for (name, got) in in_every_environment(sums) {
+                    assert_eq!(got, want, "{name}, {len}, {mask:x}");
+                }
             }
         }
     }

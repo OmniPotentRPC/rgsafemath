@@ -3192,9 +3192,7 @@ def _repro_dot_against_row(rows: torch.Tensor, partner: torch.Tensor) -> torch.T
             "rgsafemath repro_dot rows have no kernel for this device. "
             "Silent host copies (.cpu()) are forbidden."
         )
-    from rgsafemath._rgsafemath import py_repro_dot_rows_broadcast
-
-    values = py_repro_dot_rows_broadcast(_dlpack_array(packed), _dlpack_array(vector))
+    values = _sm.repro_dot_rows(_dlpack_array(packed), _dlpack_array(vector))
     return torch.from_numpy(np.ascontiguousarray(values))
 
 
@@ -3243,9 +3241,7 @@ def _repro_dot_rows_f64(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
             "rgsafemath repro_dot rows have no kernel for this device. "
             "Silent host copies (.cpu()) are forbidden."
         )
-    from rgsafemath._rgsafemath import py_repro_dot_rows
-
-    values = py_repro_dot_rows(_dlpack_array(left), _dlpack_array(right))
+    values = _sm.repro_dot_rows(_dlpack_array(left), _dlpack_array(right))
     return torch.from_numpy(np.ascontiguousarray(values))
 
 

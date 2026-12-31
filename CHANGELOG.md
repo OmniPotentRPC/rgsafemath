@@ -7,7 +7,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 ### Added
 - `mean2` and `mean2_by` divide the pair of `sum2` by the count and round once, and `sum2_acc` returns that pair. `sum2_rows`, `mean2_rows`, `repro_dot_rows`, `log_sum_exp_rows` and `log_softmax_rows` reduce every row of a matrix with the bits of the vector function.
 - The `sigmoid` module adds `sigmoid_certified`, `log_sigmoid_certified` and their slices for `f64` and `f32`. They keep their relative precision in both tails, within `0.502 ULP`. `log1mexp_slice` returns the bits of `log1mexp` for every element.
-- C and C++ have the means, the rows and the logistic functions. Python has them for arrays, and `dlpack_sum2`, `dlpack_dot2`, `dlpack_repro_sum` and `dlpack_repro_dot` accept strided tensors.
+- C and C++ have the means, the rows and the logistic functions. Python has them for arrays. The ones that return an array take `out=`, and `sigmoid_slice` and `log_sigmoid_slice` keep the dtype `float32`. `dlpack_sum2`, `dlpack_dot2`, `dlpack_repro_sum` and `dlpack_repro_dot` accept tensors with strides.
 - `torch_ops` adds `mean2`, `mean2_by`, `mean2_dim`, `sum2_dim`, `dot2_dim`, `log_sum_exp_dim`, `log_softmax_dim`, `broadcast_dim`, `log1mexp`, `sigmoid`, `log_sigmoid` and `repro_dot_rows`. They call the kernels of the NumPy functions, also in Pyodide.
 - `hessian`, `jacrev(jacrev(op))`, `jacfwd(jacfwd(op))` and a backward through `torch.func.grad(op)` return the derivative. They raised an error.
 - `rgsafemath_cuda_rows.hpp` launches the Rust kernels of the means and the rows on CUDA, from the PTX that `scripts/native_build.py` writes.
@@ -17,15 +17,31 @@ All notable changes to `rgsafemath` will be documented in this file.
 - `gemv_dot2` shares the rows of a matrix with the threads of the pool from `2^22` entries on, with identical bits. Smaller matrices stay on the calling thread. With eight threads a shared matrix takes `0.1` to `0.3` times as long on an idle machine, and `0.6` to `1.0` times as long on a busy one.
 - `residue_gemm_mod_u8` packs `B` once and sums several rows and vectors at a time with AVX-512 VNNI or AVX2, with identical results. The packing starts at 2048 products, and fewer than 512 run without vectors. A square product of 64 takes about a sixth of the time with VNNI.
 - `centered_crt_gemm_i64` finds the radius of narrow entries in 128 bits and looks up the multiples of its weights. It reduces and reconstructs on all threads. A square product of 64 takes `0.4` to `0.6` times as long.
-- The products, dots and sums of `f16` and `bf16` values add without an error while the significands allow it, in vectors, and large products on all threads. With AVX-512F a square product of 64 takes `0.01` to `0.05` times as long, less for values of similar size. A long `f16` dot takes `0.2` to `0.4` times as long on values of similar size and `0.5` to `0.7` times on random bits. Every bit stays, also those of a NaN.
+- The products, dots and sums of `f16` and `bf16` values add without an error while the significands allow it, in vectors, and large products on all threads. With AVX-512F a square product of 64 takes `0.01` to `0.06` times as long, less for values of similar size. A long `f16` dot takes `0.2` to `0.4` times as long on values of similar size and `0.5` to `0.7` times on random bits. Every bit stays, also those of a NaN.
 - `log_sum_exp_certified` finds the maximum and the distances from it in vectors, with identical bits. A thousand values take about half as long with AVX-512F.
 - `exact_sum_f64` and `exact_dot_f64` add on the stack instead of the heap, with identical bits. One value takes `0.3` to `0.6` times as long, and a thousand `0.05` to `0.1` times.
 - `ruiz_equilibrate` takes the maxima and scales the entries of a matrix eight at a time from 16 columns and 24 entries on, with identical bits. A square matrix of 128 takes about half as long with AVX-512F.
 
 ### Fixed
+- `rgsafemath-core` compiles for AArch64 again. A call of `separate_neon` needed an `unsafe` block.
 - With the stable library, a PyTorch operator raises `TypeError` for a wrapper subclass without storage also under `grad`, `vmap`, `jvp` and `torch.compile`. The process could crash there.
 - An operation over an empty `vmap` batch stays attached to all of its inputs, and its first gradients and the mixed second gradient are zero. A backward through the reductions, `ozaki2_matmul` or `gemm_exact_residual` raised an error there.
 - The threads of a shared loop take the rounding mode of the calling thread. In another mode than the default one, a long `blue_norm2_rows` or `dot2_rows` mixed the results of two modes.
+
+## [0.24.0] - 2026-12-30
+
+### Added
+- Exact matrix multiplication adds small-matrix certified and plain-lattice exact GEMM kernels (`exact_gemm`), alongside Intel AMX, ARM `SDOT`/`SMMLA` residue backends, and vectorized 16-bit and 8-bit residue packing.
+- Distributed reductions add partial-sum and exact-digit Message Passing Interface (MPI) and Unified Communication X (UCX) collectives (`include/rgsafemath_mpi.h`, `include/rgsafemath_ucx.h`).
+- GPU Ozaki-II kernels add HIP directed-rounding wrappers, 8-warp `B` scaling, and odd-shape 8-bit integer (INT8) padding.
+- Python bindings modularize PyO3 entry points, add `out=` buffer placement, zero-copy DLPack reductions, free-threaded interpreter support (`gil_used = false`), and strict `.pyi` stub verification.
+
+### Changed
+- Scalar fused multiply-add (FMA) fast paths and AArch64 NEON slice dispatch accelerate elementary and reduction slices (`lanes.rs`).
+- Reference documentation updates kernel tables, contraction guards, MPI/UCX guides, and binding documentation.
+
+### Fixed
+- Centered Chinese Remainder Theorem (CRT) error-radius scaling avoids 128-bit unsigned overflow on wide float-centered intervals, small-GEMM SIMD row bounds stay within panel limits, `Binary128` routines guard MXCSR state, and `separate_neon` carries `#[target_feature(enable = "neon")]` for lane inlining.
 
 ## [0.23.0] - 2026-12-30
 

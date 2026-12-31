@@ -57,6 +57,33 @@ def test_torch_and_jax_names_match_on_small_inputs():
     assert np.all(grad == 2.0)
 
 
+def test_the_new_torch_functions_return_the_values_of_the_kernels():
+    rows = np.array([[1.0e16, 1.0, -1.0e16], [2.0, 3.0, 4.0]])
+    assert float(wk.torch_mean2(rows)) == sm.mean2(rows)
+    assert float(wk.torch_mean2_by(rows, 7.0)) == sm.mean2_by(rows, 7.0)
+    np.testing.assert_array_equal(wk.torch_sum2_dim(rows, 1, False), sm.sum2_rows(rows))
+    np.testing.assert_array_equal(wk.torch_mean2_dim(rows, 1, False), sm.mean2_rows(rows))
+    np.testing.assert_array_equal(wk.torch_dot2_dim(rows, rows, 1), sm.dot2_rows(rows, rows))
+    np.testing.assert_array_equal(
+        wk.torch_log_sum_exp_dim(rows, 1, False), sm.log_sum_exp_rows(rows)
+    )
+    np.testing.assert_array_equal(wk.torch_log_softmax_dim(rows, 1), sm.log_softmax_rows(rows))
+    np.testing.assert_array_equal(
+        wk.torch_repro_dot_rows(rows, rows), sm.repro_dot_rows(rows, rows)
+    )
+    np.testing.assert_array_equal(wk.torch_broadcast_dim(rows[:1], 0, 2), rows[[0, 0]])
+    np.testing.assert_array_equal(wk.torch_log1mexp(rows.T), sm.log1mexp_slice(rows.T))
+    for op, kernel in (
+        (wk.torch_sigmoid, sm.sigmoid_slice),
+        (wk.torch_log_sigmoid, sm.log_sigmoid_slice),
+    ):
+        for dtype in (np.float64, np.float32, np.float16):
+            values = np.array([[-20.0, -1.0], [0.0, 3.0]], dtype=dtype)
+            got = op(values)
+            assert got.dtype == dtype
+            np.testing.assert_array_equal(got, kernel(values.astype(np.float64)).astype(dtype))
+
+
 def test_webgpu_does_not_return_a_host_sum():
     from rgsafemath.webgpu import device_available, dot2, erfcx, erfcx_deriv, sum2
 

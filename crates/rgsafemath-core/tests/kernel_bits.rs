@@ -166,7 +166,7 @@ const SCALAR_KERNELS: &[Row] = &[
     (
         "expm1_certified",
         rg::expm1_certified,
-        None,
+        Some(rg::expm1_certified_slice),
         &[(-40.0, -1e-20), (1e-20, 709.7), (-1.0, 1.0)],
     ),
     (
@@ -185,7 +185,7 @@ const SCALAR_KERNELS: &[Row] = &[
     (
         "ln1p_certified",
         rg::ln1p_certified,
-        None,
+        Some(rg::ln1p_certified_slice),
         &[(-0.999_999, -1e-20), (1e-300, f64::MAX), (-0.5, 1.0)],
     ),
     (
@@ -215,7 +215,7 @@ const SCALAR_KERNELS: &[Row] = &[
     (
         "atan_certified",
         rg::atan_certified,
-        None,
+        Some(rg::atan_certified_slice),
         &[(-1e300, -1e-300), (1e-300, 1e300), (-2.0, 2.0)],
     ),
     (
@@ -227,13 +227,13 @@ const SCALAR_KERNELS: &[Row] = &[
     (
         "asin_certified",
         rg::asin_certified,
-        None,
+        Some(rg::asin_certified_slice),
         &[(1e-300, 1.0), (-1.0, 1.0)],
     ),
     (
         "acos_certified",
         rg::acos_certified,
-        None,
+        Some(rg::acos_certified_slice),
         &[(1e-300, 1.0), (-1.0, 1.0)],
     ),
     (
@@ -251,13 +251,13 @@ const SCALAR_KERNELS: &[Row] = &[
     (
         "erf_certified",
         rg::erf_certified,
-        None,
+        Some(rg::erf_certified_slice),
         &[(5e-324, 6.5), (-6.5, 6.5)],
     ),
     (
         "erfc_certified",
         rg::erfc_certified,
-        None,
+        Some(rg::erfc_certified_slice),
         &[(-7.0, -1e-20), (1e-20, 27.3), (-1.0, 1.0)],
     ),
     (

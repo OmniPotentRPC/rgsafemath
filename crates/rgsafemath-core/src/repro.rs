@@ -659,10 +659,10 @@ pub fn repro_dot(x: &[f64], y: &[f64]) -> f64 {
     }
 }
 
-/// [`repro_dot`] with the accumulator alone. This needs the default environment.
-#[cold]
-#[inline(never)]
-fn accumulated_dot(x: &[f64], y: &[f64]) -> f64 {
+/// The exact sum of the products `x[i] * y[i]`. The second part has those products that the
+/// accumulator cannot hold, as a signed integer in units of `2^FULL_BASE`. This needs the default
+/// environment.
+pub(crate) fn exact_products(x: &[f64], y: &[f64]) -> (ReproAcc, Option<Box<[u64; FULL_LIMBS]>>) {
     let mut acc = ReproAcc::new();
     // The sum of all products that `acc` cannot take, times `2^-FULL_BASE`.
     let mut others: Option<Box<[u64; FULL_LIMBS]>> = None;
@@ -678,6 +678,14 @@ fn accumulated_dot(x: &[f64], y: &[f64]) -> f64 {
         let term = if na == nb { product } else { -product };
         add_shifted(others, term, (ea + eb - FULL_BASE) as usize);
     });
+    (acc, others)
+}
+
+/// [`repro_dot`] with the accumulator alone. This needs the default environment.
+#[cold]
+#[inline(never)]
+fn accumulated_dot(x: &[f64], y: &[f64]) -> f64 {
+    let (acc, others) = exact_products(x, y);
     let Some(mut sum) = others else {
         return acc.finalize();
     };

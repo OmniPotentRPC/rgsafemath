@@ -17,14 +17,14 @@
 use crate::cert::decode_f64;
 #[cfg(feature = "std")]
 use crate::dispatch::{
-    ExactGemmArm, arm_features, context_features, expect_of_crt, global_dispatcher_observe,
-    global_dispatcher_select_for,
+    ExactGemmArm, arm_features, context_features, expect_of_crt, global_dispatcher_count,
+    global_dispatcher_observe, global_dispatcher_select_for,
 };
 use crate::environment::in_default;
 use crate::exact::{
-    DenseResidualError, ExactResidualEngine, Expected, FEW, FULL_BASE, Statistics, certified_ns,
-    certified_product, largest, live_operands, run_product, sampled_numbers, scan_ns,
-    wants_live_operands,
+    DenseResidualError, ExactResidualEngine, Expected, FEW, FULL_BASE, Sample, Statistics,
+    certified_ns, certified_product, largest, live_operands, plain_ns, plain_product, run_product,
+    scan_ns, small_product, wants_live_operands,
 };
 use crate::scan::{self, Fields};
 use crate::shared::{for_rows, threads};
@@ -38,6 +38,12 @@ mod residues;
 /// Product of the first 16 moduli exceeds `2^{124.2}`.
 pub const CENTERED_MODULI: [u64; 16] = [
     256, 243, 251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179,
+];
+
+/// Extended pairwise-coprime byte moduli covering every `u128` centered radius
+/// (`prod > 2^{138.9} > 2 * u128::MAX`). The first 16 entries match [`CENTERED_MODULI`].
+const CENTERED_MODULI_WIDE: [u64; 18] = [
+    256, 243, 251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179, 173, 167,
 ];
 
 /// Pairwise-coprime odd moduli `< 256` where `2` is invertible (`Z[1/2] -> Z/pZ`).
@@ -374,6 +380,23 @@ fn select_modulus_count(radius: u128) -> Result<(usize, u128), CenteredCrtError>
     Err(CenteredCrtError::RadiusExceedsBasis)
 }
 
+fn select_modulus_count_wide(radius: u128) -> Result<(usize, Option<u128>), CenteredCrtError> {
+    if let Ok((s, big_p)) = select_modulus_count(radius) {
+        return Ok((s, Some(big_p)));
+    }
+    let lo = radius << 1;
+    let carry = radius >> 127;
+    let need: Limbs8 = [lo as u64, (lo >> 64) as u64, carry as u64, 0, 0, 0, 0, 0];
+    let mut prod: Limbs8 = [1, 0, 0, 0, 0, 0, 0, 0];
+    for (idx, &m) in CENTERED_MODULI_WIDE.iter().enumerate() {
+        prod = limbs8_mul_u64(&prod, m);
+        if limbs8_cmp(&prod, &need) == core::cmp::Ordering::Greater {
+            return Ok((idx + 1, None));
+        }
+    }
+    Err(CenteredCrtError::RadiusExceedsBasis)
+}
+
 #[derive(Clone, Copy)]
 struct I256 {
     lo: u128,
@@ -566,11 +589,17 @@ fn compute_center_and_radius(
                 c[idx] = i256_add(c[idx], i256_from_i128(cr[idx]));
             }
             let denom = p_two - n_ops;
-            r = n_ops
-                .checked_mul(r)
+            let q = r / denom;
+            let rem = r % denom;
+            let frac_ceil = n_ops
+                .checked_mul(rem)
                 .ok_or(CenteredCrtError::RadiusExceedsBasis)?
-                .div_ceil(denom)
-                + 1;
+                .div_ceil(denom);
+            r = n_ops
+                .checked_mul(q)
+                .and_then(|v| v.checked_add(frac_ceil))
+                .and_then(|v| v.checked_add(1))
+                .ok_or(CenteredCrtError::RadiusExceedsBasis)?;
         }
     }
 
@@ -796,8 +825,8 @@ fn reconstruct_centered(
         }
         return Ok(out);
     }
-    // Some outputs pay for a table of the multiples of a weight.
-    let tables = mn >= 48;
+    // A table of the multiples of a weight has up to 256 entries, so as many outputs pay for it.
+    let tables = mn >= 256;
     let mut weights = Vec::with_capacity(s);
     for &m in &CENTERED_MODULI[..s] {
         let mu = u128::from(m);
@@ -870,6 +899,39 @@ fn reconstruct_centered(
     }
 }
 
+fn reconstruct_centered_wide(
+    center: &[I256],
+    residues: &[Vec<u64>],
+    s: usize,
+) -> Result<Vec<i128>, CenteredCrtError> {
+    let moduli: Vec<u16> = CENTERED_MODULI_WIDE[..s]
+        .iter()
+        .map(|&m| m as u16)
+        .collect();
+    let mut delta_res = vec![0u32; s];
+    let mut out = Vec::with_capacity(center.len());
+    for (idx, c_val) in center.iter().copied().enumerate() {
+        for r in 0..s {
+            let p = u32::from(moduli[r]);
+            let c_mod_p = i256_rem_euclid(c_val, u128::from(p)) as u32;
+            let z_mod_p = (residues[r][idx] as u32) % p;
+            delta_res[r] = if z_mod_p >= c_mod_p {
+                z_mod_p - c_mod_p
+            } else {
+                p - (c_mod_p - z_mod_p)
+            };
+        }
+        let limbs = garner_centered(&moduli, &delta_res, 4);
+        let delta = I256 {
+            lo: u128::from(limbs[0]) | (u128::from(limbs[1]) << 64),
+            hi: u128::from(limbs[2]) | (u128::from(limbs[3]) << 64),
+        };
+        let wide = i256_add(c_val, delta);
+        out.push(i256_to_i128(wide).ok_or(CenteredCrtError::RadiusExceedsBasis)?);
+    }
+    Ok(out)
+}
+
 #[inline]
 fn add_mod_u128(a: u128, b: u128, m: u128) -> u128 {
     let rem = m - a;
@@ -894,12 +956,15 @@ pub fn centered_crt_gemm_i64(
         return Err(CenteredCrtError::Shape);
     }
     let (center, radius) = in_default(|| compute_center_and_radius(a, b, m, k, n, mode))?;
-    let (s, big_p) = select_modulus_count(radius)?;
+    let (s, big_p) = select_modulus_count_wide(radius)?;
     let mut residues = Vec::with_capacity(s);
-    for &modulus in &CENTERED_MODULI[..s] {
+    for &modulus in &CENTERED_MODULI_WIDE[..s] {
         residues.push(matmul_mod(a, b, m, k, n, modulus));
     }
-    let value = in_default(|| reconstruct_centered(&center, &residues, s, big_p))?;
+    let value = in_default(|| match big_p {
+        Some(p) => reconstruct_centered(&center, &residues, s, p),
+        None => reconstruct_centered_wide(&center, &residues, s),
+    })?;
     Ok(CenteredCrtGemm {
         value,
         moduli_used: s,
@@ -942,7 +1007,7 @@ pub fn centered_crt_recommended_mode(
             }
             Err(err) => return Err(err),
         };
-        let used = match select_modulus_count(radius) {
+        let used = match select_modulus_count_wide(radius) {
             Ok((used, _)) => used,
             Err(CenteredCrtError::RadiusExceedsBasis) => {
                 costs[slot] = CenteredCrtModeCost {
@@ -1367,8 +1432,8 @@ impl Tile {
         Self { plan, spans }
     }
 
-    /// `A B` modulo enough numbers to round each output correctly, and how many they are. `None`
-    /// if there are not enough of them, and then `out` stays as it is.
+    /// `A B` modulo enough numbers to round each output correctly, and how many with eight bits
+    /// that takes. `None` if there are not enough of them, and then `out` stays as it is.
     fn product(
         &self,
         (a, b): (&[f64], &[f64]),
@@ -1380,14 +1445,16 @@ impl Tile {
         if moduli.is_empty() || out.is_empty() {
             out.fill(0.0);
         } else {
-            let (moduli, exponent) = (Moduli::new(&moduli), self.plan.lattice_exp);
-            residues::product((a, b), [k, n], &moduli, &self.spans, exponent, out);
+            let suitable = Moduli::covering(&self.plan.bound_limbs, &moduli);
+            let exponent = self.plan.lattice_exp;
+            residues::product((a, b), [k, n], &suitable, &self.spans, exponent, out);
         }
         Some(moduli.len())
     }
 
     /// The residues of all outputs for the lattice of `plan`, in the order of
-    /// [`OutputLatticePacked::packed`]. Fails if a product is not on that lattice.
+    /// [`OutputLatticePacked::packed`]. Fails if a product is not on that lattice, or if the sums
+    /// can be too large for every plan.
     fn residues(
         &self,
         (a, b): (&[f64], &[f64]),
@@ -1399,7 +1466,12 @@ impl Tile {
             return Ok(vec![0; moduli.len() * m * n]);
         }
         let exponent = plan.lattice_exp;
-        if moduli.is_empty() || !(FULL_BASE..=self.plan.lattice_exp).contains(&exponent) {
+        // One product at least comes close to the bound of the tile, and the plan has to cover it.
+        // So no plan can belong to a tile whose bound has too many bits for its limbs.
+        if moduli.is_empty()
+            || self.plan.bound_saturated
+            || !(FULL_BASE..=self.plan.lattice_exp).contains(&exponent)
+        {
             return Err(DenseResidualError::Shape);
         }
         let moduli = Moduli::new(moduli);
@@ -1806,7 +1878,8 @@ fn select_output_lattice_moduli(plan: &OutputLatticePlan, low_byte: bool) -> Opt
 
 /// Finite binary64 `A (m x k) * B (k x n)` by the residues of its outputs, which are integers in
 /// units of `2^E`. With `use_sparse_low_byte`, 256 is one of the moduli. The last result is the
-/// number of moduli.
+/// number of moduli of eight bits that the outputs need. A CPU whose vectors suit larger moduli
+/// takes fewer of those instead.
 ///
 /// Falls back to the limb engines, with no moduli, if twice an output can have more than 308 bits
 /// in this unit, or more than 316 bits with the modulus 256.
@@ -1858,7 +1931,8 @@ fn crt_product_into(
 /// rank- and tree-invariant MPI/distributed reduction before single rounding.
 ///
 /// The plan must be that of the whole product. A tile with a product that is not a multiple of
-/// `2^E` returns [`DenseResidualError::Shape`].
+/// `2^E` returns [`DenseResidualError::Shape`], and so does one whose sums can be too large for
+/// every plan.
 pub fn output_lattice_split_k_partial(
     a_tile: &[f64],
     b_tile: &[f64],
@@ -2180,7 +2254,7 @@ fn planned_product_into(
         if k == 1 {
             exact_product_into(a, b, m, k, n, out, ExactResidualEngine::Auto)?;
         } else {
-            fastest_product((a, b), sizes, Ok(&statistics), Some(tile), started, out)?;
+            fastest_product((a, b), sizes, &statistics, Some(tile), started, out)?;
         }
     }
     Ok(plan)
@@ -2228,87 +2302,118 @@ fn auto_product_into(
     {
         return Err(DenseResidualError::Shape);
     }
+    if small_product((a, b), sizes, out) {
+        return Ok(());
+    }
     if !out.is_empty()
         && wants_live_operands(sizes, false)
         && let Some((a, b, k)) = live_operands(a, b, sizes)?
     {
         return auto_product_into(&a, &b, [m, k, n], out);
     }
-    // A small product is done before the dispatcher has an answer.
-    let small = k <= 1 || out.len() <= FEW;
-    let sample = if small {
-        [0.0; 2]
-    } else {
-        sampled_numbers((a, b), sizes)
-    };
-    let certified = certified_ns(sizes, sample, None);
-    // Without a nonzero product in the sample, the statistics may find that all are zero.
-    let some = sample[0] > 0.0;
-    if small || some && certified < scan_ns(sizes) + DISPATCH_NS {
-        if certified_product(a, b, sizes, out)? {
-            return Ok(());
-        }
-        return exact_product_into(a, b, m, k, n, out, ExactResidualEngine::Auto);
+    if k <= 1 || out.len() <= FEW {
+        return certified_or_engine((a, b), sizes, out);
+    }
+    let sample = Sample::new((a, b), sizes);
+    let (products, clear) = (sample.numbers[0], is_clear(sizes, sample));
+    let maybe_plain = sample.may_suit_plain_sums(sizes, None);
+    let certified = || certified_ns(sizes, sample.numbers, None);
+    if clear && !maybe_plain {
+        let run = || certified_or_engine((a, b), sizes, out);
+        return without_choice(sizes, products, certified, run);
     }
     let started = Clock::start();
-    if some && is_clear(sizes, sample, certified) {
-        let known = Err((sample, certified));
-        return fastest_product((a, b), sizes, known, None, started, out);
-    }
     let statistics = Statistics::new((a, b), (k, n))?;
     if statistics.is_zero() {
         out.fill(0.0);
         return Ok(());
     }
-    fastest_product((a, b), sizes, Ok(&statistics), None, started, out)
+    if maybe_plain && statistics.suits_plain_sums(sizes, None) {
+        let run = || {
+            plain_product((a, b), sizes, out);
+            Ok(())
+        };
+        return without_choice(sizes, products, || plain_ns(sizes), run);
+    }
+    if clear {
+        let run = || certified_or_engine((a, b), sizes, out);
+        return without_choice(sizes, products, certified, run);
+    }
+    fastest_product((a, b), sizes, &statistics, None, started, out)
 }
 
-/// Whether certificates are expected to take less time than all other arms on the narrowest
-/// lattice. Then a sample of the entries is enough to choose them.
-///
-/// `sample` has the numbers of nonzero products and of nonzero entries of `A` that follow from it,
-/// and `certified` is the time that is expected for them.
-#[cfg(feature = "std")]
-fn is_clear(sizes: [usize; 3], sample: [f64; 2], certified: f64) -> bool {
-    let engine = Expected::new(sizes, sample[0], sample[1], true).least();
+/// `A B` with certificates, or with the engine that the statistics favour where that fails.
+fn certified_or_engine(
+    (a, b): (&[f64], &[f64]),
+    sizes: [usize; 3],
+    out: &mut [f64],
+) -> Result<(), DenseResidualError> {
+    if certified_product(a, b, sizes, out)? {
+        return Ok(());
+    }
+    let [m, k, n] = sizes;
+    exact_product_into(a, b, m, k, n, out, ExactResidualEngine::Auto)
+}
+
+/// Whether a sample of the entries is enough to choose certificates. They are then expected to take
+/// less time than all other arms on the narrowest lattice, or less than a choice between them.
+fn is_clear(sizes: [usize; 3], sample: Sample) -> bool {
+    if sample.is_dense(sizes) {
+        return true;
+    }
+    let [products, entries] = sample.numbers;
+    let certified = certified_ns(sizes, sample.numbers, None);
+    let engine = Expected::new(sizes, products, entries, true).least();
     // One vector of moduli is the least that a CRT arm needs.
-    certified < engine.min(residues::expected_ns(sizes, 1))
+    let other = engine.min(residues::expected_ns(sizes, 1));
+    // Without a nonzero product in the sample, the statistics may find that all are zero.
+    products > 0.0 && certified < other.max(scan_ns(sizes) + DISPATCH_NS)
 }
 
-/// The engine always needs the statistics.
-#[cfg(not(feature = "std"))]
-fn is_clear(_: [usize; 3], _: [f64; 2], _: f64) -> bool {
-    false
+/// Computes a product with `run`, and without a choice of the dispatcher. That counts for the arm
+/// that begins with certificates. From some of these products the dispatcher learns how long they
+/// take, compared to `expected_ns`.
+fn without_choice(
+    [m, k, n]: [usize; 3],
+    products: f64,
+    expected_ns: impl FnOnce() -> f64,
+    run: impl FnOnce() -> Result<(), DenseResidualError>,
+) -> Result<(), DenseResidualError> {
+    #[cfg(feature = "std")]
+    if global_dispatcher_count(ExactGemmArm::BoundedLimb) {
+        let started = Clock::start();
+        run()?;
+        let elapsed_ns = started.elapsed_ns();
+        let phi = context_features(m, k, n, products as usize, 0, 0);
+        let phis = arm_features(phi, expected_ns());
+        let arm = ExactGemmArm::BoundedLimb;
+        global_dispatcher_observe(arm, phis[arm.index()], elapsed_ns);
+        return Ok(());
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = (m, k, n, products, expected_ns);
+    run()
 }
 
-/// `A B` for more than one inner index.
+/// `A B` for more than one inner index and at least one nonzero product.
 ///
-/// `known` has the statistics of the operands, which then have at least one nonzero product. Or it
-/// has what [`sampled_numbers`] tells of them, and the time that follows for certificates. The
-/// dispatcher chooses the arm that is likely to be the fastest one, and learns how long it took
+/// The dispatcher chooses the arm that is likely to be the fastest one, and learns how long it took
 /// since `started`. `tile` is the plan of the product, if there is one already.
 #[cfg(feature = "std")]
 fn fastest_product(
     (a, b): (&[f64], &[f64]),
     sizes: [usize; 3],
-    known: Result<&Statistics, ([f64; 2], f64)>,
+    statistics: &Statistics,
     tile: Option<Tile>,
     started: Clock,
     out: &mut [f64],
 ) -> Result<(), DenseResidualError> {
     let [m, k, n] = sizes;
-    // A sample does not tell the width of the lattice. Then no CRT arm takes part.
-    let (numbers, certified, bits, (channels, low_byte)) = match known {
-        Ok(statistics) => {
-            let numbers = statistics.numbers().map(|count| count as f64);
-            let bits = statistics.lattice().1 as u32;
-            let channels = channels_for_bits(bits).unwrap_or_default();
-            // The time of every arm includes that of the statistics.
-            let certified = scan_ns(sizes) + certified_ns(sizes, numbers, None);
-            (numbers, certified, bits, channels)
-        }
-        Err((sample, certified)) => (sample, certified, 0, (0, false)),
-    };
+    let numbers = statistics.numbers().map(|count| count as f64);
+    let bits = statistics.lattice().1 as u32;
+    let (channels, low_byte) = channels_for_bits(bits).unwrap_or_default();
+    // The time of every arm includes that of the statistics.
+    let certified = scan_ns(sizes) + certified_ns(sizes, numbers, None);
     let phi = context_features(m, k, n, numbers[0] as usize, bits, channels);
     let mut phis = arm_features(phi, certified);
     if channels > 0 {
@@ -2322,16 +2427,13 @@ fn fastest_product(
         }
         ExactGemmArm::SparsePanel => Some(ExactResidualEngine::SparseOuter),
         ExactGemmArm::OutputLatticeCrt | ExactGemmArm::OutputLatticeLowByte => {
-            let plan = |statistics| Tile::new((a, b), sizes, statistics);
-            let tile = tile.or_else(|| known.ok().map(plan));
-            let done = tile.and_then(|tile| tile.product((a, b), [k, n], low_byte, out));
+            let tile = tile.unwrap_or_else(|| Tile::new((a, b), sizes, statistics));
+            let done = tile.product((a, b), [k, n], low_byte, out);
             done.is_none().then_some(ExactResidualEngine::Auto)
         }
     };
-    match (engine, known) {
-        (Some(engine), Ok(statistics)) => run_product((a, b), sizes, statistics, engine, out),
-        (Some(engine), Err(_)) => exact_product_into(a, b, m, k, n, out, engine)?,
-        (None, _) => {}
+    if let Some(engine) = engine {
+        run_product((a, b), sizes, statistics, engine, out);
     }
     global_dispatcher_observe(arm, phis[arm.index()], started.elapsed_ns());
     Ok(())
@@ -2343,19 +2445,13 @@ fn fastest_product(
 fn fastest_product(
     (a, b): (&[f64], &[f64]),
     sizes: [usize; 3],
-    known: Result<&Statistics, ([f64; 2], f64)>,
+    statistics: &Statistics,
     _: Option<Tile>,
     _: Clock,
     out: &mut [f64],
 ) -> Result<(), DenseResidualError> {
-    let [m, k, n] = sizes;
-    match known {
-        Ok(statistics) => {
-            run_product((a, b), sizes, statistics, ExactResidualEngine::Auto, out);
-            Ok(())
-        }
-        Err(_) => exact_product_into(a, b, m, k, n, out, ExactResidualEngine::Auto),
-    }
+    run_product((a, b), sizes, statistics, ExactResidualEngine::Auto, out);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2759,6 +2855,48 @@ mod tests {
         let b: Vec<i64> = (0..k * n).map(|i| (i * 13 % 180) as i64 - 40).collect();
         let got = centered_crt_gemm_i64(&a, &b, m, k, n, CenterMode::Zero).unwrap();
         assert_eq!(got.value, i128_oracle(&a, &b, m, k, n));
+    }
+
+    #[test]
+    fn wide_centered_crt_handles_62bit_products_beyond_16_moduli() {
+        let a: [i64; 9] = [
+            -3_754_821_643_920_803_825,
+            -4_446_015_481_064_611_926,
+            -1_909_467_977_852_459_947,
+            2_094_736_108_684_145_216,
+            -62_913_072_533_750_184,
+            3_255_112_408_098_834_393,
+            -4_100_000_000_000_000_000,
+            4_200_000_000_000_000_000,
+            -3_900_000_000_000_000_000,
+        ];
+        let b: [i64; 9] = [
+            4_300_000_000_000_000_000,
+            -4_200_000_000_000_000_000,
+            3_100_000_000_000_000_000,
+            -4_400_000_000_000_000_000,
+            4_100_000_000_000_000_000,
+            -2_900_000_000_000_000_000,
+            4_000_000_000_000_000_000,
+            -3_800_000_000_000_000_000,
+            3_700_000_000_000_000_000,
+        ];
+        let mut expected = vec![0i128; 9];
+        for i in 0..3 {
+            for j in 0..3 {
+                let mut sum = 0i128;
+                for t in 0..3 {
+                    sum += i128::from(a[i * 3 + t]) * i128::from(b[t * 3 + j]);
+                }
+                expected[i * 3 + j] = sum;
+            }
+        }
+        for mode in CENTER_MODES {
+            let got = centered_crt_gemm_i64(&a, &b, 3, 3, 3, mode).unwrap();
+            assert_eq!(got.value, expected, "mode={mode:?}");
+        }
+        let zero = centered_crt_gemm_i64(&a, &b, 3, 3, 3, CenterMode::Zero).unwrap();
+        assert!(zero.moduli_used > CENTERED_MODULI.len());
     }
 
     #[test]

@@ -72,7 +72,12 @@ mod opt;
 pub mod ordered;
 pub mod outward;
 pub mod ozaki;
+pub mod partial;
 pub mod power;
+#[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod quick;
+#[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod quick_tables;
 pub mod repro;
 pub mod residual_bounds;
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -88,30 +93,6 @@ pub mod special;
 pub mod statistics;
 pub mod tuned_profiles;
 mod wide_sum;
-
-/// The former name of [`frameops::frame_kinetic`].
-#[doc(hidden)]
-pub mod s1frame {
-    pub use crate::frameops::frame_kinetic as kinetic2;
-}
-
-/// The former name of [`frameops::frame_exact_centroid`].
-#[doc(hidden)]
-pub mod s2frame {
-    pub use crate::frameops::frame_exact_centroid as repro_weighted_rows;
-}
-
-/// The former name of [`frameops::frame_rmsd`].
-#[doc(hidden)]
-pub mod s4geom {
-    pub use crate::frameops::frame_rmsd as rmsd3;
-}
-
-/// The sum under the root of [`frameops::frame_rmsd`] for a short frame.
-#[doc(hidden)]
-pub mod shortframe {
-    pub use crate::frameops::short_sqdist;
-}
 
 pub use affine_norm::{affine_norm_definitely_outside, affine_norm_sq_cmp};
 pub use binary128::{Acc, Arith, Binary128, Binary128Interval, Binary128Opts, Block, Tier};
@@ -230,6 +211,9 @@ pub use ozaki::{
     ozaki2_certified_cs_shift, ozaki2_dot, ozaki2_gemm, ozaki2_gemm_adaptive, ozaki2_gemm_colmajor,
     ozaki2_gemm_into, ozaki2_gemm_into_colmajor, ozaki2_sqrt_half_product_lo, plan_ozaki2_moduli,
     u64_values_fit_f64,
+};
+pub use partial::{
+    PartialSum, SumDigits, merge_partial_sums, repro_sum_columns, round_partial_sums,
 };
 pub use power::{cbrt_certified, hypot_certified, pow_certified};
 pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_dot_rows, repro_sum};

@@ -7,6 +7,7 @@ from decimal import Context, Decimal
 
 import numpy as np
 import pytest
+
 import rgsafemath as sm
 
 CONTEXT = Context(prec=60, Emin=-999999, Emax=999999)
@@ -46,6 +47,19 @@ def test_float32_rounds_the_float64_value(kernel) -> None:
     for start in (0, 17, 60_001):
         np.testing.assert_array_equal(kernel(xs[start : start + 3]), single[start : start + 3])
     assert kernel(xs[:12].reshape(3, 4).T).shape == (4, 3)
+
+
+@pytest.mark.parametrize("kernel", KERNELS, ids=["log_sigmoid", "sigmoid"])
+def test_out_has_the_dtype_of_the_result(kernel) -> None:
+    for dtype, other in [(np.float32, np.float64), (np.float64, np.float32)]:
+        xs = np.linspace(-9.0, 9.0, 40, dtype=dtype)
+        want = kernel(xs)
+        with pytest.raises(TypeError, match="out must have the dtype"):
+            kernel(xs, out=np.empty(40, dtype=other))
+        assert kernel(xs, out=xs) is xs
+        np.testing.assert_array_equal(xs, want)
+    assert kernel([0, 1]).dtype == kernel(np.zeros(2, dtype=np.float16)).dtype == np.float64
+    assert kernel(np.empty((0, 3), dtype=np.float32)).shape == (0, 3)
 
 
 def test_the_ends() -> None:

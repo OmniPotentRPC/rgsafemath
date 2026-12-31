@@ -84,6 +84,7 @@ def calls() -> dict:
         "sum_k": lambda: sm.sum_k(x, 3),
         "dot2": lambda: sm.dot2(x, y),
         "dot2_rows": lambda: sm.dot2_rows(a, b),
+        "repro_dot_rows": lambda: sm.repro_dot_rows(a, b),
         "dot2_dekker": lambda: sm.dot2_dekker(x, y),
         "dot_k": lambda: sm.dot_k(x, y, 3),
         "exact_sum": lambda: sm.exact_sum(x),

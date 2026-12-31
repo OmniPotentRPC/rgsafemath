@@ -8,6 +8,7 @@
 mod binary128;
 mod buffers;
 mod ordered;
+mod partial;
 mod scimap;
 
 use buffers::{

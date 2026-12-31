@@ -128,8 +128,9 @@ All notable changes to `rgsafemath` will be documented in this file.
   The process uses no AMX after that.
   Without an update, choose the backend `bounded_limbs` in `exact_gemm`.
   It is `BoundedLimb` in Rust and `1` in C, and it uses no AMX.
-  The other functions have no such choice, but version 0.23.0 has no AMX code.
+  The other functions have no such choice, but the library in version 0.23.0 has no AMX code.
 - The AMX program in `integrations/gpu_ozaki` has the same check.
+  Its older versions, also those before 0.24.0, have no check.
 - `frame_kabsch_rotation` is accurate when its two largest eigenvalues are close.
   A mirror image and a line of points have such a pair.
   The eigenvalue of a mirror image was off by up to 1 percent.

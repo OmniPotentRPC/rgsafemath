@@ -71,11 +71,13 @@ pub fn type_error(message: impl Display) -> PyErr {
 }
 
 /// Extracts `value` as `T`, naming `name` in any conversion error.
-pub fn extract_named<'py, T: pyo3::FromPyObjectOwned<'py>>(
+pub fn extract_named<'py, T: FromPyObjectOwned<'py>>(
     value: &Bound<'py, PyAny>,
     name: &str,
 ) -> PyResult<T> {
-    value.extract().map_err(|err| named(value.py(), name, err))
+    value
+        .extract()
+        .map_err(|err| named(value.py(), name, err.into()))
 }
 
 macro_rules! arg_extractors {

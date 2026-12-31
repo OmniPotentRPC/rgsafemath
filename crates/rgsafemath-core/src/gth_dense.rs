@@ -5454,25 +5454,32 @@ mod tests {
                 "trans conservation n={n}: lhs={lhs:e} rhs={rhs:e} rel={cons_rel:e}"
             );
 
-            // Transpose forward recovery check with well-anchored positive v_pos so fl(b_t)
-            // does not lose digits to RHS rounding before entering solve_transpose.
-            let mut d_diag = vec![0.0_f64; n];
-            let mut v_pos = vec![0.0_f64; n];
-            for i in 0..n {
-                let mut acc = ReproAcc::new();
-                for j in 0..n {
-                    if i != j {
-                        acc.add_prod(n_mat[i * n + j], u[j]);
-                    }
-                }
-                let off_u = acc.finalize();
-                v_pos[i] = v[i].max(0.5 * off_u).max(1.0e-12);
-                acc.add(v_pos[i]);
-                d_diag[i] = acc.finalize() / u[i];
-            }
+            // Transpose forward recovery check with well-anchored positive v_pos so both row
+            // sums and column sums keep b_t = A^T y_true strictly positive without RHS rounding
+            // cancellation before entering solve_transpose.
             let mut y_true = vec![0.0_f64; n];
             for (i, slot) in y_true.iter_mut().enumerate() {
                 *slot = 1.0 + 0.125 * (i as f64);
+            }
+            let mut d_diag = vec![0.0_f64; n];
+            let mut v_pos = vec![0.0_f64; n];
+            for j in 0..n {
+                let mut row_acc = ReproAcc::new();
+                let mut col_acc = ReproAcc::new();
+                for k in 0..n {
+                    if k != j {
+                        row_acc.add_prod(n_mat[j * n + k], u[k]);
+                        col_acc.add_prod(n_mat[k * n + j], y_true[k]);
+                    }
+                }
+                let off_u = row_acc.finalize();
+                let col_y = col_acc.finalize();
+                v_pos[j] = v[j]
+                    .max(0.5 * off_u)
+                    .max(1.5 * col_y * u[j] / y_true[j])
+                    .max(1.0e-12);
+                row_acc.add(v_pos[j]);
+                d_diag[j] = row_acc.finalize() / u[j];
             }
             let mut b_t = vec![0.0_f64; n];
             for j in 0..n {
@@ -5484,6 +5491,7 @@ mod tests {
                     }
                 }
                 b_t[j] = acc.finalize();
+                assert!(b_t[j] > 0.0, "trans b_t n={n} j={j}: b_t={}", b_t[j]);
             }
             let y = gth_triplet_solve_transpose(&n_mat, &u, &v_pos, &b_t, n).unwrap();
             for i in 0..n {

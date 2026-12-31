@@ -1066,6 +1066,26 @@ int main(void) {
         CHECK(rgsafemath_proves_positive_definite_packed(a3_packed, 3, 0.0, &proved) ==
                   RGSAFEMATH_OK &&
               proved == 1);
+        const double floor3_ok[3] = {1.0, 1.0, 1.0};
+        const double floor3_bad[3] = {1.0, 1.0, 12.0};
+        const double a3_dense[9] = {4.0, 2.0, -2.0, 2.0, 5.0, 1.0, -2.0, 1.0, 11.0};
+        CHECK(rgsafemath_proves_noise_floor(
+                  a3_dense, 3, RGSAFEMATH_ORDER_COL_MAJOR, floor3_ok, &proved) ==
+                  RGSAFEMATH_OK &&
+              proved == 1);
+        CHECK(rgsafemath_proves_noise_floor(
+                  a3_dense, 3, RGSAFEMATH_ORDER_COL_MAJOR, floor3_bad, &proved) ==
+                  RGSAFEMATH_OK &&
+              proved == 0);
+        CHECK(rgsafemath_proves_noise_floor(
+                  a3_dense, 3, RGSAFEMATH_ORDER_COL_MAJOR, NULL, &proved) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_proves_noise_floor_packed(a3_packed, 3, floor3_ok, &proved) ==
+                  RGSAFEMATH_OK &&
+              proved == 1);
+        CHECK(rgsafemath_proves_noise_floor_packed(a3_packed, 3, floor3_bad, &proved) ==
+                  RGSAFEMATH_OK &&
+              proved == 0);
         rgsafemath_spd_factor_free(pf);
         rgsafemath_spd_factor_free(pf_tail);
     }

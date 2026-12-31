@@ -1459,6 +1459,14 @@ fn cholesky_factors() {
                     rgsafemath_proves_positive_definite(p[0].cast(), n, order, 0.5, p[1].cast())
                 },
             );
+            let floor = vec![0.1; n];
+            check(
+                "proves_noise_floor",
+                &[input(&a), input(&floor), output::<i32>(1)],
+                |p| unsafe {
+                    rgsafemath_proves_noise_floor(p[0].cast(), n, order, p[1].cast(), p[2].cast())
+                },
+            );
             let mut factor = null_mut();
             let (none, no_value) = (null_mut(), null_mut());
             let status = unsafe {
@@ -2298,6 +2306,12 @@ fn sizes_without_buffers() {
         });
         check_sizes("proves_positive_definite", |[n]| {
             rgsafemath_proves_positive_definite(x, n, 0, 0.0, flag)
+        });
+        check_sizes("proves_noise_floor", |[n]| {
+            rgsafemath_proves_noise_floor(x, n, 0, x, flag)
+        });
+        check_sizes("proves_noise_floor_packed", |[n]| {
+            rgsafemath_proves_noise_floor_packed(x, n, x, flag)
         });
         check_sizes("binary128_sum", |[n]| {
             rgsafemath_binary128_sum(w, n, null(), quad)

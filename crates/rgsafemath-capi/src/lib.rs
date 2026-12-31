@@ -39,11 +39,11 @@ use rgsafemath_core::{
     output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
     output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
     packed_lower_len, packed_trsm_dot2, parallel_workers, phi1_certified, phi2_certified,
-    proves_positive_definite, proves_positive_definite_packed, repro_dot, repro_dot_rows,
-    repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified, student_t_cdf_certified,
-    student_t_quantile_certified, student_t_sf_certified, sum_bf16_certified, sum_f16_certified,
-    sum_k, sum2, sum2_rows, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
-    verify_no_fp_contraction,
+    proves_noise_floor, proves_noise_floor_packed, proves_positive_definite,
+    proves_positive_definite_packed, repro_dot, repro_dot_rows, repro_sum, repro_sum_bf16,
+    repro_sum_f16, sinpi_certified, student_t_cdf_certified, student_t_quantile_certified,
+    student_t_sf_certified, sum_bf16_certified, sum_f16_certified, sum_k, sum2, sum2_rows,
+    sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
 };
 
 /// Status code: operation succeeded.
@@ -4299,6 +4299,58 @@ pub unsafe extern "C" fn rgsafemath_proves_positive_definite_packed(
         separate(&[elem_span(out, 1)?], &[elem_span(a_packed, len)?])?;
         let a = unsafe { view(a_packed, len) }?;
         let proved = proves_positive_definite_packed(a, n, shift).map_err(spd_status)?;
+        unsafe { store(out, &[i32::from(proved)]) }
+    })
+}
+
+/// Proves that `A - diag(floor)` is strictly positive definite (`A > diag(floor)` in Loewner
+/// order), subtracting each `floor[j]` from `A_jj` without rounding error. `0` is no statement.
+///
+/// # Safety
+/// `a` addresses `n * n` readable values, `floor` addresses `n` readable values, and `out` is
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_proves_noise_floor(
+    a: *const f64,
+    n: usize,
+    order: i32,
+    floor: *const f64,
+    out: *mut i32,
+) -> i32 {
+    status(|| {
+        let out_span = elem_span(out, 1)?;
+        let order = storage_order(order)?;
+        let a_len = area(n, n)?;
+        let inputs = [elem_span(a, a_len)?, elem_span(floor, n)?];
+        separate(&[out_span], &inputs)?;
+        let a = unsafe { view(a, a_len) }?;
+        let floor = unsafe { view(floor, n) }?;
+        let proved = proves_noise_floor(a, n, order, floor).map_err(spd_status)?;
+        unsafe { store(out, &[i32::from(proved)]) }
+    })
+}
+
+/// Proves that `A - diag(floor)` is strictly positive definite from its row-major packed lower
+/// triangle. `0` is no statement.
+///
+/// # Safety
+/// `a_packed` addresses `n * (n + 1) / 2` readable values, `floor` addresses `n` readable values,
+/// and `out` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_proves_noise_floor_packed(
+    a_packed: *const f64,
+    n: usize,
+    floor: *const f64,
+    out: *mut i32,
+) -> i32 {
+    status(|| {
+        let out_span = elem_span(out, 1)?;
+        let len = packed_lower_len(n).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let inputs = [elem_span(a_packed, len)?, elem_span(floor, n)?];
+        separate(&[out_span], &inputs)?;
+        let a = unsafe { view(a_packed, len) }?;
+        let floor = unsafe { view(floor, n) }?;
+        let proved = proves_noise_floor_packed(a, n, floor).map_err(spd_status)?;
         unsafe { store(out, &[i32::from(proved)]) }
     })
 }

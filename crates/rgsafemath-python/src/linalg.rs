@@ -7,7 +7,7 @@ use numpy::IntoPyArray;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
-use rgsafemath_core::{ExactGevError, GevRefineReport};
+use rgsafemath_core::{ExactGevError, GevRefineReport, GthError};
 
 use crate::arguments::{count, nonnegative, refused, value_error};
 use crate::arrays::{
@@ -774,6 +774,252 @@ pub fn gsvd_certified_bounds(
     ))
 }
 
+/// Subtraction-free GTH solve for a triplet M-matrix ``(n_mat, u, v)``.
+///
+/// Solves ``A x = b`` (or ``A.T x = b`` when ``trans=True``) where
+/// ``A = diag((N_off u + v) / u) - N_off`` and ``A u = v`` without subtraction.
+///
+/// >>> x = rgsafemath.gth_triplet_solve([[0.0, 0.4], [0.2, 0.0]], [1.0, 2.0], [0.5, 0.25], [0.5, 0.25])
+/// >>> bool(np.allclose(x, [1.0, 2.0]))
+/// True
+#[pyfunction]
+#[pyo3(signature = (n_mat, u, v, b, trans=false))]
+pub fn gth_triplet_solve<'py>(
+    n_mat: &Bound<'py, PyAny>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    trans: bool,
+) -> PyResult<Vector<'py>> {
+    let py = n_mat.py();
+    let (n_mat, u, v, b) = (
+        reals(n_mat, "n_mat")?,
+        reals(u, "u")?,
+        reals(v, "v")?,
+        reals(b, "b")?,
+    );
+    let n = n_mat.square("n_mat")?;
+    u.check_len("u", n)?;
+    v.check_len("v", n)?;
+    b.check_len("b", n)?;
+    let (sn, su, sv, sb) = (&n_mat[..], &u[..], &v[..], &b[..]);
+    let res = run(py, product_work(8, [n, n, n]), || {
+        if trans {
+            rgsafemath_core::gth_triplet_solve_transpose(sn, su, sv, sb, n)
+        } else {
+            rgsafemath_core::gth_triplet_solve(sn, su, sv, sb, n)
+        }
+    })
+    .map_err(|err| failed_gth(err, &[("n_mat", sn), ("u", su), ("v", sv), ("b", sb)]))?;
+    Ok(res.into_pyarray(py))
+}
+
+/// Subtraction-free Friedkin-Johnsen opinion dynamics equilibrium solve.
+///
+/// Solves ``(I - (I - diag(anchor)) W) x = diag(anchor) s0`` for a nonnegative row-stochastic or
+/// substochastic influence matrix ``w``, anchoring weights ``anchor`` in ``[0, 1]``, and initial
+/// opinions ``s0``.
+///
+/// >>> x = rgsafemath.gth_friedkin_johnsen_solve([[0.0, 1.0], [1.0, 0.0]], [0.25, 0.5], [1.0, -1.0])
+/// >>> bool(np.allclose(x, [-0.2, -0.6]))
+/// True
+#[pyfunction]
+pub fn gth_friedkin_johnsen_solve<'py>(
+    w: &Bound<'py, PyAny>,
+    anchor: &Bound<'py, PyAny>,
+    s0: &Bound<'py, PyAny>,
+) -> PyResult<Vector<'py>> {
+    let py = w.py();
+    let (w, anchor, s0) = (reals(w, "w")?, reals(anchor, "anchor")?, reals(s0, "s0")?);
+    let n = w.square("w")?;
+    anchor.check_len("anchor", n)?;
+    s0.check_len("s0", n)?;
+    let (sw, sa, ss) = (&w[..], &anchor[..], &s0[..]);
+    let res = run(py, product_work(8, [n, n, n]), || {
+        rgsafemath_core::gth_friedkin_johnsen_solve(sw, sa, ss, n)
+    })
+    .map_err(|err| failed_gth(err, &[("w", sw), ("anchor", sa), ("s0", ss)]))?;
+    Ok(res.into_pyarray(py))
+}
+
+/// Subtraction-free GTH stationary distribution ``pi`` for a transition matrix ``w``.
+///
+/// Solves ``pi.T (I - W) = 0``, ``pi >= 0``, ``sum(pi) == 1`` for an irreducible nonnegative
+/// transition matrix ``w`` (diagonal entries are ignored).
+///
+/// >>> pi = rgsafemath.gth_degroot_stationary([[0.0, 0.5, 0.5], [0.25, 0.0, 0.75], [1.0 / 3.0, 2.0 / 3.0, 0.0]])
+/// >>> bool(np.allclose(pi, [12.0 / 53.0, 20.0 / 53.0, 21.0 / 53.0]))
+/// True
+#[pyfunction]
+pub fn gth_degroot_stationary<'py>(w: &Bound<'py, PyAny>) -> PyResult<Vector<'py>> {
+    let py = w.py();
+    let w = reals(w, "w")?;
+    let n = w.square("w")?;
+    let sw = &w[..];
+    let pi = run(py, product_work(8, [n, n, n]), || {
+        rgsafemath_core::gth_degroot_stationary(sw, n)
+    })
+    .map_err(|err| failed_gth(err, &[("w", sw)]))?;
+    Ok(pi.into_pyarray(py))
+}
+
+/// Certified outward interval enclosure for an interval triplet M-matrix system.
+///
+/// Returns ``(lo, hi, contraction_ratio, certified)`` enclosing ``A(N, v)^-1 b`` for all
+/// ``N in [n_lo, n_hi]``, ``v in [v_lo, v_hi]``, and ``b in [rhs_lo, rhs_hi]``.
+///
+/// >>> lo, hi, ratio, ok = rgsafemath.gth_triplet_interval_certify(
+/// ...     [[0.0, 0.4], [0.2, 0.0]],
+/// ...     [[0.0, 0.4], [0.2, 0.0]],
+/// ...     [1.0, 2.0],
+/// ...     [0.5, 0.25],
+/// ...     [0.5, 0.25],
+/// ...     [0.5, 0.25],
+/// ...     [0.5, 0.25],
+/// ... )
+/// >>> bool(ok and lo[0] <= 1.0 <= hi[0] and lo[1] <= 2.0 <= hi[1])
+/// True
+#[pyfunction]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn gth_triplet_interval_certify<'py>(
+    n_lo: &Bound<'py, PyAny>,
+    n_hi: &Bound<'py, PyAny>,
+    u: &Bound<'py, PyAny>,
+    v_lo: &Bound<'py, PyAny>,
+    v_hi: &Bound<'py, PyAny>,
+    rhs_lo: &Bound<'py, PyAny>,
+    rhs_hi: &Bound<'py, PyAny>,
+) -> PyResult<(Vector<'py>, Vector<'py>, f64, bool)> {
+    let py = n_lo.py();
+    let (n_lo, n_hi, u, v_lo, v_hi, rhs_lo, rhs_hi) = (
+        reals(n_lo, "n_lo")?,
+        reals(n_hi, "n_hi")?,
+        reals(u, "u")?,
+        reals(v_lo, "v_lo")?,
+        reals(v_hi, "v_hi")?,
+        reals(rhs_lo, "rhs_lo")?,
+        reals(rhs_hi, "rhs_hi")?,
+    );
+    let n = n_lo.square("n_lo")?;
+    n_hi.check_shape("n_hi", &[n, n])?;
+    u.check_len("u", n)?;
+    v_lo.check_len("v_lo", n)?;
+    v_hi.check_len("v_hi", n)?;
+    rhs_lo.check_len("rhs_lo", n)?;
+    rhs_hi.check_len("rhs_hi", n)?;
+    let (snl, snh, su, svl, svh, sbl, sbh) = (
+        &n_lo[..],
+        &n_hi[..],
+        &u[..],
+        &v_lo[..],
+        &v_hi[..],
+        &rhs_lo[..],
+        &rhs_hi[..],
+    );
+    let sol = run(py, product_work(16, [n, n, n]), || {
+        rgsafemath_core::gth_triplet_interval_certify(snl, snh, su, svl, svh, sbl, sbh, n)
+    })
+    .map_err(|err| {
+        failed_gth(
+            err,
+            &[
+                ("n_lo", snl),
+                ("n_hi", snh),
+                ("u", su),
+                ("v_lo", svl),
+                ("v_hi", svh),
+                ("rhs_lo", sbl),
+                ("rhs_hi", sbh),
+            ],
+        )
+    })?;
+    Ok((
+        sol.lo.into_pyarray(py),
+        sol.hi.into_pyarray(py),
+        sol.contraction_ratio,
+        sol.certified,
+    ))
+}
+
+/// High-relative-accuracy effective resistance ``R_eff(s, t)`` on an undirected graph.
+///
+/// ``conductances`` is a symmetric ``(n, n)`` nonnegative matrix of edge conductances (diagonal
+/// entries are ignored). Returns ``0.0`` when ``s == t`` and ``inf`` when ``s`` and ``t`` lie in
+/// different connected components.
+///
+/// >>> rgsafemath.graph_laplacian_effective_resistance([[0.0, 2.0, 0.0], [2.0, 0.0, 2.0], [0.0, 2.0, 0.0]], 0, 2)
+/// 1.0
+#[pyfunction]
+pub fn graph_laplacian_effective_resistance(
+    conductances: &Bound<'_, PyAny>,
+    s: isize,
+    t: isize,
+) -> PyResult<f64> {
+    let py = conductances.py();
+    let conductances = reals(conductances, "conductances")?;
+    let n = conductances.square("conductances")?;
+    let s = count(s, "s")?;
+    let t = count(t, "t")?;
+    let sc = &conductances[..];
+    run(py, product_work(8, [n, n, n]), || {
+        rgsafemath_core::graph_laplacian_effective_resistance(sc, n, s, t)
+    })
+    .map_err(|err| failed_gth(err, &[("conductances", sc)]))
+}
+
+/// Certified rank-invariant Vardi-Zhang Weiszfeld geometric median of ``points``.
+///
+/// Returns ``(median, objective, subgrad_norm, step_norm, iters, converged)`` for an ``(n, d)``
+/// matrix ``points`` and optional nonnegative ``weights`` of length ``n``.
+///
+/// >>> med, obj, sg, step, iters, ok = rgsafemath.weiszfeld_geometric_median_certified(
+/// ...     [[-1.0, 0.0], [1.0, 0.0], [0.0, -1.0], [0.0, 1.0]]
+/// ... )
+/// >>> bool(ok and np.allclose(med, [0.0, 0.0]) and abs(obj - 4.0) < 1e-12)
+/// True
+#[pyfunction]
+#[pyo3(signature = (points, weights=None, max_iters=500, tol=1e-12))]
+#[allow(clippy::type_complexity)]
+pub fn weiszfeld_geometric_median_certified<'py>(
+    points: &Bound<'py, PyAny>,
+    weights: Option<&Bound<'py, PyAny>>,
+    max_iters: isize,
+    tol: f64,
+) -> PyResult<(Vector<'py>, f64, f64, f64, usize, bool)> {
+    let py = points.py();
+    let points = reals(points, "points")?;
+    let (n, d) = points.matrix("points")?;
+    if n == 0 || d == 0 {
+        return Err(value_error("points must be a non-empty 2-D array"));
+    }
+    let weights_arr = match weights {
+        Some(w) => {
+            let arr = reals(w, "weights")?;
+            arr.check_len("weights", n)?;
+            Some(arr)
+        }
+        None => None,
+    };
+    let max_iters = count(max_iters, "max_iters")?;
+    nonnegative(tol, "tol")?;
+    let sp = &points[..];
+    let sw: &[f64] = weights_arr.as_ref().map_or(&[], |a| &a[..]);
+    let res = run(py, product_work(16, [n, d, max_iters.min(64)]), || {
+        rgsafemath_core::weiszfeld_geometric_median_certified(sp, sw, n, d, max_iters, tol)
+    })
+    .ok_or_else(|| {
+        value_error("invalid weights or non-finite inputs for weiszfeld_geometric_median_certified")
+    })?;
+    Ok((
+        res.median.into_pyarray(py),
+        res.objective,
+        res.subgrad_norm,
+        res.step_norm,
+        res.iters,
+        res.converged,
+    ))
+}
+
 /// Runs `kernel` on copies of the vectors `x` and the values `lam`, and describes the result.
 fn refine<'py>(
     n: usize,
@@ -834,6 +1080,16 @@ fn transposed(elements: &[f64], rows: usize, columns: usize) -> Vec<f64> {
 fn failed(err: ExactGevError, inputs: &[(&str, &[f64])]) -> PyErr {
     match err {
         ExactGevError::PivotBreakdown(_) | ExactGevError::NotConverged => {
+            PyRuntimeError::new_err(err.to_string())
+        }
+        _ => refused(err, inputs),
+    }
+}
+
+/// The Python error for a GTH factorization/solve failure.
+fn failed_gth(err: GthError, inputs: &[(&str, &[f64])]) -> PyErr {
+    match err {
+        GthError::PivotTooSmall { .. } | GthError::PivotOverflow { .. } => {
             PyRuntimeError::new_err(err.to_string())
         }
         _ => refused(err, inputs),

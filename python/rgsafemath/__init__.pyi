@@ -828,6 +828,43 @@ def gsvd_certified_bounds(
 ) -> tuple[float, float, float, float, float, float, bool]:
     """Certified residual, orthogonality, and angle perturbation bounds for a GSVD."""
 
+def gth_triplet_solve(
+    n_mat: ArrayLike, u: ArrayLike, v: ArrayLike, b: ArrayLike, trans: bool = False
+) -> NDArray[np.float64]:
+    """Subtraction-free GTH solve for a triplet M-matrix ``(n_mat, u, v)``."""
+
+def gth_friedkin_johnsen_solve(
+    w: ArrayLike, anchor: ArrayLike, s0: ArrayLike
+) -> NDArray[np.float64]:
+    """Subtraction-free Friedkin-Johnsen opinion dynamics equilibrium solve."""
+
+def gth_degroot_stationary(w: ArrayLike) -> NDArray[np.float64]:
+    """Subtraction-free GTH stationary distribution ``pi`` for a transition matrix ``w``."""
+
+def gth_triplet_interval_certify(
+    n_lo: ArrayLike,
+    n_hi: ArrayLike,
+    u: ArrayLike,
+    v_lo: ArrayLike,
+    v_hi: ArrayLike,
+    rhs_lo: ArrayLike,
+    rhs_hi: ArrayLike,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float, bool]:
+    """Certified outward interval enclosure for an interval triplet M-matrix system."""
+
+def graph_laplacian_effective_resistance(
+    conductances: ArrayLike, s: int, t: int
+) -> float:
+    """High-relative-accuracy effective resistance ``R_eff(s, t)`` on an undirected graph."""
+
+def weiszfeld_geometric_median_certified(
+    points: ArrayLike,
+    weights: ArrayLike | None = None,
+    max_iters: int = 500,
+    tol: float = 1e-12,
+) -> tuple[NDArray[np.float64], float, float, float, int, bool]:
+    """Certified rank-invariant Vardi-Zhang Weiszfeld geometric median of ``points``."""
+
 # Numbers in the format binary128
 
 def binary128_add(
@@ -1012,7 +1049,12 @@ __all__ = [
     "gram_upper_f64_simd",
     "gram_upper_ozaki_ii",
     "gram_upper_u64",
+    "graph_laplacian_effective_resistance",
     "gsvd_certified_bounds",
+    "gth_degroot_stationary",
+    "gth_friedkin_johnsen_solve",
+    "gth_triplet_interval_certify",
+    "gth_triplet_solve",
     "half_minus_atan_over_pi",
     "hardware_topology",
     "hypot_certified",
@@ -1098,5 +1140,6 @@ __all__ = [
     "verify_no_fp_contraction",
     "weighted_chan_merge",
     "weighted_welford_stats",
+    "weiszfeld_geometric_median_certified",
     "welford_stats",
 ]

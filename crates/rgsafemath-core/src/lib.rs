@@ -153,14 +153,16 @@ pub use goal_cert::{
 };
 pub use gth_dense::{
     CUDA_GTH_ENTRY_POINTS, CUDA_GTH_KERNELS_SRC, GTH_CANONICAL_BLOCK, GTH_DEFAULT_MIN_PIVOT,
-    GthBatchWork, GthConfig, GthError, GthWork, equilibrate_pow2, gth_block_half,
+    GthBatchWork, GthConfig, GthError, GthIntervalSolution, GthTripletFactor, GthWork,
+    equilibrate_pow2, graph_laplacian_effective_resistance, gth_block_half, gth_degroot_stationary,
     gth_eliminate_batched_4, gth_eliminate_batched_4_with_scratch, gth_eliminate_batched_8,
-    gth_eliminate_batched_8_with_scratch, gth_eliminate_front, gth_front_rounding_count,
-    gth_solve_batched_4, gth_solve_batched_8, gth_solve_colmajor, gth_sym_eliminate_batched_4,
-    gth_sym_eliminate_batched_4_with_scratch, gth_sym_eliminate_batched_8,
-    gth_sym_eliminate_batched_8_with_scratch, gth_sym_eliminate_front,
+    gth_eliminate_batched_8_with_scratch, gth_eliminate_front, gth_friedkin_johnsen_solve,
+    gth_front_rounding_count, gth_solve_batched_4, gth_solve_batched_8, gth_solve_colmajor,
+    gth_sym_eliminate_batched_4, gth_sym_eliminate_batched_4_with_scratch,
+    gth_sym_eliminate_batched_8, gth_sym_eliminate_batched_8_with_scratch, gth_sym_eliminate_front,
     gth_sym_front_rounding_count, gth_sym_solve_batched_4, gth_sym_solve_batched_8,
-    gth_sym_solve_colmajor,
+    gth_sym_solve_colmajor, gth_triplet_factor, gth_triplet_interval_certify, gth_triplet_solve,
+    gth_triplet_solve_transpose,
 };
 pub use half::{
     bf16_to_f64, dot_bf16_certified, dot_f16_certified, f16_to_f64, f64_to_bf16, f64_to_f16,
@@ -221,16 +223,17 @@ pub use residual_bounds::{
 };
 pub use short_rows::dot2_rows;
 pub use siam::{
-    BlockingLevel, EquilibrationResult, WeightedWelfordState, WelfordState, acos_certified,
-    acute_angle_rad, acute_angle_rad_with_norms, angle_rad, angle_rad_with_norms, asin_certified,
-    asinc_certified, asinc_deriv_certified, atan2_certified, blue_norm2, blue_norm2_rows,
-    chan_merge, comp_clenshaw, comp_horner, exact_sum_sign, fab_sum, fast_acc_sum,
+    BlockingLevel, EquilibrationResult, WeightedWelfordState, WeiszfeldResult, WelfordState,
+    acos_certified, acute_angle_rad, acute_angle_rad_with_norms, angle_rad, angle_rad_with_norms,
+    asin_certified, asinc_certified, asinc_deriv_certified, atan2_certified, blue_norm2,
+    blue_norm2_rows, chan_merge, comp_clenshaw, comp_horner, exact_sum_sign, fab_sum, fast_acc_sum,
     flyvbjerg_petersen_blocking, flyvbjerg_petersen_certified_se, fused_norm_dot,
     fused_norm_dot_parallel, kahan_triangle_area, l1_distance_certified, ldexp_f64,
     log_sinh_positive, log1mexp, lp_distance_certified, lp_norm_certified, mgs2_reorthogonalize,
     robust_complex_div, ruiz_equilibrate, ruiz_equilibrate_colmajor, ruiz_equilibrate_with_iters,
     ruiz_equilibrate_with_iters_colmajor, safe_givens, solve_quadratic_real, subspace_angles_rad,
-    suffix_scatter_equilibration, weighted_chan_merge, weighted_welford_stats, welford_stats,
+    suffix_scatter_equilibration, weighted_chan_merge, weighted_welford_stats,
+    weiszfeld_geometric_median_certified, welford_stats,
 };
 pub use simpson::{SimpsonError, simpson_sum_certified, simpson_weights_certified};
 pub use spd::{

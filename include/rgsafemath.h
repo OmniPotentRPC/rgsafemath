@@ -1172,6 +1172,29 @@ int32_t rgsafemath_gth_sym_solve_cm(
     const double *low, size_t p, size_t ld, const double *pivot,
     double *b, size_t nrhs, size_t ldb);
 
+/* General triplet M-matrix (N, u, v), opinion dynamics, certified interval GTH,
+ * HRA graph-Laplacian effective resistance, and certified Weiszfeld median. */
+int32_t rgsafemath_gth_triplet_solve(
+    const double *n_mat, const double *u, const double *v, const double *b,
+    size_t n, uint32_t trans, double *out_x);
+int32_t rgsafemath_gth_friedkin_johnsen_solve(
+    const double *w, const double *anchor, const double *s0,
+    size_t n, double *out_x);
+int32_t rgsafemath_gth_degroot_stationary(
+    const double *w, size_t n, double *out_pi);
+int32_t rgsafemath_gth_triplet_interval_certify(
+    const double *n_lo, const double *n_hi, const double *u,
+    const double *v_lo, const double *v_hi,
+    const double *rhs_lo, const double *rhs_hi, size_t n,
+    double *out_lo, double *out_hi, double *out_contraction, uint32_t *out_certified);
+int32_t rgsafemath_graph_laplacian_effective_resistance(
+    const double *conductances, size_t n, size_t s, size_t t, double *out_reff);
+int32_t rgsafemath_weiszfeld_geometric_median_certified(
+    const double *points, const double *weights, size_t n, size_t d,
+    size_t max_iters, double tol, double *out_median, double *out_objective,
+    double *out_subgrad_norm, double *out_step_norm, size_t *out_iters,
+    uint32_t *out_converged);
+
 #ifdef __cplusplus
 }
 #endif

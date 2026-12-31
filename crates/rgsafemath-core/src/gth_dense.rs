@@ -38,7 +38,9 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::marker::PhantomData;
 
-use crate::eft::{add_slice_sum2, fma_f64, two_sum};
+use crate::cert::Interval;
+use crate::eft::{add_slice_sum2, dot2, fma_f64, two_sum};
+use crate::elem::one_minus_sum;
 use crate::hwtopo::HardwareTopology;
 use crate::lanes::batched::{
     TriDiag, TriSign, TriTrans, TriUpLo, TrsmError, TrsmWork, sum_nonneg,
@@ -47,6 +49,9 @@ use crate::lanes::batched::{
 };
 use crate::lanes::sum::Acc;
 use crate::lanes::{Eight, Four, Job, Job4, Lanes, dispatch, dispatch4};
+use crate::outward::{add_down, add_up, div_up, mul_up, sub_down, sub_up};
+use crate::repro::{ReproAcc, repro_sum};
+use crate::siam::{frexp_exp, ldexp_f64};
 
 /// Default minimum acceptable pivot (`2^-960`).
 ///
@@ -3972,6 +3977,993 @@ pub fn gth_sym_solve_batched_8(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// General Triplet M-Matrix (N, u, v), Opinion Dynamics, Certified Interval
+// GTH, and High-Relative-Accuracy Graph-Laplacian Effective Resistance
+// ---------------------------------------------------------------------------
+
+/// Compute `2^shift * a * b` without intermediate overflow or subnormal loss.
+#[inline]
+fn safe_mul_pow2(a: f64, b: f64, shift: i32) -> f64 {
+    if a == 0.0 || b == 0.0 {
+        return 0.0;
+    }
+    if shift == 0 {
+        let ea = frexp_exp(a);
+        let eb = frexp_exp(b);
+        if (-400..=400).contains(&ea) && (-400..=400).contains(&eb) {
+            return a * b;
+        }
+    }
+    let ea = frexp_exp(a);
+    let eb = frexp_exp(b);
+    let an = ldexp_f64(a, -ea);
+    let bn = ldexp_f64(b, -eb);
+    ldexp_f64(an * bn, ea.saturating_add(eb).saturating_add(shift))
+}
+
+/// Subtraction-free blocked GTH factorization of a general triplet M-matrix
+/// `(N, u, v)`.
+///
+/// The represented matrix is
+/// `A = diag((N_off u + v) / u) - N_off`,
+/// where `N_off` has nonnegative off-diagonal entries (`N_{ij} >= 0` for `i != j`,
+/// diagonal ignored), `u > 0` is strictly positive, and `v >= 0` is the
+/// nonnegative exit/sink vector satisfying `A u = v` identically
+/// (Alfa, Xue & Ye, *SIAM J. Matrix Anal. Appl.* 24(2), 515--529, 2002).
+///
+/// Internally factors the exact power-of-two equilibrated matrix
+/// `M_eq = 2^{shift_m} A diag(u) = (I - L)(S - U)` with zero subtractions via
+/// [`gth_eliminate_front`].
+#[derive(Clone, Debug)]
+pub struct GthTripletFactor {
+    n: usize,
+    low: Vec<f64>,
+    pivot: Vec<f64>,
+    u: Vec<f64>,
+    shift_m: i32,
+    block: usize,
+}
+
+impl GthTripletFactor {
+    /// Dimension `n` of the factored `n x n` triplet M-matrix.
+    #[must_use]
+    pub const fn dim(&self) -> usize {
+        self.n
+    }
+
+    /// Certified upper bound on floating-point rounding steps along the longest
+    /// dependency path of this factorization.
+    #[must_use]
+    pub fn rounding_count(&self) -> u64 {
+        gth_front_rounding_count(self.n, 0, self.block)
+    }
+
+    /// Solve `A x = b` using the subtraction-free GTH triplet factorization and
+    /// compensated `Dot2` triangular solves.
+    pub fn solve(&self, b: &[f64]) -> Result<Vec<f64>, GthError> {
+        if b.len() != self.n {
+            return Err(GthError::ShapeMismatch);
+        }
+        let mut x = b.to_vec();
+        self.solve_multi_colmajor(&mut x, 1, self.n, TriTrans::NoTrans)?;
+        Ok(x)
+    }
+
+    /// Solve `A^T y = b` using the subtraction-free GTH triplet factorization
+    /// and compensated `Dot2` triangular solves.
+    pub fn solve_transpose(&self, b: &[f64]) -> Result<Vec<f64>, GthError> {
+        if b.len() != self.n {
+            return Err(GthError::ShapeMismatch);
+        }
+        let mut y = b.to_vec();
+        self.solve_multi_colmajor(&mut y, 1, self.n, TriTrans::Trans)?;
+        Ok(y)
+    }
+
+    /// Solve `A X = B` (`TriTrans::NoTrans`) or `A^T X = B` (`TriTrans::Trans`)
+    /// in-place on column-major `b` (`n x nrhs`, leading dimension `ldb >= n`).
+    pub fn solve_multi_colmajor(
+        &self,
+        b: &mut [f64],
+        nrhs: usize,
+        ldb: usize,
+        trans: TriTrans,
+    ) -> Result<(), GthError> {
+        let n = self.n;
+        if n == 0 || nrhs == 0 {
+            return Ok(());
+        }
+        if ldb < n || b.len() < nrhs * ldb {
+            return Err(GthError::ShapeMismatch);
+        }
+        for r in 0..nrhs {
+            validate_finite_slice(&b[r * ldb..r * ldb + n])?;
+        }
+        let mut trsm_work = TrsmWork::new();
+        match trans {
+            TriTrans::NoTrans => {
+                if self.shift_m != 0 {
+                    for r in 0..nrhs {
+                        for v in &mut b[r * ldb..r * ldb + n] {
+                            *v = ldexp_f64(*v, self.shift_m);
+                        }
+                    }
+                }
+                gth_solve_colmajor(
+                    &self.low,
+                    n,
+                    n,
+                    &self.pivot,
+                    b,
+                    nrhs,
+                    ldb,
+                    TriTrans::NoTrans,
+                    &mut trsm_work,
+                )?;
+                for r in 0..nrhs {
+                    let col = &mut b[r * ldb..r * ldb + n];
+                    for (xi, &ui) in col.iter_mut().zip(&self.u) {
+                        *xi *= ui;
+                    }
+                }
+            }
+            TriTrans::Trans => {
+                for r in 0..nrhs {
+                    let col = &mut b[r * ldb..r * ldb + n];
+                    for (bi, &ui) in col.iter_mut().zip(&self.u) {
+                        *bi = safe_mul_pow2(*bi, ui, self.shift_m);
+                    }
+                }
+                gth_solve_colmajor(
+                    &self.low,
+                    n,
+                    n,
+                    &self.pivot,
+                    b,
+                    nrhs,
+                    ldb,
+                    TriTrans::Trans,
+                    &mut trsm_work,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Factor a general triplet M-matrix `(n_mat, u, v)` (`n_mat` row-major `n x n`,
+/// diagonal ignored) without subtraction via blocked GTH elimination.
+pub fn gth_triplet_factor(
+    n_mat: &[f64],
+    u: &[f64],
+    v: &[f64],
+    n: usize,
+    config: &GthConfig,
+) -> Result<GthTripletFactor, GthError> {
+    let nn = n.checked_mul(n).ok_or(GthError::ShapeMismatch)?;
+    if n_mat.len() != nn || u.len() != n || v.len() != n {
+        return Err(GthError::ShapeMismatch);
+    }
+    let cfg = config.sanitized();
+    if n == 0 {
+        return Ok(GthTripletFactor {
+            n: 0,
+            low: Vec::new(),
+            pivot: Vec::new(),
+            u: Vec::new(),
+            shift_m: 0,
+            block: cfg.block,
+        });
+    }
+    let mut eu = vec![0i32; n];
+    for (i, &ui) in u.iter().enumerate() {
+        if !ui.is_finite() {
+            return Err(GthError::NonFiniteInput);
+        }
+        if ui < 0.0 {
+            return Err(GthError::NegativeInput);
+        }
+        if ui == 0.0 {
+            return Err(GthError::PivotTooSmall {
+                index: i,
+                pivot: 0.0,
+                min_pivot: 0.0,
+            });
+        }
+        eu[i] = frexp_exp(ui);
+    }
+    let mut max_exp: Option<i32> = None;
+    for &vi in v {
+        if !vi.is_finite() {
+            return Err(GthError::NonFiniteInput);
+        }
+        if vi < 0.0 {
+            return Err(GthError::NegativeInput);
+        }
+        if vi > 0.0 {
+            let ev = frexp_exp(vi);
+            max_exp = Some(max_exp.map_or(ev, |cur| cur.max(ev)));
+        }
+    }
+    for i in 0..n {
+        let row = &n_mat[i * n..(i + 1) * n];
+        for (j, &val) in row.iter().enumerate() {
+            if !val.is_finite() {
+                return Err(GthError::NonFiniteInput);
+            }
+            if i != j {
+                if val < 0.0 {
+                    return Err(GthError::NegativeInput);
+                }
+                if val > 0.0 {
+                    let e = frexp_exp(val).saturating_add(eu[j]);
+                    max_exp = Some(max_exp.map_or(e, |cur| cur.max(e)));
+                }
+            }
+        }
+    }
+    let Some(me) = max_exp else {
+        return Err(GthError::PivotTooSmall {
+            index: 0,
+            pivot: 0.0,
+            min_pivot: cfg.min_pivot,
+        });
+    };
+    let shift_m = if (-350..=350).contains(&me) { 0 } else { -me };
+
+    let mut low = vec![0.0_f64; nn];
+    let mut up = vec![0.0_f64; n];
+    for i in 0..n {
+        up[i] = ldexp_f64(v[i], shift_m);
+        let row = &n_mat[i * n..(i + 1) * n];
+        for (j, &val) in row.iter().enumerate() {
+            if i != j && val > 0.0 {
+                low[j * n + i] = safe_mul_pow2(val, u[j], shift_m);
+            }
+        }
+    }
+
+    let mut pivot = vec![0.0_f64; n];
+    let mut work = GthWork::new();
+    gth_eliminate_front(&mut low, &mut up, 1, &mut pivot, &mut [], &cfg, &mut work)?;
+
+    Ok(GthTripletFactor {
+        n,
+        low,
+        pivot,
+        u: u.to_vec(),
+        shift_m,
+        block: cfg.block,
+    })
+}
+
+/// Solve `A x = b` for a general triplet M-matrix `(n_mat, u, v)` (`n_mat`
+/// row-major `n x n`, `A u = v`) without subtraction.
+pub fn gth_triplet_solve(
+    n_mat: &[f64],
+    u: &[f64],
+    v: &[f64],
+    b: &[f64],
+    n: usize,
+) -> Result<Vec<f64>, GthError> {
+    let factor = gth_triplet_factor(n_mat, u, v, n, &GthConfig::default())?;
+    factor.solve(b)
+}
+
+/// Solve `A^T y = b` for a general triplet M-matrix `(n_mat, u, v)` (`n_mat`
+/// row-major `n x n`, `A u = v`) without subtraction.
+pub fn gth_triplet_solve_transpose(
+    n_mat: &[f64],
+    u: &[f64],
+    v: &[f64],
+    b: &[f64],
+    n: usize,
+) -> Result<Vec<f64>, GthError> {
+    let factor = gth_triplet_factor(n_mat, u, v, n, &GthConfig::default())?;
+    factor.solve_transpose(b)
+}
+
+/// Subtraction-free Friedkin--Johnsen opinion dynamics equilibrium solve:
+/// `(I - (I - diag(anchor)) W) x = diag(anchor) s0`.
+///
+/// `w` is an `n x n` row-major nonnegative row-stochastic (or substochastic,
+/// `sum_j w_{ij} <= 1`) influence matrix, `anchor` holds anchoring weights in
+/// `[0, 1]`, and `s0` holds initial/innate opinions. Even for extreme anchor
+/// stiffness (`anchor_i ~ 1e-15`) and multi-decade edge weights, the triplet
+/// identity `(I - (I - diag(anchor)) W) * 1 = anchor` eliminates diagonal
+/// cancellation.
+pub fn gth_friedkin_johnsen_solve(
+    w: &[f64],
+    anchor: &[f64],
+    s0: &[f64],
+    n: usize,
+) -> Result<Vec<f64>, GthError> {
+    let nn = n.checked_mul(n).ok_or(GthError::ShapeMismatch)?;
+    if w.len() != nn || anchor.len() != n || s0.len() != n {
+        return Err(GthError::ShapeMismatch);
+    }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    validate_nonneg_slice(w)?;
+    validate_finite_slice(anchor)?;
+    validate_finite_slice(s0)?;
+    for &a in anchor {
+        if !(0.0..=1.0).contains(&a) {
+            return Err(GthError::NegativeInput);
+        }
+    }
+
+    let tol = 64.0 * (n as f64) * f64::EPSILON;
+    let mut n_mat = vec![0.0_f64; nn];
+    let mut v = vec![0.0_f64; n];
+    let mut b = vec![0.0_f64; n];
+    let ones = vec![1.0_f64; n];
+
+    for i in 0..n {
+        let row = &w[i * n..(i + 1) * n];
+        let row_sum = repro_sum(row);
+        if !row_sum.is_finite() {
+            return Err(GthError::NonFiniteInput);
+        }
+        if row_sum > 1.0 + tol {
+            return Err(GthError::NegativeInput);
+        }
+        let leak = if (1.0 - row_sum).abs() <= tol {
+            0.0
+        } else {
+            one_minus_sum(row).max(0.0)
+        };
+        let a = anchor[i];
+        let one_m_a = 1.0 - a;
+        v[i] = fma_f64(one_m_a, leak, a);
+        b[i] = a * s0[i];
+        for j in 0..n {
+            if i != j {
+                n_mat[i * n + j] = one_m_a * row[j];
+            }
+        }
+    }
+
+    gth_triplet_solve(&n_mat, &ones, &v, &b, n)
+}
+
+/// Subtraction-free Grassmann--Taksar--Heyman stationary distribution
+/// `pi^T (I - W) = 0`, `pi >= 0`, `sum_i pi_i = 1` for an irreducible `n x n`
+/// row-major nonnegative transition matrix `W` (or continuous-time generator
+/// off-diagonal rate matrix; diagonal entries are ignored).
+///
+/// Eliminates `n - 1` states with the strongest-incoming state held as the
+/// single border state (`c = 1`), then solves `(I - L_11)^T pi_1 = L_21^T`
+/// without subtraction and normalizes via [`repro_sum`].
+pub fn gth_degroot_stationary(w: &[f64], n: usize) -> Result<Vec<f64>, GthError> {
+    let nn = n.checked_mul(n).ok_or(GthError::ShapeMismatch)?;
+    if w.len() != nn {
+        return Err(GthError::ShapeMismatch);
+    }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    validate_nonneg_slice(w)?;
+    if n == 1 {
+        return Ok(vec![1.0]);
+    }
+
+    // Select the border state with maximum incoming off-diagonal weight so its
+    // stationary mass is well separated from zero whenever the chain is stiff.
+    let mut best_col = n - 1;
+    let mut best_in = -1.0_f64;
+    let mut max_w = 0.0_f64;
+    for j in 0..n {
+        let mut acc = ReproAcc::new();
+        for i in 0..n {
+            if i != j {
+                let val = w[i * n + j];
+                if val > max_w {
+                    max_w = val;
+                }
+                acc.add(val);
+            }
+        }
+        let col_in = acc.finalize();
+        if col_in > best_in {
+            best_in = col_in;
+            best_col = j;
+        }
+    }
+    if max_w == 0.0 {
+        return Err(GthError::PivotTooSmall {
+            index: 0,
+            pivot: 0.0,
+            min_pivot: GTH_DEFAULT_MIN_PIVOT,
+        });
+    }
+
+    let mut perm: Vec<usize> = (0..n).collect();
+    perm.swap(best_col, n - 1);
+
+    let s_w = equilibrate_pow2(max_w);
+    let p = n - 1;
+    let mut low = vec![0.0_f64; n * p];
+    let mut up = vec![0.0_f64; p];
+    for j in 0..p {
+        let orig_j = perm[j];
+        for i in 0..n {
+            if i != j {
+                low[j * n + i] = w[perm[i] * n + orig_j] * s_w;
+            }
+        }
+    }
+    let orig_border = perm[p];
+    for i in 0..p {
+        up[i] = w[perm[i] * n + orig_border] * s_w;
+    }
+
+    let cfg = GthConfig::default();
+    let mut pivot = vec![0.0_f64; p];
+    let mut next = vec![0.0_f64; 1];
+    let mut work = GthWork::new();
+    gth_eliminate_front(&mut low, &mut up, 1, &mut pivot, &mut next, &cfg, &mut work)?;
+
+    let mut rhs = vec![0.0_f64; p];
+    let mut max_l21 = 0.0_f64;
+    for j in 0..p {
+        let val = low[j * n + p];
+        if val > max_l21 {
+            max_l21 = val;
+        }
+        rhs[j] = val;
+    }
+    let pi_scale = if max_l21 > 1.0e100 {
+        equilibrate_pow2(max_l21)
+    } else {
+        1.0
+    };
+    if pi_scale != 1.0 {
+        for slot in &mut rhs {
+            *slot *= pi_scale;
+        }
+    }
+
+    let mut trsm_work = TrsmWork::new();
+    trsm_dot2_colmajor_with_work(
+        TriUpLo::Lower,
+        TriDiag::Unit,
+        TriTrans::Trans,
+        TriSign::SubtractionFree,
+        &low,
+        p,
+        n,
+        None,
+        &mut rhs,
+        1,
+        p,
+        &mut trsm_work,
+    )?;
+
+    let mut unnorm = vec![0.0_f64; n];
+    for j in 0..p {
+        unnorm[perm[j]] = rhs[j];
+    }
+    unnorm[orig_border] = pi_scale;
+
+    let total = repro_sum(&unnorm);
+    if !total.is_finite() || total <= 0.0 {
+        return Err(GthError::PivotOverflow {
+            index: p,
+            pivot: total,
+        });
+    }
+    for slot in &mut unnorm {
+        *slot /= total;
+    }
+    Ok(unnorm)
+}
+
+/// Certified outward interval enclosure `[lo, hi]` for the solution set of an
+/// interval triplet M-matrix linear system `A(N, v) x = b`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GthIntervalSolution {
+    /// Guaranteed componentwise lower bounds.
+    pub lo: Vec<f64>,
+    /// Guaranteed componentwise upper bounds.
+    pub hi: Vec<f64>,
+    /// Componentwise Krawczyk contraction ratio `max_i (G w)_i / w_i` (`< 1`
+    /// proves nonsingularity of every matrix in the interval box).
+    pub contraction_ratio: f64,
+    /// `true` iff Brouwer's fixed-point containment `|r| + G w < w` succeeded
+    /// under directed outward IEEE-754 rounding.
+    pub certified: bool,
+}
+
+/// Compute a mathematically rigorous outward interval enclosure `[lo, hi]`
+/// containing `A(N, v)^{-1} b` for every triplet M-matrix `N in [n_lo, n_hi]`,
+/// `v in [v_lo, v_hi]`, and right-hand side `b in [rhs_lo, rhs_hi]` with
+/// positive scaling vector `u > 0`.
+///
+/// Uses a subtraction-free GTH midpoint preconditioner `Z ~ A_mid^{-1}`,
+/// dependency-free triplet residual evaluation
+/// `(A(N, v) x)_i = (v_i / u_i) x_i + sum_{j != i} N_{ij} ((u_j / u_i) x_i - x_j)`,
+/// and Rump's componentwise Krawczyk fixed-point verification (`|r| + G w < w`)
+/// in directed outward rounding. Works for both point inputs (certifying GTH
+/// rounding error to `O(u)`) and genuine interval uncertainty.
+#[allow(clippy::too_many_arguments)]
+pub fn gth_triplet_interval_certify(
+    n_lo: &[f64],
+    n_hi: &[f64],
+    u: &[f64],
+    v_lo: &[f64],
+    v_hi: &[f64],
+    rhs_lo: &[f64],
+    rhs_hi: &[f64],
+    n: usize,
+) -> Result<GthIntervalSolution, GthError> {
+    let nn = n.checked_mul(n).ok_or(GthError::ShapeMismatch)?;
+    if n_lo.len() != nn
+        || n_hi.len() != nn
+        || u.len() != n
+        || v_lo.len() != n
+        || v_hi.len() != n
+        || rhs_lo.len() != n
+        || rhs_hi.len() != n
+    {
+        return Err(GthError::ShapeMismatch);
+    }
+    if n == 0 {
+        return Ok(GthIntervalSolution {
+            lo: Vec::new(),
+            hi: Vec::new(),
+            contraction_ratio: 0.0,
+            certified: true,
+        });
+    }
+
+    for (i, &ui) in u.iter().enumerate() {
+        if !ui.is_finite() {
+            return Err(GthError::NonFiniteInput);
+        }
+        if ui < 0.0 {
+            return Err(GthError::NegativeInput);
+        }
+        if ui == 0.0 {
+            return Err(GthError::PivotTooSmall {
+                index: i,
+                pivot: 0.0,
+                min_pivot: 0.0,
+            });
+        }
+    }
+    for i in 0..n {
+        if !v_lo[i].is_finite()
+            || !v_hi[i].is_finite()
+            || !rhs_lo[i].is_finite()
+            || !rhs_hi[i].is_finite()
+        {
+            return Err(GthError::NonFiniteInput);
+        }
+        if v_lo[i] < 0.0 || v_hi[i] < v_lo[i] || rhs_hi[i] < rhs_lo[i] {
+            return Err(GthError::NegativeInput);
+        }
+        for j in 0..n {
+            let idx = i * n + j;
+            if !n_lo[idx].is_finite() || !n_hi[idx].is_finite() {
+                return Err(GthError::NonFiniteInput);
+            }
+            if i != j && (n_lo[idx] < 0.0 || n_hi[idx] < n_lo[idx]) {
+                return Err(GthError::NegativeInput);
+            }
+        }
+    }
+
+    let mut n_mid = vec![0.0_f64; nn];
+    let mut v_mid = vec![0.0_f64; n];
+    let mut b_mid = vec![0.0_f64; n];
+    for i in 0..n {
+        v_mid[i] = v_lo[i].midpoint(v_hi[i]);
+        b_mid[i] = rhs_lo[i].midpoint(rhs_hi[i]);
+        for j in 0..n {
+            if i != j {
+                let idx = i * n + j;
+                n_mid[idx] = n_lo[idx].midpoint(n_hi[idx]);
+            }
+        }
+    }
+
+    let factor = gth_triplet_factor(&n_mid, u, &v_mid, n, &GthConfig::default())?;
+    let mut x_mid = factor.solve(&b_mid)?;
+
+    // Build column-major approximate inverse Z ~ A_mid^{-1} (Z_{k,p} = z_cm[p*n + k]).
+    let mut z_cm = vec![0.0_f64; nn];
+    for p in 0..n {
+        z_cm[p * n + p] = 1.0;
+    }
+    factor.solve_multi_colmajor(&mut z_cm, n, n, TriTrans::NoTrans)?;
+
+    // One exact midpoint iterative refinement pass tightens point-input bounds to ~1-2 ULPs.
+    {
+        let mut res_mid = vec![0.0_f64; n];
+        for p in 0..n {
+            let mut acc = ReproAcc::new();
+            acc.add(b_mid[p]);
+            let xp_over_up = x_mid[p] / u[p];
+            acc.add_prod(-v_mid[p], xp_over_up);
+            for q in 0..n {
+                if q != p {
+                    let npq = n_mid[p * n + q];
+                    if npq != 0.0 {
+                        let diff = fma_f64(u[q], xp_over_up, -x_mid[q]);
+                        acc.add_prod(-npq, diff);
+                    }
+                }
+            }
+            res_mid[p] = acc.finalize();
+        }
+        let mut z_row = vec![0.0_f64; n];
+        let mut x_refined = vec![0.0_f64; n];
+        let mut all_finite = true;
+        for k in 0..n {
+            for p in 0..n {
+                z_row[p] = z_cm[p * n + k];
+            }
+            let cand = x_mid[k] + dot2(&z_row, &res_mid);
+            if !cand.is_finite() {
+                all_finite = false;
+                break;
+            }
+            x_refined[k] = cand;
+        }
+        if all_finite {
+            x_mid = x_refined;
+        }
+    }
+
+    // Dependency-free outward interval residual d_iv[p] enclosing (b - A(N, v) x_mid)_p.
+    let mut d_iv = vec![Interval::point(0.0); n];
+    for p in 0..n {
+        let ratio_p = Interval::point(x_mid[p]).div_scalar(u[p]);
+        let mut ax_p = Interval::new(v_lo[p], v_hi[p]) * ratio_p;
+        for q in 0..n {
+            if q != p {
+                let idx = p * n + q;
+                if n_hi[idx] != 0.0 || n_lo[idx] != 0.0 {
+                    let pot_diff = Interval::point(u[q]) * ratio_p - Interval::point(x_mid[q]);
+                    ax_p = ax_p + Interval::new(n_lo[idx], n_hi[idx]) * pot_diff;
+                }
+            }
+        }
+        d_iv[p] = Interval::new(rhs_lo[p], rhs_hi[p]) - ax_p;
+    }
+
+    // Preconditioned residual r_iv[k] enclosing (Z (b - A(N, v) x_mid))_k.
+    let mut r_iv = vec![Interval::point(0.0); n];
+    let mut r_abs = vec![0.0_f64; n];
+    for k in 0..n {
+        let mut acc = Interval::point(0.0);
+        for p in 0..n {
+            let z_kp = z_cm[p * n + k];
+            if z_kp != 0.0 {
+                acc = acc + Interval::point(z_kp) * d_iv[p];
+            }
+        }
+        if !acc.is_finite() {
+            return Ok(GthIntervalSolution {
+                lo: vec![f64::NEG_INFINITY; n],
+                hi: vec![f64::INFINITY; n],
+                contraction_ratio: f64::INFINITY,
+                certified: false,
+            });
+        }
+        r_iv[k] = acc;
+        r_abs[k] = acc.lo.abs().max(acc.hi.abs());
+    }
+
+    // Outward entrywise upper bound G_{k,j} >= sup_{N, v} |(I - Z A(N, v))_{k,j}|.
+    let mut g_mat = vec![0.0_f64; nn];
+    for j in 0..n {
+        let mut num_mid = Interval::point(v_mid[j]);
+        let mut dnum = sub_up(v_hi[j], v_mid[j]).max(sub_up(v_mid[j], v_lo[j]));
+        for q in 0..n {
+            if q != j {
+                let idx = j * n + q;
+                num_mid = num_mid + Interval::point(n_mid[idx]) * Interval::point(u[q]);
+                let dn = sub_up(n_hi[idx], n_mid[idx]).max(sub_up(n_mid[idx], n_lo[idx]));
+                if dn != 0.0 {
+                    dnum = add_up(dnum, mul_up(dn, u[q]));
+                }
+            }
+        }
+        let d_mid_j = num_mid.div_scalar(u[j]);
+        let dd_j = div_up(dnum, u[j]);
+
+        for k in 0..n {
+            let z_kj = z_cm[j * n + k];
+            let mut za_iv = Interval::point(z_kj) * d_mid_j;
+            let mut pert = mul_up(z_kj.abs(), dd_j);
+            for p in 0..n {
+                if p != j {
+                    let z_kp = z_cm[p * n + k];
+                    let idx = p * n + j;
+                    if z_kp != 0.0 {
+                        za_iv = za_iv - Interval::point(z_kp) * Interval::point(n_mid[idx]);
+                        let dn = sub_up(n_hi[idx], n_mid[idx]).max(sub_up(n_mid[idx], n_lo[idx]));
+                        if dn != 0.0 {
+                            pert = add_up(pert, mul_up(z_kp.abs(), dn));
+                        }
+                    }
+                }
+            }
+            let eye = if k == j {
+                Interval::point(1.0)
+            } else {
+                Interval::point(0.0)
+            };
+            let rem = eye - za_iv;
+            let r_mid_kj = rem.lo.abs().max(rem.hi.abs());
+            let g_kj = add_up(r_mid_kj, pert);
+            if !g_kj.is_finite() {
+                return Ok(GthIntervalSolution {
+                    lo: vec![f64::NEG_INFINITY; n],
+                    hi: vec![f64::INFINITY; n],
+                    contraction_ratio: f64::INFINITY,
+                    certified: false,
+                });
+            }
+            g_mat[k * n + j] = g_kj;
+        }
+    }
+
+    let matvec_up = |vec_in: &[f64], vec_out: &mut [f64]| {
+        for k in 0..n {
+            let mut s = 0.0_f64;
+            let row = &g_mat[k * n..(k + 1) * n];
+            for j in 0..n {
+                let g_kj = row[j];
+                if g_kj != 0.0 && vec_in[j] != 0.0 {
+                    s = add_up(s, mul_up(g_kj, vec_in[j]));
+                }
+            }
+            vec_out[k] = s;
+        }
+    };
+
+    // Componentwise Krawczyk fixed-point verification with epsilon-inflation:
+    // if r_abs + G w_cand < w_cand strictly componentwise with w_cand > 0, then
+    // rho(G) < 1, every A(N, v) in the box is nonsingular, and every exact
+    // solution satisfies x - x_mid in [-w_new, w_new].
+    let eta_floor = f64::MIN_POSITIVE * 4096.0;
+    let mut w = r_abs.clone();
+    let mut gw = vec![0.0_f64; n];
+    let mut w_cand = vec![0.0_f64; n];
+    let mut w_new = vec![0.0_f64; n];
+    let mut certified = false;
+    let mut contraction_ratio = f64::INFINITY;
+
+    for _iter in 0..48 {
+        // Evolve w toward (I - G)^{-1} (r_abs + tiny positive eps) so even
+        // components with r_abs[k] == 0 obtain strict margin w_cand - w_new > 0.
+        for k in 0..n {
+            let eps_k = add_up(mul_up(w[k].max(r_abs[k]), 1.0e-2), eta_floor);
+            w_cand[k] = add_up(w[k], eps_k);
+        }
+        matvec_up(&w_cand, &mut gw);
+        let mut all_strict = true;
+        let mut any_nonfinite = false;
+        let mut max_ratio = 0.0_f64;
+        for k in 0..n {
+            let wn = add_up(r_abs[k], gw[k]);
+            w_new[k] = wn;
+            if !wn.is_finite() || !w_cand[k].is_finite() {
+                any_nonfinite = true;
+                break;
+            }
+            if !(wn < w_cand[k]) {
+                all_strict = false;
+            }
+            if w_cand[k] > 0.0 {
+                let ratio = div_up(gw[k], w_cand[k]);
+                if ratio > max_ratio {
+                    max_ratio = ratio;
+                }
+            }
+        }
+        if any_nonfinite {
+            break;
+        }
+        if all_strict {
+            certified = true;
+            contraction_ratio = max_ratio;
+            break;
+        }
+        for k in 0..n {
+            let eps_k = add_up(mul_up(w_new[k].max(r_abs[k]), 1.0e-3), eta_floor);
+            w[k] = add_up(w_new[k], eps_k);
+        }
+    }
+
+    if !certified {
+        let mut g_inf = 0.0_f64;
+        for k in 0..n {
+            let mut row_s = 0.0_f64;
+            for j in 0..n {
+                row_s = add_up(row_s, g_mat[k * n + j]);
+            }
+            if row_s > g_inf {
+                g_inf = row_s;
+            }
+        }
+        return Ok(GthIntervalSolution {
+            lo: vec![f64::NEG_INFINITY; n],
+            hi: vec![f64::INFINITY; n],
+            contraction_ratio: g_inf,
+            certified: false,
+        });
+    }
+
+    // Two valid Krawczyk tightening sweeps inside the certified box [-w_new, w_new].
+    let mut w_tight = w_new;
+    for _ in 0..2 {
+        matvec_up(&w_tight, &mut gw);
+        for k in 0..n {
+            w_tight[k] = add_up(r_abs[k], gw[k]);
+        }
+    }
+    matvec_up(&w_tight, &mut gw);
+
+    let nonneg_rhs = rhs_lo.iter().all(|&v| v >= 0.0);
+    let mut lo = vec![0.0_f64; n];
+    let mut hi = vec![0.0_f64; n];
+    for k in 0..n {
+        let y_lo = sub_down(r_iv[k].lo, gw[k]);
+        let y_hi = add_up(r_iv[k].hi, gw[k]);
+        let mut x_lo = add_down(x_mid[k], y_lo);
+        let x_hi = add_up(x_mid[k], y_hi);
+        if nonneg_rhs && x_lo < 0.0 {
+            x_lo = 0.0;
+        }
+        lo[k] = x_lo;
+        hi[k] = x_hi;
+    }
+
+    Ok(GthIntervalSolution {
+        lo,
+        hi,
+        contraction_ratio,
+        certified: true,
+    })
+}
+
+/// High-relative-accuracy (HRA) effective resistance `R_eff(s, t)` on a
+/// symmetric undirected graph with nonnegative edge conductances
+/// `conductances[i * n + j] = C_{ij} >= 0` (row-major `n x n`, diagonal ignored).
+///
+/// Grounds node `t`, restricts to the connected component `K` containing `t`
+/// (returning `+inf` if `s` and `t` are disconnected and `0.0` if `s == t`),
+/// orders `s` last in `K \ {t}`, and performs subtraction-free symmetric
+/// conductance GTH Kron reduction via [`gth_sym_eliminate_front`]. The final
+/// pivot equals the exact effective conductance `C_eff(s, t)`, yielding
+/// `R_eff(s, t) = 1 / C_eff(s, t)` with zero subtractions across arbitrary
+/// conductance stiffness.
+pub fn graph_laplacian_effective_resistance(
+    conductances: &[f64],
+    n: usize,
+    s: usize,
+    t: usize,
+) -> Result<f64, GthError> {
+    let nn = n.checked_mul(n).ok_or(GthError::ShapeMismatch)?;
+    if conductances.len() != nn || s >= n || t >= n {
+        return Err(GthError::ShapeMismatch);
+    }
+    for i in 0..n {
+        for j in 0..n {
+            let cij = conductances[i * n + j];
+            if !cij.is_finite() {
+                return Err(GthError::NonFiniteInput);
+            }
+            if i != j {
+                if cij < 0.0 {
+                    return Err(GthError::NegativeInput);
+                }
+                if j > i {
+                    let cji = conductances[j * n + i];
+                    if !cji.is_finite() {
+                        return Err(GthError::NonFiniteInput);
+                    }
+                    if cji < 0.0 {
+                        return Err(GthError::NegativeInput);
+                    }
+                    let scale = cij.max(cji);
+                    if (cij - cji).abs() > 16.0 * f64::EPSILON * scale {
+                        return Err(GthError::ShapeMismatch);
+                    }
+                }
+            }
+        }
+    }
+    if s == t {
+        return Ok(0.0);
+    }
+
+    let c_sym =
+        |i: usize, j: usize| -> f64 { 0.5 * (conductances[i * n + j] + conductances[j * n + i]) };
+
+    // BFS from `t` over strictly positive conductances to isolate its component.
+    let mut visited = vec![false; n];
+    let mut queue = Vec::with_capacity(n);
+    visited[t] = true;
+    queue.push(t);
+    let mut head = 0usize;
+    while head < queue.len() {
+        let u_node = queue[head];
+        head += 1;
+        for v_node in 0..n {
+            if !visited[v_node] && v_node != u_node && c_sym(u_node, v_node) > 0.0 {
+                visited[v_node] = true;
+                queue.push(v_node);
+            }
+        }
+    }
+    if !visited[s] {
+        return Ok(f64::INFINITY);
+    }
+
+    // Place all interior nodes in K \ {s, t} first and `s` last (index p - 1).
+    let mut nodes = Vec::with_capacity(queue.len() - 1);
+    for &u_node in &queue {
+        if u_node != t && u_node != s {
+            nodes.push(u_node);
+        }
+    }
+    nodes.push(s);
+    let p = nodes.len();
+
+    let mut max_c = 0.0_f64;
+    for i in 0..p {
+        let ct = c_sym(nodes[i], t);
+        if ct > max_c {
+            max_c = ct;
+        }
+        for j in (i + 1)..p {
+            let cij = c_sym(nodes[i], nodes[j]);
+            if cij > max_c {
+                max_c = cij;
+            }
+        }
+    }
+    if max_c == 0.0 {
+        return Ok(f64::INFINITY);
+    }
+
+    let ec = frexp_exp(max_c);
+    let shift_c = if (-350..=350).contains(&ec) { 0 } else { -ec };
+
+    let mut low = vec![0.0_f64; p * p];
+    let mut up = vec![0.0_f64; p];
+    for j in 0..p {
+        let nj = nodes[j];
+        up[j] = ldexp_f64(c_sym(nj, t), shift_c);
+        for i in (j + 1)..p {
+            low[j * p + i] = ldexp_f64(c_sym(nodes[i], nj), shift_c);
+        }
+    }
+
+    let cfg = GthConfig::default();
+    let mut pivot = vec![0.0_f64; p];
+    let mut work = GthWork::new();
+    gth_sym_eliminate_front(
+        &mut low,
+        &mut up,
+        1,
+        &mut pivot,
+        &mut [],
+        &mut [],
+        &cfg,
+        &mut work,
+    )?;
+
+    Ok(ldexp_f64(1.0 / pivot[p - 1], shift_c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4398,5 +5390,270 @@ mod tests {
             assert!(ns > 0 && sy > 0);
             assert!(sy <= ns, "p={p} c={c}: sym={sy} > nonsym={ns}");
         }
+    }
+
+    #[test]
+    fn triplet_solve_and_transpose_preserve_hra_across_decades_and_blocking() {
+        for n in [4usize, 40usize] {
+            let mut n_mat = vec![0.0_f64; n * n];
+            let mut u = vec![0.0_f64; n];
+            let mut v = vec![0.0_f64; n];
+            let mut seed = 0x51a7_9c33_1024_0001u64 ^ (n as u64);
+            for i in 0..n {
+                // Multi-decade u_i spanning 2^-16 .. 2^+16.
+                let e = ((i as i32) % 9 - 4) * 4;
+                u[i] = ldexp_f64(1.0 + (i as f64) * 0.03125, e);
+                v[i] = if i % 5 == 0 {
+                    next_rate(&mut seed, 12.0).max(1.0e-12)
+                } else {
+                    0.0
+                };
+                for j in 0..n {
+                    if i != j {
+                        let r = next_rate(&mut seed, 12.0);
+                        n_mat[i * n + j] = if j == (i + 1) % n { r.max(1.0e-12) } else { r };
+                    }
+                }
+            }
+            // Exact identity: A u = v => A^{-1} v == u.
+            let x = gth_triplet_solve(&n_mat, &u, &v, &v, n).unwrap();
+            for i in 0..n {
+                let rel = (x[i] - u[i]).abs() / u[i];
+                assert!(
+                    rel < 1.0e-13,
+                    "n={n} i={i}: got {} want {} rel={rel:e}",
+                    x[i],
+                    u[i]
+                );
+            }
+
+            // Transpose check: build A^T y_true = b_t and verify solve_transpose recovers y_true.
+            let mut y_true = vec![0.0_f64; n];
+            for (i, slot) in y_true.iter_mut().enumerate() {
+                *slot = 1.0 + 0.125 * (i as f64);
+            }
+            let mut d_diag = vec![0.0_f64; n];
+            for i in 0..n {
+                let mut s = v[i];
+                for j in 0..n {
+                    if i != j {
+                        s += n_mat[i * n + j] * u[j];
+                    }
+                }
+                d_diag[i] = s / u[i];
+            }
+            let mut b_t = vec![0.0_f64; n];
+            for j in 0..n {
+                let mut acc = ReproAcc::new();
+                acc.add_prod(d_diag[j], y_true[j]);
+                for i in 0..n {
+                    if i != j {
+                        acc.add_prod(-n_mat[i * n + j], y_true[i]);
+                    }
+                }
+                b_t[j] = acc.finalize();
+            }
+            let y = gth_triplet_solve_transpose(&n_mat, &u, &v, &b_t, n).unwrap();
+            for i in 0..n {
+                let rel = (y[i] - y_true[i]).abs() / y_true[i];
+                assert!(rel < 1.0e-11, "trans n={n} i={i}: rel={rel:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn friedkin_johnsen_and_degroot_stationary_match_analytic_stiff_cases() {
+        // Friedkin-Johnsen with self-loops, extreme 1e-14 anchor stiffness, and constant s0.
+        let w = [
+            0.2, 0.8, 0.0, //
+            0.1, 0.3, 0.6, //
+            0.5, 0.5, 0.0,
+        ];
+        let anchor = [1.0e-14, 1.0e-14, 1.0e-14];
+        let s_const = [42.25, 42.25, 42.25];
+        let x_const = gth_friedkin_johnsen_solve(&w, &anchor, &s_const, 3).unwrap();
+        for &xi in &x_const {
+            assert!((xi - 42.25).abs() <= 1.0e-12, "xi={xi}");
+        }
+
+        // Exact 2-node analytical FJ: W = [[0, 1], [1, 0]], anchor = [a0, a1], s0 = [1, -1].
+        let w2 = [0.0, 1.0, 1.0, 0.0];
+        let a2 = [0.25, 0.5];
+        let s2 = [1.0, -1.0];
+        let x2 = gth_friedkin_johnsen_solve(&w2, &a2, &s2, 2).unwrap();
+        // x0 = 0.25 + 0.75 x1, x1 = -0.5 + 0.5 x0 => 0.625 x0 = -0.125 => x0 = -0.2, x1 = -0.6.
+        assert!((x2[0] - (-0.2)).abs() < 1.0e-15, "x0={}", x2[0]);
+        assert!((x2[1] - (-0.6)).abs() < 1.0e-15, "x1={}", x2[1]);
+
+        // DeGroot exact 3-state chain: pi = [12/53, 20/53, 21/53].
+        let w3 = [0.0, 0.5, 0.5, 0.25, 0.0, 0.75, 1.0 / 3.0, 2.0 / 3.0, 0.0];
+        let pi3 = gth_degroot_stationary(&w3, 3).unwrap();
+        let want3 = [12.0 / 53.0, 20.0 / 53.0, 21.0 / 53.0];
+        for i in 0..3 {
+            assert!(
+                (pi3[i] - want3[i]).abs() < 1.0e-15,
+                "i={i} got={} want={}",
+                pi3[i],
+                want3[i]
+            );
+        }
+
+        // Stiff 5-state birth-death chain with 1e-4 step ratio (16 decades across chain).
+        let n = 5;
+        let mut bd = vec![0.0_f64; n * n];
+        let ratio = 1.0e-4_f64;
+        for i in 0..n {
+            if i + 1 < n {
+                bd[i * n + (i + 1)] = ratio;
+            }
+            if i > 0 {
+                bd[i * n + (i - 1)] = 1.0;
+            }
+        }
+        let pi_bd = gth_degroot_stationary(&bd, n).unwrap();
+        for i in 1..n {
+            let got_ratio = pi_bd[i] / pi_bd[i - 1];
+            let rel = (got_ratio - ratio).abs() / ratio;
+            assert!(rel < 1.0e-14, "i={i} ratio={got_ratio:e} rel={rel:e}");
+        }
+    }
+
+    #[test]
+    fn triplet_interval_certify_encloses_point_and_interval_realizations() {
+        // Point input: certifies exact solution u to ~1e-14 relative width.
+        let n_mat = [
+            0.0, 0.4, 0.1, //
+            0.2, 0.0, 0.5, //
+            0.3, 0.2, 0.0,
+        ];
+        let u = [1.0, 2.0, 0.5];
+        let v = [0.25, 0.1, 0.75];
+        let sol_pt = gth_triplet_interval_certify(&n_mat, &n_mat, &u, &v, &v, &v, &v, 3).unwrap();
+        assert!(sol_pt.certified && sol_pt.contraction_ratio < 1.0e-10);
+        for i in 0..3 {
+            assert!(
+                sol_pt.lo[i] <= u[i] && u[i] <= sol_pt.hi[i],
+                "i={i}: u={} not in [{}, {}]",
+                u[i],
+                sol_pt.lo[i],
+                sol_pt.hi[i]
+            );
+            assert!((sol_pt.hi[i] - sol_pt.lo[i]) / u[i] < 1.0e-13);
+        }
+
+        // Genuine interval uncertainty: verify 64 corner/random realizations lie inside [lo, hi].
+        let n_lo: Vec<f64> = n_mat.iter().map(|&x| x * 0.99).collect();
+        let n_hi: Vec<f64> = n_mat.iter().map(|&x| x * 1.01).collect();
+        let v_lo: Vec<f64> = v.iter().map(|&x| x * 0.98).collect();
+        let v_hi: Vec<f64> = v.iter().map(|&x| x * 1.02).collect();
+        let b_lo = [0.9, -0.5, 0.4];
+        let b_hi = [1.1, 0.5, 0.6];
+        let sol_iv =
+            gth_triplet_interval_certify(&n_lo, &n_hi, &u, &v_lo, &v_hi, &b_lo, &b_hi, 3).unwrap();
+        assert!(sol_iv.certified && sol_iv.contraction_ratio < 1.0);
+
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for sample in 0..64 {
+            let mut pick = |lo: f64, hi: f64| -> f64 {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let t = if sample < 16 {
+                    if (seed >> 63) == 0 { 0.0 } else { 1.0 }
+                } else {
+                    ((seed >> 32) as f64) / ((1u64 << 32) as f64)
+                };
+                lo + t * (hi - lo)
+            };
+            let ns: Vec<f64> = n_lo.iter().zip(&n_hi).map(|(&a, &b)| pick(a, b)).collect();
+            let vs: Vec<f64> = v_lo.iter().zip(&v_hi).map(|(&a, &b)| pick(a, b)).collect();
+            let bs: Vec<f64> = b_lo.iter().zip(&b_hi).map(|(&a, &b)| pick(a, b)).collect();
+            let xs = gth_triplet_solve(&ns, &u, &vs, &bs, 3).unwrap();
+            for i in 0..3 {
+                assert!(
+                    sol_iv.lo[i] <= xs[i] && xs[i] <= sol_iv.hi[i],
+                    "sample={sample} i={i}: xs={} outside [{}, {}]",
+                    xs[i],
+                    sol_iv.lo[i],
+                    sol_iv.hi[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn graph_laplacian_effective_resistance_hra_series_bridge_complete_and_disconnected() {
+        // 3-node series circuit with 20-decade conductance stiffness: R = 1/c01 + 1/c12.
+        let c01 = 1.0e-10;
+        let c12 = 1.0e+10;
+        let series = [
+            0.0, c01, 0.0, //
+            c01, 0.0, c12, //
+            0.0, c12, 0.0,
+        ];
+        let r_ser = graph_laplacian_effective_resistance(&series, 3, 0, 2).unwrap();
+        let want_ser = 1.0 / c01 + 1.0 / c12;
+        assert!(((r_ser - want_ser) / want_ser).abs() < 1.0e-15);
+
+        // Extreme sub-scale series circuit: c01 = c12 = 2^-700 => R = 2^701.
+        let tiny = ldexp_f64(1.0, -700);
+        let series_tiny = [
+            0.0, tiny, 0.0, //
+            tiny, 0.0, tiny, //
+            0.0, tiny, 0.0,
+        ];
+        let r_tiny = graph_laplacian_effective_resistance(&series_tiny, 3, 0, 2).unwrap();
+        let want_tiny = ldexp_f64(1.0, 701);
+        assert!(((r_tiny - want_tiny) / want_tiny).abs() < 1.0e-15);
+
+        // Unbalanced Wheatstone bridge (nodes 0=s, 1=top, 2=bot, 3=t):
+        // g01=1, g02=2, g13=3, g23=4, bridge g12=5.
+        // Exact R_eff = (g01+g02+g13+g23 ...): analytic Kron gives C_eff = 205/91 => R = 91/205?
+        // Verify directly by delta-Y:
+        // Left delta (0,1,2) with g01=1, g02=2, g12=5 => R01=1, R02=1/2, R12=1/5.
+        // Let's check with exact balanced bridge (g01=2, g02=4, g13=3, g23=6, g12=100):
+        // no current flows in g12 => R_eff = 1 / (1/(1/2 + 1/3) + 1/(1/4 + 1/6)) = 1 / (6/5 + 12/5) = 5/18.
+        let bridge = [
+            0.0, 2.0, 4.0, 0.0, //
+            2.0, 0.0, 100.0, 3.0, //
+            4.0, 100.0, 0.0, 6.0, //
+            0.0, 3.0, 6.0, 0.0,
+        ];
+        let r_br = graph_laplacian_effective_resistance(&bridge, 4, 0, 3).unwrap();
+        assert!((r_br - 5.0 / 18.0).abs() < 1.0e-15, "r_br={r_br}");
+
+        // Complete graph K_n with edge conductance c = 3.0: R_eff(s, t) = 2 / (n * c).
+        for n in [10usize, 40usize] {
+            let mut kn = vec![3.0_f64; n * n];
+            for i in 0..n {
+                kn[i * n + i] = 0.0;
+            }
+            let r_kn = graph_laplacian_effective_resistance(&kn, n, 0, n - 1).unwrap();
+            let want_kn = 2.0 / (3.0 * n as f64);
+            assert!(
+                ((r_kn - want_kn) / want_kn).abs() < 1.0e-13,
+                "n={n} r={r_kn}"
+            );
+        }
+
+        // Disconnected graph returns +inf; identical endpoints return 0.0.
+        let disc = [
+            0.0, 1.0, 0.0, 0.0, //
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 0.0, 0.0, 2.0, //
+            0.0, 0.0, 2.0, 0.0,
+        ];
+        assert!(
+            graph_laplacian_effective_resistance(&disc, 4, 0, 3)
+                .unwrap()
+                .is_infinite()
+        );
+        assert_eq!(
+            graph_laplacian_effective_resistance(&disc, 4, 2, 2).unwrap(),
+            0.0
+        );
+        assert!(
+            (graph_laplacian_effective_resistance(&disc, 4, 2, 3).unwrap() - 0.5).abs() < 1e-15
+        );
     }
 }

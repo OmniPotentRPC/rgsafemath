@@ -5018,6 +5018,281 @@ pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
     rank
 }
 
+/// Result of certified Vardi--Zhang modified Weiszfeld geometric median iteration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeiszfeldResult {
+    /// Certified geometric median coordinates (`len == d`).
+    pub median: Vec<f64>,
+    /// Rank-invariant weighted objective `sum_i w_i ||median - p_i||_2`.
+    pub objective: f64,
+    /// Certified KKT subdifferential residual `max(0, ||R(median)||_2 - w_zero)`.
+    /// Zero at an exact global minimum (including when coincident with a data point).
+    pub subgrad_norm: f64,
+    /// Euclidean norm of the final iterate displacement `||x_k - x_{k-1}||_2`.
+    pub step_norm: f64,
+    /// Number of Weiszfeld iterations executed.
+    pub iters: usize,
+    /// `true` iff the step or KKT subgradient tolerance was satisfied.
+    pub converged: bool,
+}
+
+/// Certified, rank-invariant Vardi--Zhang (2000) modified Weiszfeld geometric
+/// median minimizing `sum_i w_i ||x - p_i||_2` over `n` points in `R^d`.
+///
+/// `points` is row-major `n x d`. Pass an empty `weights` slice for uniform unit
+/// weights (`w_i = 1.0`), or `n` nonnegative weights with positive total weight.
+/// Every distance uses overflow/underflow-safe [`blue_norm2`], every numerator
+/// and denominator uses [`ReproAcc`] (bit-for-bit permutation/rank invariant),
+/// large coordinate offsets are cancelled before weighting via gradient-step
+/// updates, and data-point coincidences use the exact Vardi--Zhang (PNAS 2000)
+/// blending factor `gamma = min(1, w_zero / ||R(x)||_2)`.
+///
+/// Returns `None` on invalid dimensions, non-finite inputs, negative weights,
+/// zero total weight, or negative/non-finite `tol`.
+pub fn weiszfeld_geometric_median_certified(
+    points: &[f64],
+    weights: &[f64],
+    n: usize,
+    d: usize,
+    max_iters: usize,
+    tol: f64,
+) -> Option<WeiszfeldResult> {
+    let nd = n.checked_mul(d)?;
+    if n == 0 || d == 0 || points.len() != nd {
+        return None;
+    }
+    if !weights.is_empty() && weights.len() != n {
+        return None;
+    }
+    if !tol.is_finite() || tol < 0.0 {
+        return None;
+    }
+    for &p in points {
+        if !p.is_finite() {
+            return None;
+        }
+    }
+
+    let uniform = weights.is_empty();
+    let mut w_total_acc = ReproAcc::new();
+    let mut positive_count = 0usize;
+    let mut single_idx = 0usize;
+    let mut max_w = 0.0_f64;
+    if uniform {
+        positive_count = n;
+        w_total_acc.add(n as f64);
+        max_w = 1.0;
+    } else {
+        for (i, &wi) in weights.iter().enumerate() {
+            if !wi.is_finite() || wi < 0.0 {
+                return None;
+            }
+            if wi > 0.0 {
+                positive_count += 1;
+                single_idx = i;
+                if wi > max_w {
+                    max_w = wi;
+                }
+                w_total_acc.add(wi);
+            }
+        }
+    }
+    let w_total = w_total_acc.finalize();
+    if positive_count == 0 || !w_total.is_finite() || w_total <= 0.0 {
+        return None;
+    }
+    if positive_count == 1 {
+        let median = points[single_idx * d..(single_idx + 1) * d].to_vec();
+        return Some(WeiszfeldResult {
+            median,
+            objective: 0.0,
+            subgrad_norm: 0.0,
+            step_norm: 0.0,
+            iters: 0,
+            converged: true,
+        });
+    }
+
+    // Power-of-two coordinate equilibration prevents intermediate overflow/underflow
+    // across extreme scales (`1e305` or `1e-305`) without rounding any mantissa bit.
+    let mut max_coord = 0.0_f64;
+    for i in 0..n {
+        let wi = if uniform { 1.0 } else { weights[i] };
+        if wi > 0.0 {
+            for &val in &points[i * d..(i + 1) * d] {
+                let av = val.abs();
+                if av > max_coord {
+                    max_coord = av;
+                }
+            }
+        }
+    }
+    let shift_p = if max_coord == 0.0 {
+        0
+    } else {
+        let ep = frexp_exp(max_coord);
+        if (-300..=300).contains(&ep) { 0 } else { -ep }
+    };
+    let shift_w = if max_w == 0.0 {
+        0
+    } else {
+        let ew = frexp_exp(max_w);
+        if (-300..=300).contains(&ew) { 0 } else { -ew }
+    };
+
+    let mut pts_s = vec![0.0_f64; nd];
+    for (dst, &src) in pts_s.iter_mut().zip(points) {
+        *dst = ldexp_f64(src, shift_p);
+    }
+    let mut w_s = vec![0.0_f64; n];
+    let mut w_s_total_acc = ReproAcc::new();
+    for (i, slot) in w_s.iter_mut().enumerate() {
+        let wi = if uniform { 1.0 } else { weights[i] };
+        let ws = ldexp_f64(wi, shift_w);
+        *slot = ws;
+        if ws > 0.0 {
+            w_s_total_acc.add(ws);
+        }
+    }
+    let w_s_total = w_s_total_acc.finalize();
+
+    // Rank-invariant weighted centroid initialization.
+    let mut x = vec![0.0_f64; d];
+    for j in 0..d {
+        let mut acc = ReproAcc::new();
+        for i in 0..n {
+            if w_s[i] > 0.0 {
+                acc.add_prod(w_s[i], pts_s[i * d + j]);
+            }
+        }
+        x[j] = acc.finalize() / w_s_total;
+    }
+
+    let mut diff = vec![0.0_f64; d];
+    let mut grad = vec![0.0_f64; d];
+    let mut step = vec![0.0_f64; d];
+    let mut r_accs = vec![ReproAcc::new(); d];
+    let mut iters = 0usize;
+    let mut converged = false;
+    let mut last_step_s = 0.0_f64;
+
+    for iter in 0..max_iters {
+        let mut w_zero_acc = ReproAcc::new();
+        let mut denom_acc = ReproAcc::new();
+        for acc in &mut r_accs {
+            *acc = ReproAcc::new();
+        }
+        for i in 0..n {
+            let wi = w_s[i];
+            if wi == 0.0 {
+                continue;
+            }
+            let row = &pts_s[i * d..(i + 1) * d];
+            for j in 0..d {
+                diff[j] = x[j] - row[j];
+            }
+            let dist = blue_norm2(&diff);
+            if dist == 0.0 {
+                w_zero_acc.add(wi);
+            } else {
+                let inv_d = wi / dist;
+                denom_acc.add(inv_d);
+                for j in 0..d {
+                    r_accs[j].add_prod(inv_d, diff[j]);
+                }
+            }
+        }
+        let w_zero = w_zero_acc.finalize();
+        let denom = denom_acc.finalize();
+        for j in 0..d {
+            grad[j] = r_accs[j].finalize();
+        }
+        let r_norm = blue_norm2(&grad);
+        let subgrad_s = (r_norm - w_zero).max(0.0);
+
+        if (w_zero > 0.0 && r_norm <= w_zero) || denom == 0.0 || subgrad_s <= tol * w_s_total {
+            converged = true;
+            last_step_s = 0.0;
+            iters = iter;
+            break;
+        }
+
+        // Vardi--Zhang (2000) singularity-free step:
+        // x_{k+1} = (1 - gamma) T(x_k) + gamma x_k = x_k - (1 - gamma) R(x_k) / denom.
+        let gamma = if w_zero > 0.0 && r_norm > 0.0 {
+            (w_zero / r_norm).min(1.0)
+        } else {
+            0.0
+        };
+        let coeff = (1.0 - gamma) / denom;
+        for j in 0..d {
+            let dj = -coeff * grad[j];
+            step[j] = dj;
+            x[j] += dj;
+        }
+        last_step_s = blue_norm2(&step);
+        let x_norm = blue_norm2(&x);
+        iters = iter + 1;
+        if last_step_s <= tol * (1.0 + x_norm) {
+            converged = true;
+            break;
+        }
+    }
+
+    // Final certified objective and KKT subgradient evaluation at returned iterate.
+    let mut obj_acc = ReproAcc::new();
+    let mut w_zero_acc = ReproAcc::new();
+    for acc in &mut r_accs {
+        *acc = ReproAcc::new();
+    }
+    for i in 0..n {
+        let wi = w_s[i];
+        if wi == 0.0 {
+            continue;
+        }
+        let row = &pts_s[i * d..(i + 1) * d];
+        for j in 0..d {
+            diff[j] = x[j] - row[j];
+        }
+        let dist = blue_norm2(&diff);
+        if dist == 0.0 {
+            w_zero_acc.add(wi);
+        } else {
+            obj_acc.add_prod(wi, dist);
+            let inv_d = wi / dist;
+            for j in 0..d {
+                r_accs[j].add_prod(inv_d, diff[j]);
+            }
+        }
+    }
+    for j in 0..d {
+        grad[j] = r_accs[j].finalize();
+    }
+    let w_zero_fin = w_zero_acc.finalize();
+    let r_norm_fin = blue_norm2(&grad);
+    let subgrad_s = (r_norm_fin - w_zero_fin).max(0.0);
+    if subgrad_s <= tol * w_s_total {
+        converged = true;
+    }
+
+    let mut median = vec![0.0_f64; d];
+    for j in 0..d {
+        median[j] = ldexp_f64(x[j], -shift_p);
+    }
+    let objective = ldexp_f64(obj_acc.finalize(), -(shift_p + shift_w));
+    let subgrad_norm = ldexp_f64(subgrad_s, -shift_w);
+    let step_norm = ldexp_f64(last_step_s, -shift_p);
+
+    Some(WeiszfeldResult {
+        median,
+        objective,
+        subgrad_norm,
+        step_norm,
+        iters,
+        converged,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6407,5 +6682,93 @@ mod tests {
         );
         assert!(lp_norm_certified(&a, 0.0).is_nan());
         assert!(lp_distance_certified(&a, &b, -1.0).is_nan());
+    }
+
+    #[test]
+    fn weiszfeld_geometric_median_vardi_zhang_rank_invariant_and_scale_safe() {
+        // 1. Symmetric cross with center point: exact optimum at data point (0, 0).
+        let cross = [
+            -1.0, 0.0, //
+            1.0, 0.0, //
+            0.0, -1.0, //
+            0.0, 1.0, //
+            0.0, 0.0,
+        ];
+        let res = weiszfeld_geometric_median_certified(&cross, &[], 5, 2, 200, 1.0e-13).unwrap();
+        assert!(res.converged);
+        assert!(res.median[0].abs() < 1.0e-14 && res.median[1].abs() < 1.0e-14);
+        assert_eq!(res.subgrad_norm, 0.0);
+        assert!((res.objective - 4.0).abs() < 1.0e-14);
+
+        // 2. Coincidence at NON-optimal data point: centroid hits (0, 0) where weight 0.2 < ||R||.
+        // Points: (-2, 0) w=1, (1, 1) w=1, (1, -1) w=1, (0, 0) w=0.2 => centroid = (0, 0),
+        // R(0, 0) = (1 - 2/sqrt(2), 0) = (1 - sqrt(2), 0), |R| = 0.4142 > 0.2 so median shifts right!
+        let pts_sing = [
+            -2.0, 0.0, //
+            1.0, 1.0, //
+            1.0, -1.0, //
+            0.0, 0.0,
+        ];
+        let w_sing = [1.0, 1.0, 1.0, 0.2];
+        let res_s =
+            weiszfeld_geometric_median_certified(&pts_sing, &w_sing, 4, 2, 500, 1.0e-13).unwrap();
+        assert!(res_s.converged);
+        assert!(res_s.median[0] > 0.05 && res_s.median[1].abs() < 1.0e-13);
+        assert!(res_s.subgrad_norm < 1.0e-11);
+
+        // 3. Exact bit-for-bit permutation (rank) invariance.
+        let pts_perm = [
+            0.0, 0.0, //
+            1.0, -1.0, //
+            -2.0, 0.0, //
+            1.0, 1.0,
+        ];
+        let w_perm = [0.2, 1.0, 1.0, 1.0];
+        let res_p =
+            weiszfeld_geometric_median_certified(&pts_perm, &w_perm, 4, 2, 500, 1.0e-13).unwrap();
+        assert_eq!(res_s.median[0].to_bits(), res_p.median[0].to_bits());
+        assert_eq!(res_s.median[1].to_bits(), res_p.median[1].to_bits());
+        assert_eq!(res_s.objective.to_bits(), res_p.objective.to_bits());
+
+        // 4. Extreme scale (1e300) and large offset (1e9 + delta) without overflow/cancellation.
+        let huge = [
+            -1.0e300, 0.0, //
+            1.0e300, 0.0, //
+            0.0, -1.0e300, //
+            0.0, 1.0e300,
+        ];
+        let res_h = weiszfeld_geometric_median_certified(&huge, &[], 4, 2, 200, 1.0e-12).unwrap();
+        assert!(res_h.converged && res_h.objective.is_finite());
+        assert!(((res_h.objective - 4.0e300) / 4.0e300).abs() < 1.0e-14);
+
+        let off = 1.0e9;
+        let shifted = [
+            off - 1.0,
+            off, //
+            off + 1.0,
+            off, //
+            off,
+            off - 1.0, //
+            off,
+            off + 1.0,
+        ];
+        let res_off =
+            weiszfeld_geometric_median_certified(&shifted, &[], 4, 2, 200, 1.0e-13).unwrap();
+        assert!((res_off.median[0] - off).abs() < 1.0e-14);
+        assert!((res_off.median[1] - off).abs() < 1.0e-14);
+
+        // 5. Invalid inputs rejected.
+        assert!(weiszfeld_geometric_median_certified(&[], &[], 0, 2, 10, 1e-9).is_none());
+        assert!(
+            weiszfeld_geometric_median_certified(
+                &cross,
+                &[-1.0, 1.0, 1.0, 1.0, 1.0],
+                5,
+                2,
+                10,
+                1e-9
+            )
+            .is_none()
+        );
     }
 }

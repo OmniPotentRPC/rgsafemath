@@ -4525,7 +4525,7 @@ pub extern "C" fn rgsafemath_grid_stencil_options_default() -> rgsafemath_grid_s
     }
 }
 
-fn map_gth_error(err: rgsafemath_core::GthError) -> i32 {
+pub(crate) fn map_gth_error(err: rgsafemath_core::GthError) -> i32 {
     match err {
         rgsafemath_core::GthError::ShapeMismatch => RGSAFEMATH_ERR_SHAPE,
         rgsafemath_core::GthError::NonFiniteInput | rgsafemath_core::GthError::NegativeInput => {

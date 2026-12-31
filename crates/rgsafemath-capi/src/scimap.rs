@@ -18,13 +18,16 @@ use rgsafemath_core::{
     cell_geometry_certified, cos_deg_certified, division_cutoff_ge, dpp_greedy_map_certified,
     entropy_bits_certified, erf_diff_certified, erfcx_gap_certified, erfcx_moments_certified,
     ewald_split_lambda_certified, exact_weighted_dot, flyvbjerg_petersen_blocking,
-    flyvbjerg_petersen_certified_se, fma_residual_bound_colmajor, gsvd_certified_bounds,
-    inverse_residual_bound, l1_distance_certified, lag1_autocorr_certified, log_loss_certified,
-    logdet_moment_bounds, lp_distance_certified, lp_norm_certified, pebay_cov_stats,
-    row_abs_upper_colmajor, schur_rank1_residual_certified, schur_rank1_update_certified,
-    sin_deg_certified, sincos_deg_certified, suffix_scatter_equilibration,
-    sym_gev_cluster_subspace_bound, sym_matrix_exp_certified, sym_matrix_sqrt_certified,
-    triclinic_cell_certified, weighted_chan_merge, weighted_welford_stats,
+    flyvbjerg_petersen_certified_se, fma_residual_bound_colmajor,
+    graph_laplacian_effective_resistance, gsvd_certified_bounds, gth_degroot_stationary,
+    gth_friedkin_johnsen_solve, gth_triplet_interval_certify, gth_triplet_solve,
+    gth_triplet_solve_transpose, inverse_residual_bound, l1_distance_certified,
+    lag1_autocorr_certified, log_loss_certified, logdet_moment_bounds, lp_distance_certified,
+    lp_norm_certified, pebay_cov_stats, row_abs_upper_colmajor, schur_rank1_residual_certified,
+    schur_rank1_update_certified, sin_deg_certified, sincos_deg_certified,
+    suffix_scatter_equilibration, sym_gev_cluster_subspace_bound, sym_matrix_exp_certified,
+    sym_matrix_sqrt_certified, triclinic_cell_certified, weighted_chan_merge,
+    weighted_welford_stats, weiszfeld_geometric_median_certified,
 };
 
 use crate::buffers::{
@@ -33,7 +36,7 @@ use crate::buffers::{
 };
 use crate::{
     RGSAFEMATH_ERR_INVALID_ARG, RGSAFEMATH_ERR_NOT_CONVERGED, RGSAFEMATH_ERR_RANGE,
-    RGSAFEMATH_ERR_SHAPE, gev_status, spd_status, storage_order,
+    RGSAFEMATH_ERR_SHAPE, gev_status, map_gth_error, spd_status, storage_order,
 };
 
 #[inline]
@@ -935,6 +938,209 @@ pub unsafe extern "C" fn rgsafemath_gsvd_certified_bounds(
     })
 }
 
+/// Subtraction-free triplet M-matrix `(n_mat, u, v)` solve `A x = b` (`trans == 0`) or
+/// `A^T x = b` (`trans == 1`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gth_triplet_solve(
+    n_mat: *const f64,
+    u: *const f64,
+    v: *const f64,
+    b: *const f64,
+    n: usize,
+    trans: u32,
+    out_x: *mut f64,
+) -> i32 {
+    status(|| {
+        if trans > 1 {
+            return Err(RGSAFEMATH_ERR_INVALID_ARG);
+        }
+        let nn = area(n, n)?;
+        separate(
+            &[elem_span(out_x, n)?],
+            &[
+                elem_span(n_mat, nn)?,
+                elem_span(u, n)?,
+                elem_span(v, n)?,
+                elem_span(b, n)?,
+            ],
+        )?;
+        let (sn, su, sv, sb) = unsafe { (view(n_mat, nn)?, view(u, n)?, view(v, n)?, view(b, n)?) };
+        let res = if trans == 0 {
+            gth_triplet_solve(sn, su, sv, sb, n)
+        } else {
+            gth_triplet_solve_transpose(sn, su, sv, sb, n)
+        }
+        .map_err(map_gth_error)?;
+        unsafe { store(out_x, &res) }
+    })
+}
+
+/// Subtraction-free Friedkin--Johnsen opinion equilibrium solve
+/// `(I - (I - diag(anchor)) W) x = diag(anchor) s0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gth_friedkin_johnsen_solve(
+    w: *const f64,
+    anchor: *const f64,
+    s0: *const f64,
+    n: usize,
+    out_x: *mut f64,
+) -> i32 {
+    status(|| {
+        let nn = area(n, n)?;
+        separate(
+            &[elem_span(out_x, n)?],
+            &[elem_span(w, nn)?, elem_span(anchor, n)?, elem_span(s0, n)?],
+        )?;
+        let (sw, sa, ss) = unsafe { (view(w, nn)?, view(anchor, n)?, view(s0, n)?) };
+        let res = gth_friedkin_johnsen_solve(sw, sa, ss, n).map_err(map_gth_error)?;
+        unsafe { store(out_x, &res) }
+    })
+}
+
+/// Subtraction-free DeGroot / Markov stationary distribution `pi^T (I - W) = 0, sum pi = 1`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gth_degroot_stationary(
+    w: *const f64,
+    n: usize,
+    out_pi: *mut f64,
+) -> i32 {
+    status(|| {
+        let nn = area(n, n)?;
+        separate(&[elem_span(out_pi, n)?], &[elem_span(w, nn)?])?;
+        let sw = unsafe { view(w, nn)? };
+        let pi = gth_degroot_stationary(sw, n).map_err(map_gth_error)?;
+        unsafe { store(out_pi, &pi) }
+    })
+}
+
+/// Certified outward interval enclosure `[out_lo, out_hi]` for an interval triplet M-matrix
+/// system `A(N, v) x = b`.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gth_triplet_interval_certify(
+    n_lo: *const f64,
+    n_hi: *const f64,
+    u: *const f64,
+    v_lo: *const f64,
+    v_hi: *const f64,
+    rhs_lo: *const f64,
+    rhs_hi: *const f64,
+    n: usize,
+    out_lo: *mut f64,
+    out_hi: *mut f64,
+    out_contraction: *mut f64,
+    out_certified: *mut u32,
+) -> i32 {
+    status(|| {
+        let nn = area(n, n)?;
+        separate(
+            &[
+                elem_span(out_lo, n)?,
+                elem_span(out_hi, n)?,
+                optional_span(out_contraction, 1)?,
+                optional_span(out_certified, 1)?,
+            ],
+            &[
+                elem_span(n_lo, nn)?,
+                elem_span(n_hi, nn)?,
+                elem_span(u, n)?,
+                elem_span(v_lo, n)?,
+                elem_span(v_hi, n)?,
+                elem_span(rhs_lo, n)?,
+                elem_span(rhs_hi, n)?,
+            ],
+        )?;
+        let (snl, snh, su, svl, svh, sbl, sbh) = unsafe {
+            (
+                view(n_lo, nn)?,
+                view(n_hi, nn)?,
+                view(u, n)?,
+                view(v_lo, n)?,
+                view(v_hi, n)?,
+                view(rhs_lo, n)?,
+                view(rhs_hi, n)?,
+            )
+        };
+        let sol = gth_triplet_interval_certify(snl, snh, su, svl, svh, sbl, sbh, n)
+            .map_err(map_gth_error)?;
+        unsafe {
+            store(out_lo, &sol.lo)?;
+            store(out_hi, &sol.hi)?;
+            store_optional(out_contraction, &[sol.contraction_ratio])?;
+            store_optional(out_certified, &[u32::from(sol.certified)])
+        }
+    })
+}
+
+/// High-relative-accuracy graph-Laplacian effective resistance `R_eff(s, t)` on symmetric
+/// nonnegative edge conductances `conductances` (row-major `n x n`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_graph_laplacian_effective_resistance(
+    conductances: *const f64,
+    n: usize,
+    s: usize,
+    t: usize,
+    out_reff: *mut f64,
+) -> i32 {
+    status(|| {
+        let nn = area(n, n)?;
+        separate(&[elem_span(out_reff, 1)?], &[elem_span(conductances, nn)?])?;
+        let sc = unsafe { view(conductances, nn)? };
+        let reff = graph_laplacian_effective_resistance(sc, n, s, t).map_err(map_gth_error)?;
+        unsafe { store(out_reff, &[reff]) }
+    })
+}
+
+/// Certified, rank-invariant Vardi--Zhang modified Weiszfeld geometric median of `n` points in
+/// `R^d`. Pass `weights = NULL` for uniform unit weights.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_weiszfeld_geometric_median_certified(
+    points: *const f64,
+    weights: *const f64,
+    n: usize,
+    d: usize,
+    max_iters: usize,
+    tol: f64,
+    out_median: *mut f64,
+    out_objective: *mut f64,
+    out_subgrad_norm: *mut f64,
+    out_step_norm: *mut f64,
+    out_iters: *mut usize,
+    out_converged: *mut u32,
+) -> i32 {
+    status(|| {
+        let nd = area(n, d)?;
+        separate(
+            &[
+                elem_span(out_median, d)?,
+                optional_span(out_objective, 1)?,
+                optional_span(out_subgrad_norm, 1)?,
+                optional_span(out_step_norm, 1)?,
+                optional_span(out_iters, 1)?,
+                optional_span(out_converged, 1)?,
+            ],
+            &[elem_span(points, nd)?, optional_span(weights, n)?],
+        )?;
+        let sp = unsafe { view(points, nd)? };
+        let sw = if weights.is_null() {
+            &[]
+        } else {
+            unsafe { view(weights, n)? }
+        };
+        let res = weiszfeld_geometric_median_certified(sp, sw, n, d, max_iters, tol)
+            .ok_or(RGSAFEMATH_ERR_INVALID_ARG)?;
+        unsafe {
+            store(out_median, &res.median)?;
+            store_optional(out_objective, &[res.objective])?;
+            store_optional(out_subgrad_norm, &[res.subgrad_norm])?;
+            store_optional(out_step_norm, &[res.step_norm])?;
+            store_optional(out_iters, &[res.iters])?;
+            store_optional(out_converged, &[u32::from(res.converged)])
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1364,6 +1570,105 @@ mod tests {
                 RGSAFEMATH_OK
             );
             assert_eq!(gsb.certified, 1);
+
+            let n_mat = [0.0, 0.4, 0.2, 0.0];
+            let u = [1.0, 2.0];
+            let v = [0.5, 0.25];
+            let mut out_x = [0.0; 2];
+            assert_eq!(
+                rgsafemath_gth_triplet_solve(
+                    n_mat.as_ptr(),
+                    u.as_ptr(),
+                    v.as_ptr(),
+                    v.as_ptr(),
+                    2,
+                    0,
+                    out_x.as_mut_ptr(),
+                ),
+                RGSAFEMATH_OK
+            );
+            assert!((out_x[0] - 1.0).abs() < 1e-14 && (out_x[1] - 2.0).abs() < 1e-14);
+
+            let w2 = [0.0, 1.0, 1.0, 0.0];
+            let a2 = [0.25, 0.5];
+            let s2 = [1.0, -1.0];
+            assert_eq!(
+                rgsafemath_gth_friedkin_johnsen_solve(
+                    w2.as_ptr(),
+                    a2.as_ptr(),
+                    s2.as_ptr(),
+                    2,
+                    out_x.as_mut_ptr(),
+                ),
+                RGSAFEMATH_OK
+            );
+            assert!((out_x[0] + 0.2).abs() < 1e-14 && (out_x[1] + 0.6).abs() < 1e-14);
+
+            let mut pi = [0.0; 2];
+            assert_eq!(
+                rgsafemath_gth_degroot_stationary(w2.as_ptr(), 2, pi.as_mut_ptr()),
+                RGSAFEMATH_OK
+            );
+            assert!((pi[0] - 0.5).abs() < 1e-14 && (pi[1] - 0.5).abs() < 1e-14);
+
+            let mut iv_lo = [0.0; 2];
+            let mut iv_hi = [0.0; 2];
+            let mut ratio = 1.0;
+            let mut cert = 0u32;
+            assert_eq!(
+                rgsafemath_gth_triplet_interval_certify(
+                    n_mat.as_ptr(),
+                    n_mat.as_ptr(),
+                    u.as_ptr(),
+                    v.as_ptr(),
+                    v.as_ptr(),
+                    v.as_ptr(),
+                    v.as_ptr(),
+                    2,
+                    iv_lo.as_mut_ptr(),
+                    iv_hi.as_mut_ptr(),
+                    &mut ratio,
+                    &mut cert,
+                ),
+                RGSAFEMATH_OK
+            );
+            assert_eq!(cert, 1);
+            assert!(iv_lo[0] <= 1.0 && 1.0 <= iv_hi[0] && iv_lo[1] <= 2.0 && 2.0 <= iv_hi[1]);
+
+            let cond = [0.0, 2.0, 2.0, 0.0];
+            let mut reff = 0.0;
+            assert_eq!(
+                rgsafemath_graph_laplacian_effective_resistance(cond.as_ptr(), 2, 0, 1, &mut reff),
+                RGSAFEMATH_OK
+            );
+            assert!((reff - 0.5).abs() < 1e-15);
+
+            let pts = [-1.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0];
+            let mut med = [0.0; 2];
+            let mut obj = 0.0;
+            let mut sg = 1.0;
+            let mut st = 1.0;
+            let mut it = 0usize;
+            let mut conv = 0u32;
+            assert_eq!(
+                rgsafemath_weiszfeld_geometric_median_certified(
+                    pts.as_ptr(),
+                    core::ptr::null(),
+                    4,
+                    2,
+                    200,
+                    1e-12,
+                    med.as_mut_ptr(),
+                    &mut obj,
+                    &mut sg,
+                    &mut st,
+                    &mut it,
+                    &mut conv,
+                ),
+                RGSAFEMATH_OK
+            );
+            assert_eq!(conv, 1);
+            assert!(med[0].abs() < 1e-13 && med[1].abs() < 1e-13 && (obj - 4.0).abs() < 1e-13);
         }
     }
 }

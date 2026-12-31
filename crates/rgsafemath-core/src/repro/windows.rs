@@ -508,7 +508,10 @@ mod tests {
                     for rest in [rest, -rest, 0.0] {
                         let mut x = x.clone();
                         x.extend([1.0, f64::EPSILON / 2.0, rest]);
-                        let want = if rest > 0.0 { 1.0 + f64::EPSILON } else { 1.0 };
+                        let want = exact_sum_f64(&[1.0, f64::EPSILON / 2.0, rest]);
+                        if exponent >= 53 {
+                            assert_eq!(want, if rest > 0.0 { 1.0 + f64::EPSILON } else { 1.0 });
+                        }
                         assert_eq!(repro_sum(&x), want, "{count}, {low}, {rest:e}");
                         assert_eq!(
                             repro_dot(&x, &vec![1.0; x.len()]),

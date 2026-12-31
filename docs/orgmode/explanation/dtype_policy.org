@@ -62,8 +62,9 @@ That error is raised before the dtype check, including for float64.
 =DTYPE_POLICY= records =float64_only= or =cpu_only= for that split.
 There is no host copy on either path.
 The tests check both paths with a fake CUDA tensor.
-On an RTX 5070, the kernels of =erfcx= and =erfcx_deriv= were compared with the
-CPU on 6,000,000 random inputs each, and every bit agreed.
+On 22 December 2026, the kernels of =erfcx= and =erfcx_deriv= ran on an RTX 5070
+with 6,000,000 random inputs each.
+Every bit agreed with the CPU.
 
 * Integers, bools, and mixed dtypes
 

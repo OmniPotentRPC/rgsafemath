@@ -95,9 +95,14 @@ __host__ __device__ __forceinline__ double d_add_rn(double a, double b) {
 #endif
 }
 
+// Directed-rounding binary64 helpers. HIP headers declare __dadd_rd/__dadd_ru
+// and friends only under OCML_BASIC_ROUNDED_OPERATIONS before source inclusion,
+// so HIP device code calls the underlying __ocml_*_f64 builtins directly.
 __host__ __device__ __forceinline__ double d_add_rd(double a, double b) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__)
   return __dadd_rd(a, b);
+#elif defined(__HIP_DEVICE_COMPILE__)
+  return __ocml_add_rtn_f64(a, b);
 #else
   double s = a + b;
   double bb = s - a;
@@ -107,8 +112,10 @@ __host__ __device__ __forceinline__ double d_add_rd(double a, double b) {
 }
 
 __host__ __device__ __forceinline__ double d_add_ru(double a, double b) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__)
   return __dadd_ru(a, b);
+#elif defined(__HIP_DEVICE_COMPILE__)
+  return __ocml_add_rtp_f64(a, b);
 #else
   double s = a + b;
   double bb = s - a;
@@ -118,14 +125,63 @@ __host__ __device__ __forceinline__ double d_add_ru(double a, double b) {
 }
 
 __host__ __device__ __forceinline__ double d_add_rz(double a, double b) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__)
   return __dadd_rz(a, b);
+#elif defined(__HIP_DEVICE_COMPILE__)
+  return __ocml_add_rtz_f64(a, b);
 #else
   double s = a + b;
   double bb = s - a;
   double e = (a - (s - bb)) + (b - bb);
   if ((s > 0.0 && e < 0.0) || (s < 0.0 && e > 0.0)) return std::nextafter(s, 0.0);
   return s;
+#endif
+}
+
+__host__ __device__ __forceinline__ double d_sub_rd(double a, double b) {
+#if defined(__CUDA_ARCH__)
+  return __dsub_rd(a, b);
+#elif defined(__HIP_DEVICE_COMPILE__)
+  return __ocml_sub_rtn_f64(a, b);
+#else
+  return d_add_rd(a, -b);
+#endif
+}
+
+__host__ __device__ __forceinline__ double d_mul_rd(double a, double b) {
+#if defined(__CUDA_ARCH__)
+  return __dmul_rd(a, b);
+#elif defined(__HIP_DEVICE_COMPILE__)
+  return __ocml_mul_rtn_f64(a, b);
+#else
+  double p = a * b;
+  double e = std::fma(a, b, -p);
+  return (e < 0.0) ? std::nextafter(p, -INFINITY) : p;
+#endif
+}
+
+__host__ __device__ __forceinline__ double d_mul_ru(double a, double b) {
+#if defined(__CUDA_ARCH__)
+  return __dmul_ru(a, b);
+#elif defined(__HIP_DEVICE_COMPILE__)
+  return __ocml_mul_rtp_f64(a, b);
+#else
+  double p = a * b;
+  double e = std::fma(a, b, -p);
+  return (e > 0.0) ? std::nextafter(p, INFINITY) : p;
+#endif
+}
+
+__host__ __device__ __forceinline__ double d_sqrt_ru(double a) {
+#if defined(__CUDA_ARCH__)
+  return __dsqrt_ru(a);
+#elif defined(__HIP_DEVICE_COMPILE__)
+  return __ocml_sqrt_rtp_f64(a);
+#else
+  if (!(a > 0.0) || !std::isfinite(a)) return std::sqrt(a);
+  double r = std::sqrt(a);
+  double rem = std::fma(-r, r, a);
+  return (rem > 0.0) ? std::nextafter(r, INFINITY) : r;
 #endif
 }
 
@@ -452,32 +508,32 @@ __device__ __forceinline__ void quantize_f64_all_moduli_const(
 // ============================================================================
 // 3. Row and column scaling by a norm estimate
 //    Certified scale-invariant shift: ||round(2^a x)||_2 <= 2^a ||x||_2 + 0.5*sqrt(K),
-//    with 2^a ||x||_2 + round_slack < sqrt(P/2). Directed rounding (__dadd_ru,
-//    __dmul_ru, __dsqrt_ru, __dsub_rd) guarantees zero modular wrap, and solving
-//    for base_shift from norm_scaled_up alone preserves exact shift invariance
-//    a(2^m x) == a(x) - m across normal powers of two.
+//    with 2^a ||x||_2 + round_slack < sqrt(P/2). Directed rounding (d_add_ru,
+//    d_mul_ru, d_sqrt_ru, d_sub_rd) guarantees zero modular wrap on CUDA and HIP,
+//    and solving for base_shift from norm_scaled_up alone preserves exact shift
+//    invariance a(2^m x) == a(x) - m across normal powers of two.
 // ============================================================================
 __device__ __forceinline__ int certified_cs_alpha(double norm_scaled_up, int scale_exp, int len,
                                                   double log2_P) {
   // Conservative lower bound on sqrt(P/2): back off 2^-48 to dominate exp2() rounding error.
   const double raw_bhp = exp2(0.5 * (log2_P - 1.0));
-  const double sqrt_half_P_lo = __dmul_rd(raw_bhp, 1.0 - 0x1p-48);
+  const double sqrt_half_P_lo = d_mul_rd(raw_bhp, 1.0 - 0x1p-48);
   const double round_slack_up =
-      __dadd_ru(__dmul_ru(0.5, __dsqrt_ru(static_cast<double>(len))), 1.0);
+      d_add_ru(d_mul_ru(0.5, d_sqrt_ru(static_cast<double>(len))), 1.0);
   if (!(norm_scaled_up > 0.0)) return 0;
   if (!isfinite(norm_scaled_up)) return -4096;
-  const double target_lo = __dsub_rd(sqrt_half_P_lo, round_slack_up);
+  const double target_lo = d_sub_rd(sqrt_half_P_lo, round_slack_up);
   if (!(target_lo > 0.0) || !isfinite(target_lo)) return -4096;
 
   // Solve for base_shift on the normalized vector alone so a(2^m x) == a(x) - m exactly.
   int base_shift = static_cast<int>(floor(log2(target_lo) - log2(norm_scaled_up)));
   for (int spin = 0; spin < 64; ++spin) {
-    double lhs = __dadd_ru(ldexp(norm_scaled_up, base_shift), round_slack_up);
+    double lhs = d_add_ru(ldexp(norm_scaled_up, base_shift), round_slack_up);
     if (lhs < sqrt_half_P_lo) break;
     --base_shift;
   }
   for (int spin = 0; spin < 64; ++spin) {
-    double next_lhs = __dadd_ru(ldexp(norm_scaled_up, base_shift + 1), round_slack_up);
+    double next_lhs = d_add_ru(ldexp(norm_scaled_up, base_shift + 1), round_slack_up);
     if (!(next_lhs < sqrt_half_P_lo)) break;
     ++base_shift;
   }
@@ -488,15 +544,15 @@ __device__ __forceinline__ int certified_cs_alpha(double norm_scaled_up, int sca
 }
 
 __device__ __forceinline__ double fp32_sumsq_inflate(int len) {
-  double rel = __dmul_ru(static_cast<double>(len), 1.3e-7);
+  double rel = d_mul_ru(static_cast<double>(len), 1.3e-7);
   if (rel < 1e-4) rel = 1e-4;
-  return __dadd_ru(1.0, rel);
+  return d_add_ru(1.0, rel);
 }
 
 __device__ __forceinline__ double fp64_sumsq_inflate(int len) {
-  double rel = __dmul_ru(static_cast<double>(len), 3.0e-16);
+  double rel = d_mul_ru(static_cast<double>(len), 3.0e-16);
   if (rel < 1e-11) rel = 1e-11;
-  return __dadd_ru(1.0, rel);
+  return d_add_ru(1.0, rel);
 }
 
 __device__ __forceinline__ int ozaki_row_shift(double sumsq_up, int scale_exp, double maxv,
@@ -504,10 +560,10 @@ __device__ __forceinline__ int ozaki_row_shift(double sumsq_up, int scale_exp, d
   double bound_scaled_up;
   int bound_scale;
   if (use_cs_l2) {
-    bound_scaled_up = __dsqrt_ru(sumsq_up);
+    bound_scaled_up = d_sqrt_ru(sumsq_up);
     bound_scale = scale_exp;
   } else {
-    bound_scaled_up = __dmul_ru(__dsqrt_ru(static_cast<double>(K)), ldexp(maxv, -exp_max));
+    bound_scaled_up = d_mul_ru(d_sqrt_ru(static_cast<double>(K)), ldexp(maxv, -exp_max));
     bound_scale = exp_max;
   }
   return certified_cs_alpha(bound_scaled_up, bound_scale, K, log2_P);
@@ -607,8 +663,8 @@ __global__ void compute_scales_A_kernel(const double *__restrict__ A, int M, int
       __syncthreads();
     }
     if (tid == 0) {
-      double omitted = __dmul_ru(static_cast<double>(K), 0x1p-60);
-      sumsq = __dadd_ru(__dmul_ru(static_cast<double>(s_f32[0]), fp32_sumsq_inflate(K)), omitted);
+      double omitted = d_mul_ru(static_cast<double>(K), 0x1p-60);
+      sumsq = d_add_ru(d_mul_ru(static_cast<double>(s_f32[0]), fp32_sumsq_inflate(K)), omitted);
       scale_exp = exp_max_raw - 1023;
     }
   } else if (want_l2) {
@@ -624,7 +680,7 @@ __global__ void compute_scales_A_kernel(const double *__restrict__ A, int M, int
       __syncthreads();
     }
     if (tid == 0) {
-      sumsq = __dmul_ru(s_f64[0], fp64_sumsq_inflate(K));
+      sumsq = d_mul_ru(s_f64[0], fp64_sumsq_inflate(K));
       scale_exp = exp_max;
     }
   }
@@ -643,120 +699,210 @@ __global__ void compute_scales_A_kernel(const double *__restrict__ A, int M, int
   }
 }
 
+__device__ __forceinline__ uint64_t magnitude_bits(double x) {
+  return static_cast<uint64_t>(__double_as_longlong(x)) & 0x7FFFFFFFFFFFFFFFULL;
+}
+
+// Binary32 number nearest to |x| * 2^(1023 - ref), ties to even, from |x| bits.
+__device__ __forceinline__ float scaled_magnitude(uint64_t u, int ref) {
+  const uint64_t w = u - (static_cast<uint64_t>(static_cast<int64_t>(ref - 127)) << 52);
+  const uint32_t f = static_cast<uint32_t>((w + 0x0FFFFFFFULL + ((w >> 29) & 1ULL)) >> 29);
+  return __int_as_float(static_cast<int>(f));
+}
+
+struct ColScaleScan {
+  uint64_t u_max;
+  uint64_t u_min;
+  int ref;
+  float sumsq;
+};
+
+static constexpr int kColScanRows = 64;
+
+// Coalesced 8-warp column scan over rows 0..K-1 of 32 columns. Every warp loads
+// 8 rows of 32 columns into shared memory while warp 0 accumulates squares in
+// exact row order so the resulting scales stay bit-reproducible.
+template <bool kFirst>
+__device__ __forceinline__ ColScaleScan scan_columns(const double *__restrict__ B, int K, int N,
+                                                     int col, int ref, int cut,
+                                                     float (*s_mag)[kColScanRows][32],
+                                                     uint64_t (*s_max)[32]) {
+  constexpr int kLoads = kColScanRows / 8;
+  const int tx = threadIdx.x;
+  const int ty = threadIdx.y;
+  ColScaleScan a = {0ULL, 0xFFFFFFFFFFFFFFFFULL, ref, 0.0f};
+  for (int k = 0, half = 0;; k += kColScanRows, half ^= 1) {
+    uint64_t u[kLoads];
+    #pragma unroll
+    for (int j = 0; j < kLoads; ++j) {
+      const int row = k + 8 * j + ty;
+      u[j] = (row < K && col < N) ? magnitude_bits(B[static_cast<size_t>(row) * N + col]) : 0ULL;
+    }
+    if (ty == 0 && k > 0) {
+      #pragma unroll 8
+      for (int r = 0; r < kColScanRows; ++r) {
+        const float s = s_mag[half ^ 1][r][tx];
+        a.sumsq = __fmaf_rn(s, s, a.sumsq);
+      }
+    }
+    if (k >= K) return a;
+    if (kFirst) {
+      #pragma unroll
+      for (int j = 0; j < kLoads; ++j) {
+        if (u[j] > a.u_max) a.u_max = u[j];
+        if (u[j] != 0ULL && u[j] < a.u_min) a.u_min = u[j];
+      }
+      if (k == 0) {
+        s_max[ty][tx] = a.u_max;
+        __syncthreads();
+        a.ref = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+          const int eb = static_cast<int>(s_max[w][tx] >> 52);
+          if (eb > a.ref) a.ref = eb;
+        }
+        if (a.ref == 0) a.ref = 1023;
+      }
+    }
+    #pragma unroll
+    for (int j = 0; j < kLoads; ++j) {
+      s_mag[half][8 * j + ty][tx] =
+          (static_cast<int>(u[j] >> 52) >= cut) ? scaled_magnitude(u[j], a.ref) : 0.0f;
+    }
+    __syncthreads();
+  }
+}
+
+// 32 columns per block, blockDim = (32, 8).
 __global__ void compute_scales_B_kernel(const double *__restrict__ B, int K, int N,
                                         double log2_P, int use_cs_l2,
                                         int *__restrict__ beta_out,
                                         double *__restrict__ cs_gain_out,
                                         int *__restrict__ dr_bits_out = nullptr) {
-  int col = blockIdx.x * blockDim.x + threadIdx.x;
-  if (col >= N) return;
+  __shared__ float s_mag[2][kColScanRows][32];
+  __shared__ uint64_t s_max[8][32];
+  __shared__ uint64_t s_min[8][32];
+  const int tx = threadIdx.x;
+  const int ty = threadIdx.y;
+  const int col = blockIdx.x * blockDim.x + tx;
+  const ColScaleScan a = scan_columns<true>(B, K, N, col, 0, 1, s_mag, s_max);
+  s_max[ty][tx] = a.u_max;
+  s_min[ty][tx] = a.u_min;
+  __syncthreads();
   uint64_t u_max = 0ULL;
   uint64_t u_min = 0xFFFFFFFFFFFFFFFFULL;
-  int has_nf = 0;
-  for (int k = 0; k < K; ++k) {
-    uint64_t u = static_cast<uint64_t>(__double_as_longlong(B[static_cast<size_t>(k) * N + col])) & 0x7FFFFFFFFFFFFFFFULL;
-    if (u >= 0x7FF0000000000000ULL) {
-      has_nf = 1;
-      break;
-    }
-    if (u > u_max) u_max = u;
-    if (u != 0ULL && u < u_min) u_min = u;
+  #pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    if (s_max[w][tx] > u_max) u_max = s_max[w][tx];
+    if (s_min[w][tx] < u_min) u_min = s_min[w][tx];
   }
-  if (has_nf) {
-    beta_out[col] = kScaleNonFinite;
+
+  const int exp_max_raw = static_cast<int>(u_max >> 52);
+  const bool finite = (u_max != 0ULL && exp_max_raw < 0x7FF);
+  const int want_l2 = (use_cs_l2 || cs_gain_out != nullptr) ? 1 : 0;
+  const bool use_f32 = (want_l2 != 0) && finite && (exp_max_raw >= 40) && (K < (1 << 22));
+  const int cut = exp_max_raw - 30;
+  const int up = exp_max_raw - a.ref;
+  const bool again = use_f32 && (static_cast<int>(u_min >> 52) < cut || up > 30 || up < -30);
+  float sum_f = (use_f32 && !again) ? a.sumsq * __int_as_float((127 - 2 * up) << 23) : 0.0f;
+  if (__syncthreads_or(again)) {
+    const float second = scan_columns<false>(B, K, N, col, exp_max_raw, cut, s_mag, s_max).sumsq;
+    if (again) sum_f = second;
+  }
+
+  if (ty != 0 || col >= N) return;
+  if (!finite) {
+    beta_out[col] = (u_max == 0ULL) ? 0 : kScaleNonFinite;
     if (cs_gain_out) cs_gain_out[col] = 0.0;
     if (dr_bits_out) dr_bits_out[col] = 0;
     return;
   }
-  int beta = 0;
-  if (u_max != 0ULL) {
-    double maxv = __longlong_as_double(static_cast<long long>(u_max));
-    int exp_max_raw = static_cast<int>(u_max >> 52);
-    int exp_max = 0;
-    frexp(maxv, &exp_max);
-    if (dr_bits_out) {
-      int exp_min = exp_max;
-      if (u_min != 0xFFFFFFFFFFFFFFFFULL) {
-        double min_nz = __longlong_as_double(static_cast<long long>(u_min));
-        frexp(min_nz, &exp_min);
-      }
-      dr_bits_out[col] = exp_max - exp_min;
+  const double maxv = __longlong_as_double(static_cast<long long>(u_max));
+  int exp_max = 0;
+  frexp(maxv, &exp_max);
+  if (dr_bits_out) {
+    int exp_min = exp_max;
+    if (u_min != 0xFFFFFFFFFFFFFFFFULL) {
+      double min_nz = __longlong_as_double(static_cast<long long>(u_min));
+      frexp(min_nz, &exp_min);
     }
-    double sumsq = 0.0;
-    int scale_exp = exp_max;
-    const int want_l2 = (use_cs_l2 || cs_gain_out != nullptr) ? 1 : 0;
-    const int need_fp64 = (exp_max_raw < 40 || K >= (1 << 22)) ? 1 : 0;
-    if (want_l2 && !need_fp64) {
-      float scaled_sq_f = 0.0f;
-      for (int k = 0; k < K; ++k) {
-        uint64_t u = static_cast<uint64_t>(__double_as_longlong(B[static_cast<size_t>(k) * N + col])) & 0x7FFFFFFFFFFFFFFFULL;
-        int eb = static_cast<int>(u >> 52);
-        int rel = eb - exp_max_raw;
-        if (eb != 0 && rel >= -30) {
-          uint64_t s_bits = (static_cast<uint64_t>(1023 + rel) << 52) | (u & 0x000FFFFFFFFFFFFFULL);
-          float s = static_cast<float>(__longlong_as_double(static_cast<long long>(s_bits)));
-          scaled_sq_f = __fmaf_rn(s, s, scaled_sq_f);
-        }
-      }
-      double omitted = __dmul_ru(static_cast<double>(K), 0x1p-60);
-      sumsq = __dadd_ru(__dmul_ru(static_cast<double>(scaled_sq_f), fp32_sumsq_inflate(K)), omitted);
-      scale_exp = exp_max_raw - 1023;
-    } else if (want_l2) {
-      double scaled_sq = 0.0;
-      for (int k = 0; k < K; ++k) {
-        double s = ldexp(fabs(B[static_cast<size_t>(k) * N + col]), -exp_max);
-        scaled_sq = d_fma_rn(s, s, scaled_sq);
-      }
-      sumsq = __dmul_ru(scaled_sq, fp64_sumsq_inflate(K));
-      scale_exp = exp_max;
-    }
-    beta = ozaki_row_shift(sumsq, scale_exp, maxv, exp_max, K, use_cs_l2, log2_P);
-    if (cs_gain_out) cs_gain_out[col] = ozaki_cs_gain(sumsq, scale_exp, maxv, K);
-  } else {
-    if (cs_gain_out) cs_gain_out[col] = 0.0;
-    if (dr_bits_out) dr_bits_out[col] = 0;
+    dr_bits_out[col] = exp_max - exp_min;
   }
-  beta_out[col] = beta;
+  double sumsq = 0.0;
+  int scale_exp = exp_max;
+  if (use_f32) {
+    double omitted = d_mul_ru(static_cast<double>(K), 0x1p-60);
+    sumsq = d_add_ru(d_mul_ru(static_cast<double>(sum_f), fp32_sumsq_inflate(K)), omitted);
+    scale_exp = exp_max_raw - 1023;
+  } else if (want_l2) {
+    double scaled_sq = 0.0;
+    for (int k = 0; k < K; ++k) {
+      double s = ldexp(fabs(B[static_cast<size_t>(k) * N + col]), -exp_max);
+      scaled_sq = d_fma_rn(s, s, scaled_sq);
+    }
+    sumsq = d_mul_ru(scaled_sq, fp64_sumsq_inflate(K));
+    scale_exp = exp_max;
+  }
+  beta_out[col] = ozaki_row_shift(sumsq, scale_exp, maxv, exp_max, K, use_cs_l2, log2_P);
+  if (cs_gain_out) cs_gain_out[col] = ozaki_cs_gain(sumsq, scale_exp, maxv, K);
+}
+
+// BLAS INT8 GEMM requires matrix sides to be multiples of 32 and inner residue
+// rows to be multiples of 64. Shapes already aligned incur zero padding.
+__host__ __device__ __forceinline__ int residue_pitch(int K) { return (K + 63) & ~63; }
+__host__ __device__ __forceinline__ int padded_rows(int rows) { return (rows + 31) & ~31; }
+static inline size_t residue_bytes(int rows, int K, int s) {
+  return static_cast<size_t>(s) * padded_rows(rows) * residue_pitch(K) * sizeof(int8_t);
+}
+static inline size_t sum_bytes(int M, int N, int s) {
+  return static_cast<size_t>(s) * padded_rows(M) * padded_rows(N) * sizeof(int32_t);
 }
 
 template <int S_FIXED>
 __global__ void quantize_A_v2_kernel(const double *__restrict__ A, const int *__restrict__ alpha,
                                      int M, int K, int s_dyn, int8_t *__restrict__ A_mod) {
-  int k = blockIdx.x * blockDim.x + threadIdx.x;
-  int row = blockIdx.y * blockDim.y + threadIdx.y;
-  if (row >= M || k >= K) return;
-  size_t tot = static_cast<size_t>(M) * K;
-  size_t idx = static_cast<size_t>(row) * K + k;
-  quantize_f64_all_moduli_const<S_FIXED>(A[idx], alpha[row], s_dyn, A_mod, tot, idx);
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  const int row = blockIdx.y * blockDim.y + threadIdx.y;
+  const int padM = padded_rows(M);
+  const int pitch = residue_pitch(K);
+  if (row >= padM || k >= pitch) return;
+  const size_t plane = static_cast<size_t>(padM) * pitch;
+  const size_t dst_idx = static_cast<size_t>(row) * pitch + k;
+  const double val = (row < M && k < K) ? A[static_cast<size_t>(row) * K + k] : 0.0;
+  const int sh = (row < M) ? alpha[row] : 0;
+  quantize_f64_all_moduli_const<S_FIXED>(val, sh, s_dyn, A_mod, plane, dst_idx);
 }
 
-// v3: 32x32 shared-memory coalesced transpose + quantization of B (K x N) -> BT_mod (s x N x K)!
-// Both B global loads (along N) and BT_mod global stores (along K) are 100% coalesced!
+// v3: 32x32 shared-memory coalesced transpose + quantization of B (K x N) ->
+// BT_mod (s x padded_rows(N) x residue_pitch(K)).
 template <int S_FIXED>
 __global__ void quantize_BT_v2_kernel(const double *__restrict__ B, const int *__restrict__ beta,
                                       int K, int N, int s_dyn, int8_t *__restrict__ BT_mod) {
   __shared__ double tile[32][33];
-  int bk = blockIdx.y * 32;
-  int bn = blockIdx.x * 32;
-  int tx = threadIdx.x;
-  int ty = threadIdx.y; // blockDim = (32, 8) -> each thread handles 4 rows
+  const int bk = blockIdx.y * 32;
+  const int bn = blockIdx.x * 32;
+  const int tx = threadIdx.x;
+  const int ty = threadIdx.y; // blockDim = (32, 8) -> each thread handles 4 rows
 
   #pragma unroll
   for (int i = 0; i < 32; i += 8) {
-    int gk = bk + ty + i;
-    int gn = bn + tx;
+    const int gk = bk + ty + i;
+    const int gn = bn + tx;
     tile[ty + i][tx] = (gk < K && gn < N) ? B[static_cast<size_t>(gk) * N + gn] : 0.0;
   }
   __syncthreads();
 
-  size_t tot = static_cast<size_t>(K) * N;
+  const int padN = padded_rows(N);
+  const int pitch = residue_pitch(K);
+  const size_t plane = static_cast<size_t>(padN) * pitch;
   #pragma unroll
   for (int i = 0; i < 32; i += 8) {
-    int gk = bk + tx;
-    int gn = bn + ty + i;
-    if (gk < K && gn < N) {
-      size_t idx = static_cast<size_t>(gn) * K + gk;
-      quantize_f64_all_moduli_const<S_FIXED>(tile[tx][ty + i], beta[gn], s_dyn, BT_mod, tot, idx);
+    const int gk = bk + tx;
+    const int gn = bn + ty + i;
+    if (gk < pitch && gn < padN) {
+      const size_t idx = static_cast<size_t>(gn) * pitch + gk;
+      const int sh = (gn < N) ? beta[gn] : 0;
+      quantize_f64_all_moduli_const<S_FIXED>(tile[tx][ty + i], sh, s_dyn, BT_mod, plane, idx);
     }
   }
 }
@@ -1148,8 +1294,10 @@ __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
   int col = blockIdx.x * blockDim.x + threadIdx.x;
   int row = blockIdx.y * blockDim.y + threadIdx.y;
   if (row >= M || col >= N) return;
-  size_t tot = static_cast<size_t>(M) * N;
-  size_t idx = static_cast<size_t>(row) * N + col;
+  const int padN = padded_rows(N);
+  const size_t planeC = static_cast<size_t>(padded_rows(M)) * padN;
+  const size_t c_idx = static_cast<size_t>(row) * padN + col;
+  const size_t idx = static_cast<size_t>(row) * N + col;
 
   int a_sh = alpha[row];
   int b_sh = beta[col];
@@ -1172,13 +1320,13 @@ __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
 
   int32_t cres[kMaxModuli];
   {
-    int32_t c0 = C_mod[idx] & 255;
+    int32_t c0 = C_mod[c_idx] & 255;
     if (c0 >= 128) c0 -= 256;
     cres[0] = c0;
   }
   #pragma unroll
   for (int r = 1; r < s; ++r) {
-    int32_t c_raw = C_mod[static_cast<size_t>(r) * tot + idx];
+    int32_t c_raw = C_mod[static_cast<size_t>(r) * planeC + c_idx];
     cres[r] = dev_i32_centered_mod(c_raw, g_q112_const.m[r], g_q112_const.half_m[r], g_q112_const.barrett39[r]);
   }
   for (int r = s; r < kMaxModuli; ++r) cres[r] = 0;
@@ -1313,21 +1461,24 @@ static void run_ozaki2_v2_gemm(blasHandle_t handle, const double *dA, const doub
   Q112OzakiTables T = build_q112_tables(s);
   upload_q112_const(T);
   int th = 256;
+  dim3 blk2d(32, 8);
   compute_scales_A_kernel<<<M, th>>>(dA, M, K, T.log2_P, use_cs_l2, d_alpha, d_cs_A, d_dr_A);
-  compute_scales_B_kernel<<<(N + th - 1) / th, th>>>(dB, K, N, T.log2_P, use_cs_l2, d_beta, d_cs_B, d_dr_B);
+  compute_scales_B_kernel<<<(N + 31) / 32, blk2d>>>(dB, K, N, T.log2_P, use_cs_l2, d_beta, d_cs_B, d_dr_B);
 
   if (round_mode == RGSM_ROUND_INTERVAL && d_na && d_ea && d_nb && d_eb) {
     compute_quant_err_A_kernel<<<(M + th - 1) / th, th>>>(dA, d_alpha, M, K, d_na, d_ea);
     compute_quant_err_B_kernel<<<(N + th - 1) / th, th>>>(dB, d_beta, K, N, d_nb, d_eb);
   }
 
-  size_t totA = static_cast<size_t>(M) * K;
-  size_t totB = static_cast<size_t>(K) * N;
-  size_t totC = static_cast<size_t>(M) * N;
+  const int padM = padded_rows(M);
+  const int padN = padded_rows(N);
+  const int pitch = residue_pitch(K);
+  const size_t planeA = static_cast<size_t>(padM) * pitch;
+  const size_t planeB = static_cast<size_t>(padN) * pitch;
+  const size_t planeC = static_cast<size_t>(padM) * padN;
 
-  dim3 blk2d(32, 8);
-  dim3 grdA((K + 31) / 32, (M + 7) / 8);
-  dim3 grdBT((N + 31) / 32, (K + 31) / 32);
+  dim3 grdA((pitch + 31) / 32, (padM + 7) / 8);
+  dim3 grdBT((padN + 31) / 32, (pitch + 31) / 32);
   dim3 grdC((N + 31) / 32, (M + 7) / 8);
 
   auto launch_quant = [&](auto tag) {
@@ -1351,20 +1502,20 @@ static void run_ozaki2_v2_gemm(blasHandle_t handle, const double *dA, const doub
 #ifdef RGSM_HIP
   BLAS_CHECK(hipblasGemmStridedBatchedEx(
       handle, HIPBLAS_OP_T, HIPBLAS_OP_N,
-      N, M, K, &alpha_i,
-      dBT_mod, HIP_R_8I, K, static_cast<long long>(totB),
-      dA_mod, HIP_R_8I, K, static_cast<long long>(totA),
+      padN, padM, pitch, &alpha_i,
+      dBT_mod, HIP_R_8I, pitch, static_cast<long long>(planeB),
+      dA_mod, HIP_R_8I, pitch, static_cast<long long>(planeA),
       &beta_i,
-      dC_mod, HIP_R_32I, N, static_cast<long long>(totC),
+      dC_mod, HIP_R_32I, padN, static_cast<long long>(planeC),
       s, HIPBLAS_COMPUTE_32I, HIPBLAS_GEMM_DEFAULT));
 #else
   BLAS_CHECK(cublasGemmStridedBatchedEx(
       handle, CUBLAS_OP_T, CUBLAS_OP_N,
-      N, M, K, &alpha_i,
-      dBT_mod, CUDA_R_8I, K, static_cast<long long>(totB),
-      dA_mod, CUDA_R_8I, K, static_cast<long long>(totA),
+      padN, padM, pitch, &alpha_i,
+      dBT_mod, CUDA_R_8I, pitch, static_cast<long long>(planeB),
+      dA_mod, CUDA_R_8I, pitch, static_cast<long long>(planeA),
       &beta_i,
-      dC_mod, CUDA_R_32I, N, static_cast<long long>(totC),
+      dC_mod, CUDA_R_32I, padN, static_cast<long long>(planeC),
       s, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 #endif
 
@@ -1406,7 +1557,7 @@ static void run_ozaki2_v2_hybrid_split_gemm(blasHandle_t handle, const double *d
   GPU_CHECK(gpuMalloc(&dT_lo, totC * sizeof(double)));
 
   compute_scales_A_kernel<<<M, th>>>(dA, M, K, T.log2_P, use_cs_l2, d_alpha, nullptr, nullptr);
-  compute_scales_B_kernel<<<(N + th - 1) / th, th>>>(dB, K, N, T.log2_P, use_cs_l2, d_beta, nullptr, nullptr);
+  compute_scales_B_kernel<<<(N + 31) / 32, dim3(32, 8)>>>(dB, K, N, T.log2_P, use_cs_l2, d_beta, nullptr, nullptr);
   split_A_high_low_kernel<<<(totA + th - 1) / th, th>>>(dA, d_alpha, M, K, 4, dA_hi, dA_lo);
   split_B_high_low_kernel<<<(totB + th - 1) / th, th>>>(dB, d_beta, K, N, 4, dB_hi, dB_lo);
 
@@ -1575,9 +1726,9 @@ int main(int argc, char **argv) {
     if (!is_native) {
       GPU_CHECK(gpuMalloc(&d_alpha, N * sizeof(int)));
       GPU_CHECK(gpuMalloc(&d_beta, N * sizeof(int)));
-      GPU_CHECK(gpuMalloc(&dA_mod, static_cast<size_t>(s) * elems * sizeof(int8_t)));
-      GPU_CHECK(gpuMalloc(&dBT_mod, static_cast<size_t>(s) * elems * sizeof(int8_t)));
-      GPU_CHECK(gpuMalloc(&dC_mod, static_cast<size_t>(s) * elems * sizeof(int32_t)));
+      GPU_CHECK(gpuMalloc(&dA_mod, residue_bytes(N, N, s)));
+      GPU_CHECK(gpuMalloc(&dBT_mod, residue_bytes(N, N, s)));
+      GPU_CHECK(gpuMalloc(&dC_mod, sum_bytes(N, N, s)));
       run_ozaki2_v2_gemm(handle, dA, dB, dC, nullptr, N, N, N, s, 1, d_alpha, d_beta, dA_mod, dBT_mod, dC_mod);
     } else {
       run_native_dgemm(handle, dA, dB, dC, N, N, N);
@@ -1622,9 +1773,9 @@ int main(int argc, char **argv) {
     GPU_CHECK(gpuMalloc(&dRef, nn * sizeof(double)));
     GPU_CHECK(gpuMalloc(&d_alpha, n * sizeof(int)));
     GPU_CHECK(gpuMalloc(&d_beta, n * sizeof(int)));
-    GPU_CHECK(gpuMalloc(&dA_mod, 14ULL * nn * sizeof(int8_t)));
-    GPU_CHECK(gpuMalloc(&dBT_mod, 14ULL * nn * sizeof(int8_t)));
-    GPU_CHECK(gpuMalloc(&dC_mod, 14ULL * nn * sizeof(int32_t)));
+    GPU_CHECK(gpuMalloc(&dA_mod, residue_bytes(n, n, 14)));
+    GPU_CHECK(gpuMalloc(&dBT_mod, residue_bytes(n, n, 14)));
+    GPU_CHECK(gpuMalloc(&dC_mod, sum_bytes(n, n, 14)));
     GPU_CHECK(gpuMemcpy(dA, hA.data(), nn * sizeof(double), gpuMemcpyHostToDevice));
     GPU_CHECK(gpuMemcpy(dB, hB.data(), nn * sizeof(double), gpuMemcpyHostToDevice));
     run_native_dgemm(handle, dA, dB, dRef, n, n, n);

@@ -7,6 +7,7 @@ use super::scalar::RoundMode;
 use super::vector::{self, Map, Operation};
 use super::words::Isa;
 use super::{Binary128, Binary128Opts};
+use crate::environment::in_default;
 use crate::shared;
 
 /// Lengths differ.
@@ -115,7 +116,7 @@ fn map<O: Operation<N>, const N: usize>(
             stream: opts.streaming != 0,
         });
     };
-    shared::for_rows_on(threads(len, ns, opts), out, PART, || (), row);
+    in_default(|| shared::for_rows_on(threads(len, ns, opts), out, PART, || (), row));
     Ok(())
 }
 

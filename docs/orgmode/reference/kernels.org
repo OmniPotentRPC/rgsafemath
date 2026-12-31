@@ -737,6 +737,50 @@ These names have no public module of their own:
   =place_local= asks for memory next to the calling thread.
   =l1d_bytes= and =l1_stream_elems= tell the size of the L1 cache.
 
+* C++ headers for pair loops and small matrices
+
+These headers cover the arithmetic of particle codes.
+The first three need C++17 and no library.
+
+- =rgsafemath_lanes.hpp= has loops over structure-of-arrays input.
+  Distances come from =squares=, =within= and =farthest=.
+  =wrap= is for straight and tilted cells, and =extent= gives the box.
+  Histograms take =line_bins= or =periodic_bins=.
+  =ascending= orders a short list of keys.
+  The functions in =lanes= call the widest set of the processor.
+  The sets =sse2=, =avx2= and =avx512= are namespaces, with =scalar= off x86.
+  The type =Pack= of a set is for kernels of your own.
+  Every set returns the same bits, because no sum fuses with a product.
+  =mul_add= and =mul_sub= round once in every set.
+  =bytes_below= compares one byte for each lane.
+  =store_positions= lists the lanes of a mask.
+- =rgsafemath_lanes_each.hpp= compiles a file of the caller once per set.
+  Define =RGSAFEMATH_LANES_EACH= as that file before the include.
+  =RGSAFEMATH_LANES_PICK= then calls the widest set.
+- =rgsafemath_geometry.hpp= has vectors, cells and small matrices.
+  Products: =dot3=, =cross3=, =triple3= and =add_outer3=.
+  Directions: =project3=, =reject3= and =move_along3=.
+  =invert3= inverts a matrix, and =LowerCell= wraps into a tilted cell.
+  =symmetric_eigen<N>= solves a small symmetric matrix by Jacobi rotations.
+  =horn_matrix= and =quaternion_matrix= give a rotation fit.
+  =matrix_quaternion= goes back to the quaternion.
+  The functions also run under CUDA and HIP.
+  OpenMP offload code defines =RGSAFEMATH_OFFLOAD=.
+- =rgsafemath.hpp= has inline forms of functions that libm provides.
+  A build without SSE4.1 calls libm for the rounding functions.
+  Rounding: =floor_inline=, =ceil_inline=, =trunc_inline=, =round_inline=.
+  Rounding to even is =rint_inline=.
+  Remainders: =fmod_inline= and =remainder_inline=.
+  Exponents: =ldexp_inline= and =frexp_exponent_inline=.
+  =sqrt_inline= is the square root.
+  =split_inline= splits a repeated factor once.
+  =two_prod_split_inline= gives the exact error of a product.
+  =gemm_plain= is the matrix product in working precision.
+  Its last bits depend on the processor, unlike those of =gemm_dot2=.
+
+=benchmarks/bench_cpp_headers.cpp= times each kernel.
+Beside it runs the plain loop, the library function or the Eigen solver.
+
 * Speed of the bindings and of the exchange between processes
 
 These times come from a Ryzen 9 9950X.

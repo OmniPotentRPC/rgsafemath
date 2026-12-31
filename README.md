@@ -58,6 +58,13 @@ uses 69 reduction words. For dot products, `ExactAccumulator<2>` uses 135.
 The general accumulator uses 200. All three round once to nearest with
 ties to even when you call `value()`.
 
+For loops over many points, include `rgsafemath_lanes.hpp`.
+It has squared distances, periodic wraps, boxes, bins and sort orders.
+Each call works on two, four or eight numbers at a time, as the processor can.
+The results have the same bits at every width.
+`rgsafemath_geometry.hpp` is for small matrices, on the host and on a GPU.
+It has cross products, periodic cells and symmetric eigensystems.
+
 For a complete dot product, `repro_dot` first accumulates the products and
 their rounding errors in four lanes. It accepts a candidate when the error
 interval lies strictly between the two rounding midpoints. A midpoint,

@@ -3380,7 +3380,7 @@ inline double blue_norm2_tuned(std::span<const double> x, const ReduceTune &opts
 inline double dot2_tuned(
     std::span<const double> x, std::span<const double> y, const ReduceTune &opts = {}) {
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::dot2_tuned length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::dot2_tuned length mismatch");
     }
     return dot2_tuned(x.data(), y.data(), x.size(), opts);
 }
@@ -3389,7 +3389,7 @@ inline double dot2_tuned_floor(
     std::span<const double> x, std::span<const double> y, const ReduceTune &opts = {},
     std::uint32_t product_floor = 3) {
     if (x.size() != y.size()) {
-        throw std::invalid_argument("rgsafemath::dot2_tuned_floor length mismatch");
+        rgsafemath::detail::fail_invalid("rgsafemath::dot2_tuned_floor length mismatch");
     }
     return dot2_tuned_floor(x.data(), y.data(), x.size(), opts, product_floor);
 }

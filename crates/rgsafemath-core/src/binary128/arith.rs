@@ -12,8 +12,7 @@ use crate::environment::in_default;
 
 use super::Binary128;
 use super::round::{
-    CANON_NAN, Class, EMAX, EMIN, RoundMode, classify, inf, max_finite, pack_normal, round_mag,
-    zero,
+    CANON_NAN, Class, EMAX, EMIN, RoundMode, classify, inf, pack_normal, round_mag, zero,
 };
 use super::u256::{U256, widening_mul};
 
@@ -107,8 +106,14 @@ pub(super) fn add_mode(a: Binary128, b: Binary128, mode: RoundMode) -> Binary128
     }
 }
 
-fn zero_sum_sign(sa: u32, sb: u32, _mode: RoundMode) -> u32 {
-    if sa == sb { sa } else { 0 }
+fn zero_sum_sign(sa: u32, sb: u32, mode: RoundMode) -> u32 {
+    if sa == sb {
+        sa
+    } else if mode == RoundMode::TowardNegInf {
+        1
+    } else {
+        0
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -178,15 +183,42 @@ fn add_finite(
         round_mag(sign_hi, hi_exp, hi, hi_sticky, mode)
     } else {
         let (lo_aligned, lo_sticky) = align_msb_to(mag_lo, 250 - rel, sticky_lo);
-        let sticky = hi_sticky || lo_sticky;
         match hi.cmp_u(lo_aligned) {
             core::cmp::Ordering::Greater => {
-                round_mag(sign_hi, hi_exp, hi.wrapping_sub(lo_aligned), sticky, mode)
+                // `hi + eps_hi - (lo_aligned + eps_lo)`: when `lo_sticky` borrows from
+                // the aligned difference (and `hi_sticky` is absent, which always holds for
+                // finite binary128 adds and FMAs), subtract 1 and keep the positive residue
+                // `1 - eps_lo in (0, 1)`.
+                let (mag, sticky) = if lo_sticky && !hi_sticky {
+                    (
+                        hi.wrapping_sub(lo_aligned).wrapping_sub(U256::from_u128(1)),
+                        true,
+                    )
+                } else {
+                    (hi.wrapping_sub(lo_aligned), hi_sticky || lo_sticky)
+                };
+                round_mag(sign_hi, hi_exp, mag, sticky, mode)
             }
             core::cmp::Ordering::Less => {
-                round_mag(sign_lo, hi_exp, lo_aligned.wrapping_sub(hi), sticky, mode)
+                let (mag, sticky) = if hi_sticky && !lo_sticky {
+                    (
+                        lo_aligned.wrapping_sub(hi).wrapping_sub(U256::from_u128(1)),
+                        true,
+                    )
+                } else {
+                    (lo_aligned.wrapping_sub(hi), hi_sticky || lo_sticky)
+                };
+                round_mag(sign_lo, hi_exp, mag, sticky, mode)
             }
-            core::cmp::Ordering::Equal => zero(0),
+            core::cmp::Ordering::Equal => {
+                if hi_sticky && !lo_sticky {
+                    round_mag(sign_hi, hi_exp, U256::zero(), true, mode)
+                } else if lo_sticky && !hi_sticky {
+                    round_mag(sign_lo, hi_exp, U256::zero(), true, mode)
+                } else {
+                    zero(zero_sum_sign(sign_hi, sign_lo, mode))
+                }
+            }
         }
     }
 }
@@ -353,10 +385,7 @@ fn round_quot(
         return None;
     }
     if msb_exp > EMAX {
-        return Some(match mode {
-            RoundMode::NearestEven => inf(sign),
-            RoundMode::TowardZero => max_finite(sign),
-        });
+        return Some(super::round::overflow(sign, mode));
     }
     let ridx = (6 + ge) as u32;
     let round_bit = ((quot >> ridx) & 1) == 1;
@@ -366,6 +395,8 @@ fn round_quot(
     let round_up = match mode {
         RoundMode::TowardZero => false,
         RoundMode::NearestEven => round_bit && (sticky || (sig & 1) == 1),
+        RoundMode::TowardPosInf => sign == 0 && (round_bit || sticky),
+        RoundMode::TowardNegInf => sign == 1 && (round_bit || sticky),
     };
     if round_up {
         sig += 1;
@@ -373,10 +404,7 @@ fn round_quot(
             sig = 1u128 << 112;
             exp += 1;
             if exp > EMAX {
-                return Some(match mode {
-                    RoundMode::NearestEven => inf(sign),
-                    RoundMode::TowardZero => max_finite(sign),
-                });
+                return Some(super::round::overflow(sign, mode));
             }
         }
     }
@@ -568,6 +596,55 @@ pub(super) fn sqrt_toward_zero(a: Binary128) -> Binary128 {
 
 pub(super) fn fma_toward_zero(a: Binary128, b: Binary128, c: Binary128) -> Binary128 {
     fma_mode(a, b, c, RoundMode::TowardZero)
+}
+
+/// Directed-rounding IEEE 754 binary128 arithmetic (`TowardNegInf` / `TowardPosInf`).
+pub(super) fn add_down(a: Binary128, b: Binary128) -> Binary128 {
+    add_mode(a, b, RoundMode::TowardNegInf)
+}
+
+pub(super) fn add_up(a: Binary128, b: Binary128) -> Binary128 {
+    add_mode(a, b, RoundMode::TowardPosInf)
+}
+
+pub(super) fn sub_down(a: Binary128, b: Binary128) -> Binary128 {
+    add_mode(a, neg(b), RoundMode::TowardNegInf)
+}
+
+pub(super) fn sub_up(a: Binary128, b: Binary128) -> Binary128 {
+    add_mode(a, neg(b), RoundMode::TowardPosInf)
+}
+
+pub(super) fn mul_down(a: Binary128, b: Binary128) -> Binary128 {
+    mul_mode(a, b, RoundMode::TowardNegInf)
+}
+
+pub(super) fn mul_up(a: Binary128, b: Binary128) -> Binary128 {
+    mul_mode(a, b, RoundMode::TowardPosInf)
+}
+
+pub(super) fn div_down(a: Binary128, b: Binary128) -> Binary128 {
+    div_fast(a, b, RoundMode::TowardNegInf)
+}
+
+pub(super) fn div_up(a: Binary128, b: Binary128) -> Binary128 {
+    div_fast(a, b, RoundMode::TowardPosInf)
+}
+
+pub(super) fn sqrt_down(a: Binary128) -> Binary128 {
+    sqrt_mode(a, RoundMode::TowardNegInf)
+}
+
+pub(super) fn sqrt_up(a: Binary128) -> Binary128 {
+    sqrt_mode(a, RoundMode::TowardPosInf)
+}
+
+pub(super) fn fma_down(a: Binary128, b: Binary128, c: Binary128) -> Binary128 {
+    fma_mode(a, b, c, RoundMode::TowardNegInf)
+}
+
+pub(super) fn fma_up(a: Binary128, b: Binary128, c: Binary128) -> Binary128 {
+    fma_mode(a, b, c, RoundMode::TowardPosInf)
 }
 
 /// Fused multiply-add of finite normals, or of a normal product into a zero.

@@ -122,3 +122,30 @@ fn slice_kernels_return_the_scalar_bits_at_the_hard_cases() {
         }
     }
 }
+
+/// Correctly rounded elementary kernels must match the exact 256-bit nearest binary64
+/// bit-for-bit on every swept and published Table Maker's Dilemma hard case.
+#[test]
+fn correctly_rounded_elementary_kernels_match_nearest_binary64() {
+    let mut checked = 0usize;
+    let mut mismatches = Vec::new();
+    for (kernel, x, y, _remainder, _stated) in rows() {
+        if matches!(
+            kernel,
+            "exp_certified" | "ln_certified" | "ln_reduced" | "log2_certified" | "log10_certified"
+        ) {
+            let got = evaluate(kernel, x);
+            if got.to_bits() != y.to_bits() {
+                mismatches.push(format!(
+                    "{kernel}({:#018x}): got={:#018x} want={:#018x}",
+                    x.to_bits(),
+                    got.to_bits(),
+                    y.to_bits()
+                ));
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 100, "only checked {checked} rows");
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}

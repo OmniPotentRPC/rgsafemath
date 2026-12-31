@@ -31,6 +31,7 @@ mod simd_wasm;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm_select;
 
+mod accurate;
 pub mod affine_norm;
 pub mod batchgeom;
 pub mod binary128;
@@ -210,9 +211,11 @@ pub use opt::{
 };
 pub use ordered::{OrderedError, OrderedF64, OrderedOp};
 pub use ozaki::{
-    F64_EXACT_INTEGER_MAX, MAX_CRT_CHUNK, OZAKI_II_INT8_MODULI, OzakiError, OzakiGemm, OzakiMode,
+    F64_EXACT_INTEGER_MAX, MAX_CRT_CHUNK, OZAKI_II_INT8_MODULI, OZAKI_II_INT8_MODULI_20,
+    OzakiAccuracyPlan, OzakiCsShift, OzakiError, OzakiGemm, OzakiMode, OzakiScalePolicy,
     gram_upper_f32, gram_upper_f64, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
-    ozaki2_dot, ozaki2_gemm, ozaki2_gemm_colmajor, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
+    ozaki2_certified_cs_shift, ozaki2_dot, ozaki2_gemm, ozaki2_gemm_adaptive, ozaki2_gemm_colmajor,
+    ozaki2_gemm_into, ozaki2_gemm_into_colmajor, ozaki2_sqrt_half_product_lo, plan_ozaki2_moduli,
     u64_values_fit_f64,
 };
 pub use power::{cbrt_certified, hypot_certified, pow_certified};
@@ -234,8 +237,8 @@ pub use siam::{
 pub use simpson::{SimpsonError, simpson_sum_certified, simpson_weights_certified};
 pub use spd::{
     CUDA_PACKED_SPD_ENTRY_POINTS, CUDA_PACKED_SPD_KERNELS_SRC, SpdFactor, SpdFactorError,
-    StorageOrder, packed_lower_len, packed_trsm_dot2, proves_positive_definite,
-    proves_positive_definite_packed,
+    StorageOrder, packed_lower_len, packed_trsm_dot2, proves_noise_floor,
+    proves_noise_floor_packed, proves_positive_definite, proves_positive_definite_packed,
 };
 pub use special::{
     ERFCX_MOBIUS_REL_BOUND, cospi_certified, cospi_certified_slice, erf_certified,

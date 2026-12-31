@@ -31,12 +31,15 @@
 //! `scripts/certify/sweep_hard_cases.c`, re-evaluated against 256-bit values. It is a
 //! measurement, not a proved bound.
 
+mod erfcx_fine;
+
 use crate::eft::{Sum2, fma_dispatch, fma_f64, sum2, two_prod_fma};
 use crate::elem::{
     abs_f64, copysign_f64, exp_certified, exp_certified_slice, exp_dd, exp_dd_unscaled,
     exp_dd_unscaled_lanes, exp_fine_dd, exp_inline, ln_dd, ln_inline, ln1p_certified, ln1p_dd,
-    pow2_normal, scale_pow2_exact_or_ro,
+    pow2_normal, quiet_nan, scale_pow2_exact_or_ro,
 };
+use crate::elem::{exp_close_unscaled, exp_scale_exponent};
 use crate::lanes::{
     Kernel, Lanes, TableLanes, fast_two_sum, map_slice, map_slice_switch, map_switch_parallel,
     sign_not, two_sum,
@@ -327,7 +330,7 @@ fn exp_square_dd(x: f64) -> ((f64, f64), i32) {
 #[inline(always)]
 fn erfcx_inline(x: f64) -> f64 {
     if x.is_nan() {
-        return x;
+        return quiet_nan(x);
     }
     if x == f64::INFINITY {
         return 0.0;
@@ -390,7 +393,7 @@ impl Kernel<1> for ErfcxDeriv {
 #[inline(always)]
 fn erfcx_deriv_certified_inline(x: f64) -> f64 {
     if x.is_nan() {
-        return x;
+        return quiet_nan(x);
     }
     if x > 1.0e15 {
         // The exact value is below half of the smallest binary64 number.
@@ -505,34 +508,72 @@ fma_dispatch! {
 /// Double-double Horner step `c + w y` for `|c| > |w y|`. The low part collects the
 /// rounding errors of the leading product and sum.
 #[inline(always)]
-pub(crate) fn horner_dd(y: (f64, f64), w: (f64, f64), c: (f64, f64)) -> (f64, f64) {
-    let (p, p_err) = two_prod_fma(y.0, w.0);
-    let p_lo = fma_f64(y.0, w.1, fma_f64(y.1, w.0, p_err));
+pub(crate) fn horner_dd<L: Lanes>(y: (L, L), w: (L, L), c: (L, L)) -> (L, L) {
+    let (p, p_err) = y.0.two_prod(w.0);
+    let p_lo = y.0.fma(w.1, y.1.fma(w.0, p_err));
     let (s, s_err) = fast_two_sum(c.0, p);
     (s, s_err + (p_lo + c.1))
 }
 
 /// Double-double `erf(x) / x` as a function of `w = x^2`, for `w <= 1/4`.
-///
-/// The terms up to `w^2` keep their low parts. What follows is below 0.05% of the
-/// result, so its rounding errors stay below 0.002 ULP.
 #[inline(always)]
-pub(crate) fn erf_ratio_dd(w: (f64, f64)) -> (f64, f64) {
-    let mut p = f64::from_bits(ERF_TAIL[7]);
+pub(crate) fn erf_ratio_dd<L: Lanes>(w: (L, L)) -> (L, L) {
+    let mut p = L::splat_bits(ERF_TAIL[7]);
     for i in (1..7).rev() {
-        p = fma_f64(p, w.0, f64::from_bits(ERF_TAIL[i]));
+        p = p.fma(w.0, L::splat_bits(ERF_TAIL[i]));
     }
-    let y = fast_two_sum(f64::from_bits(ERF_TAIL[0]), p * w.0);
-    let y = horner_dd(y, w, (ERF_C3_HI, ERF_C3_LO));
-    horner_dd(y, w, (ERF_C1_HI, ERF_C1_LO))
+    let y = fast_two_sum(L::splat_bits(ERF_TAIL[0]), p * w.0);
+    let y = horner_dd(y, w, (L::splat(ERF_C3_HI), L::splat(ERF_C3_LO)));
+    horner_dd(y, w, (L::splat(ERF_C1_HI), L::splat(ERF_C1_LO)))
 }
 
-/// Double-double `erf(x)` for `2^-900 <= |x| <= 0.5`.
+/// If both ends round alike, keep that result. Each window is narrower
+/// than one spacing, so adjacent answers differ in the low bit. A close
+/// neighbor in the vector must leave every other lane unchanged.
 #[inline(always)]
-fn erf_small_dd(x: f64) -> (f64, f64) {
-    let (q, q_lo) = erf_ratio_dd(two_prod_fma(x, x));
-    let (h, h_err) = two_prod_fma(x, q);
-    fast_two_sum(h, fma_f64(x, q_lo, h_err))
+fn round_gaussian<L: Lanes>(hi: L, lo: L, radius: L, refine: impl FnOnce() -> L) -> L {
+    let left = hi + (lo - radius);
+    let right = hi + (lo + radius);
+    if left.all_equal(right) {
+        return left;
+    }
+    L::blend(right.sub_bits_lanes(left), left, refine())
+}
+
+/// For |x| <= 1/2 the first omitted term in erf(x) / x is below 1.1e-32.
+#[inline(always)]
+fn erf_series<L: Lanes>(x: L) -> (L, L) {
+    let zero = L::splat(0.0);
+    let one = (L::splat(1.0), zero);
+    let w = (-x).two_prod(x);
+    let mut y = dd_ratio(one, (L::splat(39.0), zero));
+    for k in (1..=19).rev() {
+        let c = dd_ratio(one, (L::splat(f64::from(2 * k - 1)), zero));
+        let term = dd_ratio(dd_mul(w, y), (L::splat(f64::from(k)), zero));
+        y = dd_add(c, term);
+    }
+    let scale = (L::splat(ERF_C1_HI), L::splat(ERF_C1_LO));
+    dd_mul(dd_mul((x, zero), scale), y)
+}
+
+/// Signed erf, or 1 + erf when evaluating erfc with the negated argument.
+#[inline(always)]
+fn small_gaussian<L: Lanes, const ADD_ONE: bool>(x: L) -> L {
+    let add = |(h, l)| {
+        if ADD_ONE {
+            let (s, e) = fast_two_sum(L::splat(1.0), h);
+            (s, e + l)
+        } else {
+            (h, l)
+        }
+    };
+    let (q, q_lo) = erf_ratio_dd(x.two_prod(x));
+    let (h, h_err) = x.two_prod(q);
+    let (hi, lo) = add(fast_two_sum(h, x.fma(q_lo, h_err)));
+    round_gaussian(hi, lo, h.abs() * L::splat(1.0e-18), || {
+        let (s, e) = add(erf_series(x));
+        s + e
+    })
 }
 
 /// `exp(-h - l) = (hi + lo) * 2^m` for `|h| <= 750` and `|l| <= 2^-43`.
@@ -542,32 +583,35 @@ fn erf_small_dd(x: f64) -> (f64, f64) {
 #[inline(always)]
 pub(crate) fn exp_minus_dd((h, l): (f64, f64)) -> ((f64, f64), i32) {
     let (eh, el, m) = exp_dd_unscaled(-h);
-    (dd_mul((eh, el), (1.0, -l + 0.5 * l * l)), m)
+    (correct_square((eh, el), l), m)
 }
 
-/// `erfc(x) = exp(-x^2) * erfcx(x) = (hi + lo) * 2^m` for `0.5 < x <= 27.3`.
+/// exp(-x^2) times erfcx(x). Keep the scaling word for the final
+/// round-to-odd step when the result can be subnormal.
 #[inline(always)]
-fn erfc_pos_dd(x: f64) -> (f64, f64, i32) {
-    let (e, m) = exp_minus_dd(two_prod_fma(x, x));
-    let (hi, lo) = dd_mul(e, erfcx_pos_dd(x));
-    (hi, lo, m)
+fn erfc_close<L: Lanes + TableLanes>(x: L) -> ((L, L), L) {
+    let (t, den) = mobius(x);
+    let (p, q) = quotient_parts(&erfcx_fine::P, &erfcx_fine::Q, t);
+    let value = dd_div(dd_div(p, q), den);
+    let (h, l) = x.two_prod(x);
+    let (e, word) = exp_close_unscaled(-h);
+    (dd_mul(correct_square(e, l), value), word)
+}
+
+#[inline(always)]
+fn correct_square<L: Lanes>(e: (L, L), l: L) -> (L, L) {
+    dd_mul(e, (L::splat(1.0), -l + (L::splat(0.5) * l) * l))
 }
 
 /// Body of [`erfc_certified`].
 #[inline(always)]
 fn erfc_inline(x: f64) -> f64 {
     if x.is_nan() {
-        return x;
+        return quiet_nan(x);
     }
     let ax = abs_f64(x);
     if ax <= 0.5 {
-        // 2^-60
-        if ax < 8.673_617_379_884_035e-19 {
-            return 1.0;
-        }
-        let (e, e_lo) = erf_small_dd(-x);
-        let (s, s_lo) = fast_two_sum(1.0, e);
-        return s + (s_lo + e_lo);
+        return erfc_lanes(x);
     }
     if x < -6.5 {
         return 2.0;
@@ -576,13 +620,15 @@ fn erfc_inline(x: f64) -> f64 {
     if x > 27.3 {
         return 0.0;
     }
-    let (c, c_lo, m) = erfc_pos_dd(ax);
-    if x > 0.0 {
-        return scale_pow2_exact_or_ro(c, c_lo, m);
+    if x > ERFC_VECTOR_MAX {
+        let ((c, lo), word) = erfc_close(x);
+        return scale_pow2_exact_or_ro(c, lo, exp_scale_exponent(word));
     }
-    let scale = pow2_normal(m);
-    let (s, s_lo) = fast_two_sum(2.0, -c * scale);
-    s + (s_lo - c_lo * scale)
+    if x > 0.0 {
+        erfc_pos_rounded(x)
+    } else {
+        erfc_neg_rounded(x)
+    }
 }
 
 fma_dispatch! {
@@ -590,30 +636,29 @@ fma_dispatch! {
     /// underflow near `x = 27.28`.
     ///
     /// Every branch is a double-double value that is rounded once, with a
-    /// Boldo--Melquiond round-to-odd step in the subnormal range. The largest error
-    /// found is `0.511 ULP`.
+    /// Boldo--Melquiond round-to-odd step in the subnormal range. Close
+    /// roundings use a longer series or a degree-eighteen quotient.
     pub fn erfc_certified(x: f64) -> f64 => erfc_inline;
 }
 
 /// Body of [`erf_certified`].
 #[inline(always)]
 fn erf_inline(x: f64) -> f64 {
-    if x.is_nan() || x == 0.0 {
+    if x.is_nan() {
+        return quiet_nan(x);
+    }
+    if x == 0.0 {
         return x;
     }
     let ax = abs_f64(x);
     let y = if ax < TINY {
         mul_tiny(ERF_C1_HI, ERF_C1_LO, ax)
     } else if ax <= 0.5 {
-        let (hi, lo) = erf_small_dd(ax);
-        hi + lo
+        small_gaussian::<_, false>(ax)
     } else if ax >= 6.0 {
         1.0
     } else {
-        let (c, c_lo, m) = erfc_pos_dd(ax);
-        let scale = pow2_normal(m);
-        let (s, s_lo) = fast_two_sum(1.0, -c * scale);
-        s + (s_lo - c_lo * scale)
+        erf_mag_from_erfc(ax)
     };
     copysign_f64(y, x)
 }
@@ -622,35 +667,8 @@ fma_dispatch! {
     /// Error function `erf(x)`, subnormal inputs included.
     ///
     /// Uses a double-double series for `|x| <= 0.5` and `1 - erfc(|x|)` in
-    /// double-double above. The largest error found is `0.505 ULP`.
+    /// double-double above. The scalar and vector kernels refine the same midpoints.
     pub fn erf_certified(x: f64) -> f64 => erf_inline;
-}
-
-/// [`horner_dd`] on every lane.
-#[inline(always)]
-fn horner_dd_lanes<L: Lanes>(y: (L, L), w: (L, L), c: (L, L)) -> (L, L) {
-    let (p, p_err) = y.0.two_prod(w.0);
-    let p_lo = y.0.fma(w.1, y.1.fma(w.0, p_err));
-    let (s, s_err) = fast_two_sum(c.0, p);
-    (s, s_err + (p_lo + c.1))
-}
-
-/// [`erf_small_dd`] on every lane.
-#[inline(always)]
-fn erf_small_lanes<L: Lanes>(x: L) -> (L, L) {
-    let w = x.two_prod(x);
-    let mut p = L::splat_bits(ERF_TAIL[7]);
-    p = p.fma(w.0, L::splat_bits(ERF_TAIL[6]));
-    p = p.fma(w.0, L::splat_bits(ERF_TAIL[5]));
-    p = p.fma(w.0, L::splat_bits(ERF_TAIL[4]));
-    p = p.fma(w.0, L::splat_bits(ERF_TAIL[3]));
-    p = p.fma(w.0, L::splat_bits(ERF_TAIL[2]));
-    p = p.fma(w.0, L::splat_bits(ERF_TAIL[1]));
-    let y = fast_two_sum(L::splat_bits(ERF_TAIL[0]), p * w.0);
-    let y = horner_dd_lanes(y, w, (L::splat(ERF_C3_HI), L::splat(ERF_C3_LO)));
-    let (q, q_lo) = horner_dd_lanes(y, w, (L::splat(ERF_C1_HI), L::splat(ERF_C1_LO)));
-    let (h, h_err) = x.two_prod(q);
-    fast_two_sum(h, x.fma(q_lo, h_err))
 }
 
 #[inline(always)]
@@ -673,16 +691,13 @@ fn erf_domain<L: Lanes>(x: L) -> L {
 
 #[inline(always)]
 fn erf_lanes<L: Lanes>(x: L) -> L {
-    let (hi, lo) = erf_small_lanes(x.abs());
-    (hi + lo).negate_by_bit(x, 63)
+    small_gaussian::<_, false>(x.abs()).negate_by_bit(x, 63)
 }
 
 /// `1 - erfc(|x|)` with the scalar split, for `0.5 < |x| < 6`.
 #[inline(always)]
 fn erf_mag_from_erfc<L: Lanes + TableLanes>(ax: L) -> L {
-    let (c, c_lo, scale) = erfc_pos_parts(ax);
-    let (s, s_lo) = fast_two_sum(L::splat(1.0), -c * scale);
-    s + (s_lo - c_lo * scale)
+    gaussian_tail(ax, L::splat_bits(1), 1.0)
 }
 
 #[inline(always)]
@@ -713,13 +728,10 @@ fn erf_wide<L: Lanes + TableLanes>(x: L) -> L {
         return L::splat(1.0).negate_by_bit(x, 63);
     }
     let ax = x.abs();
-    let small = {
-        let (hi, lo) = erf_small_lanes(ax);
-        hi + lo
-    };
-    let mid = erf_mag_from_erfc(ax);
     let small_bit = ax.abs_within(0.5).shr_bits::<63>();
     let big_bit = erf_big(x).shr_bits::<63>();
+    let small = small_gaussian::<_, false>(L::blend(small_bit, L::splat(0.0), ax));
+    let mid = erf_mag_from_erfc(L::blend(erf_mid(x).shr_bits::<63>(), L::splat(1.0), ax));
     let mag = L::blend(big_bit, L::blend(small_bit, mid, small), L::splat(1.0));
     let y = mag.negate_by_bit(x, 63);
     L::blend(ax.sub_bits(1).shr_bits::<63>(), y, x)
@@ -846,29 +858,46 @@ fn erfc_domain<L: Lanes>(x: L) -> L {
     x.abs().abs_within(ERFC_VECTOR_MAX)
 }
 
-/// `(hi, lo, 2^m)` of [`erfc_pos_dd`] for a nonnegative lane.
+/// Evaluate erfc(x) or subtract it from 1 (erf) or 2 (negative erfc).
+/// The error scales with the tail. Keep the last subtraction compensated
+/// so the test uses the rounding boundary of the requested function.
 #[inline(always)]
-fn erfc_pos_parts<L: Lanes + TableLanes>(ax: L) -> (L, L, L) {
-    let (x2_hi, x2_lo) = ax.two_prod(ax);
-    let (eh, el, scale) = exp_dd_unscaled_lanes(-x2_hi);
-    let corr = -x2_lo + (L::splat(0.5) * x2_lo) * x2_lo;
-    let e = dd_mul((eh, el), (L::splat(1.0), corr));
-    let (c, c_lo) = dd_mul(e, erfcx_rational(ax));
-    (c, c_lo, scale)
+fn gaussian_tail<L: Lanes + TableLanes>(ax: L, subtract: L, offset: f64) -> L {
+    let one = L::splat(1.0);
+    let parts = |(c, lo): (L, L), scale: L| {
+        let (s, e) = fast_two_sum(L::splat(offset), -c * scale);
+        (
+            L::blend(subtract, c, s),
+            L::blend(subtract, lo, e - lo * scale),
+        )
+    };
+    let (h, l) = ax.two_prod(ax);
+    let (eh, el, scale) = exp_dd_unscaled_lanes(-h);
+    let c = dd_mul(correct_square((eh, el), l), erfcx_rational(ax));
+    let (hi, lo) = parts(c, scale);
+    let unit = L::blend(subtract, scale, one);
+    // The degree-eleven quotient contributes 1.1e-18 relative error
+    // and the reduced exponential about 2^-62.
+    let radius = c.0 * L::splat(2.0e-18) * L::blend(subtract, one, scale);
+    unit * round_gaussian(hi, lo, radius, || {
+        let (v, word) = erfc_close(ax);
+        let precise_scale = one.scale_by_bits5(word);
+        let (s, e) = parts(v, precise_scale);
+        // The fused and unfused reductions may choose adjacent table
+        // entries. Express both answers in units of the first scale.
+        let ratio = L::blend(subtract, precise_scale / scale, one);
+        (s + e) * ratio
+    })
 }
 
 #[inline(always)]
 fn erfc_pos_rounded<L: Lanes + TableLanes>(x: L) -> L {
-    let (c, c_lo, scale) = erfc_pos_parts(x);
-    let (s, _) = fast_two_sum(c, c_lo);
-    s * scale
+    gaussian_tail(x, L::splat(0.0), 2.0)
 }
 
 #[inline(always)]
 fn erfc_neg_rounded<L: Lanes + TableLanes>(x: L) -> L {
-    let (c, c_lo, scale) = erfc_pos_parts(x.abs());
-    let (s, s_lo) = fast_two_sum(L::splat(2.0), -c * scale);
-    s + (s_lo - c_lo * scale)
+    gaussian_tail(x.abs(), L::splat_bits(1), 2.0)
 }
 
 #[inline(always)]
@@ -888,9 +917,7 @@ fn erfc_neg_band<L: Lanes>(x: L) -> L {
 fn erfc_lanes<L: Lanes>(x: L) -> L {
     let end = f64::from_bits(ERFC_TINY.to_bits() - 1);
     let tiny = x.abs().abs_within(end).shr_bits::<63>();
-    let (e, e_lo) = erf_small_lanes(-x);
-    let (s, s_lo) = fast_two_sum(L::splat(1.0), e);
-    let full = s + (s_lo + e_lo);
+    let full = small_gaussian::<_, true>(-x);
     L::blend(tiny, full, L::splat(1.0))
 }
 
@@ -909,15 +936,12 @@ fn erfc_wide<L: Lanes + TableLanes>(x: L) -> L {
         return L::splat(2.0);
     }
     let ax = x.abs();
-    let small = erfc_lanes(x);
-    let (c, c_lo, scale) = erfc_pos_parts(ax);
-    let (s, _) = fast_two_sum(c, c_lo);
-    let pos = s * scale;
-    let (n, n_lo) = fast_two_sum(L::splat(2.0), -c * scale);
-    let neg = n + (n_lo - c_lo * scale);
-    let signed = L::blend(x.shr_bits::<63>(), pos, neg);
+    let small_bit = erfc_small(x).shr_bits::<63>();
+    let small = erfc_lanes(L::blend(small_bit, L::splat(0.0), x));
+    let tail = L::blend(small_bit, ax, L::splat(1.0));
+    let signed = gaussian_tail(tail, x.shr_bits::<63>(), 2.0);
     let saturated = L::blend((x + L::splat(6.5)).shr_bits::<63>(), signed, L::splat(2.0));
-    L::blend(erfc_small(x).shr_bits::<63>(), saturated, small)
+    L::blend(small_bit, saturated, small)
 }
 
 struct ErfcSmall;
@@ -1108,7 +1132,7 @@ fn lambert_log_correction(w: f64, lz: (f64, f64)) -> f64 {
 #[inline(always)]
 fn lambert_w0_inline(z: f64) -> f64 {
     if z.is_nan() {
-        return z;
+        return quiet_nan(z);
     }
     if z == f64::INFINITY {
         return f64::INFINITY;
@@ -1348,7 +1372,7 @@ fn phi1_inline(x: f64) -> f64 {
         return Phi1::eval(x)[0];
     }
     if x.is_nan() {
-        return x;
+        return quiet_nan(x);
     }
     // exp(-45) < 2^-64
     if x < -45.0 {
@@ -1383,7 +1407,7 @@ fn phi2_inline(x: f64) -> f64 {
         return Phi2::eval(x)[0];
     }
     if x.is_nan() {
-        return x;
+        return quiet_nan(x);
     }
     if x < -1.0e18 {
         return -1.0 / x;
@@ -1828,7 +1852,7 @@ fn log_add_exp_inline(a: f64, b: f64) -> f64 {
     let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
     let (d, d_lo) = two_sum(lo, -hi);
     if d <= -746.0 {
-        return hi;
+        return hi + 0.0;
     }
     if d < -700.0 {
         // exp(d) is below 2^-1009.

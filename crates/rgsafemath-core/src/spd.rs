@@ -43,10 +43,11 @@ use crate::eft::{Sum2, two_sum, unit_roundoff};
 use crate::elem::{ln_certified, pow2_normal};
 use crate::environment::in_default;
 use crate::shared::for_rows;
+use crate::siam::sqrt_f64;
 
 mod triangle;
 
-use triangle::{Triangle, product_ns};
+use triangle::{Triangle, add_up_nonneg, mul_up_nonneg, product_ns};
 
 /// Pure-NVRTC and NVCC device kernel source for row-major packed lower-triangular Cholesky
 /// factorization, in-place contiguous-tail rank-`b` bordering, and compensated `Dot2` packed
@@ -130,8 +131,6 @@ impl core::error::Error for SpdFactorError {}
 #[derive(Clone, Debug)]
 pub struct SpdFactor {
     lower: Triangle,
-    /// `L^T` with its rows and its columns in the opposite order, which is a lower triangle too.
-    reversed: Triangle,
     shift: f64,
     /// Row-wise 1-norm sums of `A + shift I`, updated incrementally on bordering.
     row_abs_sums: Vec<f64>,
@@ -269,10 +268,8 @@ impl SpdFactor {
             lower
                 .factor::<true>()
                 .map_err(|(column, value)| SpdFactorError::Pivot { column, value })?;
-            let reversed = Triangle::from_fn(n, |i, j| lower.at(n - 1 - j, n - 1 - i));
             Ok(Self {
                 lower,
-                reversed,
                 shift,
                 row_abs_sums,
                 norm,
@@ -313,7 +310,9 @@ impl SpdFactor {
     #[must_use]
     pub fn lower_packed(&self) -> Vec<f64> {
         let n = self.dimension();
-        let len = packed_lower_len(n).expect("factor dimension fits in packed lower triangle");
+        let Some(len) = packed_lower_len(n) else {
+            return Vec::new();
+        };
         let mut out = vec![0.0; len];
         let mut pos = 0;
         for i in 0..n {
@@ -419,11 +418,8 @@ impl SpdFactor {
                 row_abs_sums.push(sum);
             }
             let norm = row_abs_sums.iter().copied().fold(0.0, f64::max);
-            let reversed =
-                Triangle::from_fn(new_n, |i, j| self.lower.at(new_n - 1 - j, new_n - 1 - i));
             self.row_abs_sums = row_abs_sums;
             self.norm = norm;
-            self.reversed = reversed;
             Ok(())
         })
     }
@@ -486,11 +482,9 @@ impl SpdFactor {
                     x[c] = 1.0;
                 }
                 self.lower.solve(x, block);
-                let x = &mut x[first..];
-                x.reverse();
-                self.reversed.solve(x, 0);
+                self.lower.solve_transpose(x, block);
                 for (c, column) in columns.chunks_exact_mut(n).enumerate() {
-                    for (out, x) in column[first + c..].iter_mut().rev().zip(&*x) {
+                    for (out, x) in column[first + c..].iter_mut().zip(&x[first + c..]) {
                         *out = x[c];
                     }
                 }
@@ -634,9 +628,7 @@ impl SpdFactor {
             self.lower.solve(x, 0);
         }
         if backward {
-            x.reverse();
-            self.reversed.solve(x, 0);
-            x.reverse();
+            self.lower.solve_transpose(x, 0);
         }
     }
 }
@@ -647,11 +639,13 @@ impl SpdFactor {
 /// rounding error. `Ok(true)` for the shift `-s` therefore proves that every eigenvalue of `A`
 /// is larger than `s`.
 ///
-/// The proof is that of Rump (BIT Numer. Math. 46, 433, 2006,
-/// <https://doi.org/10.1007/s10543-006-0056-1>): an ordinary Cholesky factorization completes
-/// after the diagonal was lowered by a bound of all its rounding errors. That bound is about
-/// `n^2 u / 2` times the diagonal, so `false` is the answer for a matrix whose smallest eigenvalue
-/// is positive but below it, once the diagonal is scaled to 1.
+/// Verification runs in two tiers after exact power-of-two diagonal congruence scaling to
+/// `[1, 4)`:
+/// 1. Plain Cholesky with the tighter of the trace bound (Rump, BIT Numer. Math. 46, 433, 2006,
+///    <https://doi.org/10.1007/s10543-006-0056-1>) and the Perron-Frobenius bound
+///    `4 / pi^2 * n^2 u` (Rump, SIAM J. Matrix Anal. Appl., 2026).
+/// 2. If tier 1 does not complete, compensated `Dot2` Cholesky with an `O(sqrt(n) u)` shift and
+///    rigorous outward a posteriori verification of the actual backward error `||L L^T - M_c||_2`.
 pub fn proves_positive_definite(
     a: impl AsRef<[f64]>,
     n: usize,
@@ -660,7 +654,7 @@ pub fn proves_positive_definite(
 ) -> Result<bool, SpdFactorError> {
     let a = Stored::new(a.as_ref(), n, order)?;
     Ok(in_default(|| {
-        completes_below_fn(n, shift, |i, j| a.at(i, j))
+        completes_below_fn(n, |_| shift, |i, j| a.at(i, j))
     }))
 }
 
@@ -676,7 +670,41 @@ pub fn proves_positive_definite_packed(
         return Err(SpdFactorError::Shape);
     }
     Ok(in_default(|| {
-        completes_below_fn(n, shift, |i, j| a[packed_index(i, j)])
+        completes_below_fn(n, |_| shift, |i, j| a[packed_index(i, j)])
+    }))
+}
+
+/// Proves that `A - diag(floor)` is strictly positive definite (`A > diag(floor)` in Loewner
+/// order), subtracting each `floor[j]` from `A_jj` without rounding error. `false` is no
+/// statement.
+pub fn proves_noise_floor(
+    a: impl AsRef<[f64]>,
+    n: usize,
+    order: StorageOrder,
+    floor: &[f64],
+) -> Result<bool, SpdFactorError> {
+    if floor.len() != n {
+        return Err(SpdFactorError::Shape);
+    }
+    let a = Stored::new(a.as_ref(), n, order)?;
+    Ok(in_default(|| {
+        completes_below_fn(n, |j| -floor[j], |i, j| a.at(i, j))
+    }))
+}
+
+/// Proves that `A - diag(floor)` is strictly positive definite from a row-major packed lower
+/// triangle of length `n * (n + 1) / 2`. `false` is no statement.
+pub fn proves_noise_floor_packed(
+    a_packed: impl AsRef<[f64]>,
+    n: usize,
+    floor: &[f64],
+) -> Result<bool, SpdFactorError> {
+    let a = a_packed.as_ref();
+    if packed_lower_len(n) != Some(a.len()) || floor.len() != n {
+        return Err(SpdFactorError::Shape);
+    }
+    Ok(in_default(|| {
+        completes_below_fn(n, |j| -floor[j], |i, j| a[packed_index(i, j)])
     }))
 }
 
@@ -740,45 +768,166 @@ pub fn packed_trsm_dot2(
     all_finite(x)
 }
 
-// A diagonal matrix of powers of two scales `A + shift I` to `M` with a diagonal in [1, 4), and
-// the factorization runs on `M - c I`. If it completes, then (Higham 2002, Theorem 10.3 with the
-// index of each inner product)
+// Rigorous outward upper bound on `||L L^T - M_c||_2 + ||E_scale||_2` for compensated `Dot2`
+// Cholesky (`Triangle::factor::<true>()`).
 //
-//     R^T R = M - c I + E,   |E_ij| <= d_i d_j,   d_j^2 = gamma_{j+2} / (1 - gamma_{j+2}) m_jj,
+// For every column `j < n` and row `i >= j`, FMA `TwoProd` + Knuth `TwoSum` satisfy
 //
-// for columns counted from 0, and `d_j^2 <= (j + 3) u m_jj` as long as `(j + 2) (j + 3) <= 2^52`.
-// The norm of `E` is at most `sum_j d_j^2 <= c`, and `x^T M x = |R x|^2 + x^T (c I - E) x` is
-// positive for every nonzero `x`, because the diagonal of `R` is. The factor on `c` covers the
-// rounding of the sum itself and at most `(n + 2) 2^-1074` of underflow in each entry.
-fn completes_below_fn(n: usize, shift: f64, entry: impl Fn(usize, usize) -> f64 + Sync) -> bool {
+//     |Delta_jj| <= 3.01 u L_jj^2 + gamma_{j+1}^2 S_jj + j eta,
+//     |Delta_ij| <= 2.01 u |L_ij| L_jj + gamma_{j+1}^2 S_ij + (j + 0.51 L_jj) eta,   i > j,
+//
+// where `S_ij <= 2 (|L||L^T|)_ij + |Delta_ij|` and `eta = 2^-1074`. With `beta = gamma_{n+1}^2`
+// and `H_ij = |L_ij| L_jj` (`i > j`), disjointness of `H` and `H^T` gives
+// `||H + H^T||_2 <= sqrt(2) ||H||_F`, so `2.01 sqrt(2) < 2.85`, and `|||L||L^T|||_2 <= ||L||_F^2`:
+//
+//     ||Delta||_2 + ||E_scale||_2 <= (1 / (1 - beta)) * (
+//         3.01 u max_j(L_jj^2) + 2.85 u ||H||_F + 2 beta ||L||_F^2 + n (n + 1 + max_j L_jj) eta
+//     ).
+fn dot2_total_bound(n: usize, diag_max_sq: f64, frob_sq: f64, h_frob: f64) -> f64 {
+    let u = unit_roundoff();
+    let eta = f64::from_bits(1);
+    let k_u = mul_up_nonneg((n + 1) as f64, u);
+    let denom = (1.0 - k_u).next_down();
+    if !(denom > 0.5 && denom.is_finite()) {
+        return f64::INFINITY;
+    }
+    let g = (k_u / denom).next_up();
+    let beta = mul_up_nonneg(g, g);
+    let one_minus_beta = (1.0 - beta).next_down();
+    if !(one_minus_beta > 0.5 && one_minus_beta.is_finite()) {
+        return f64::INFINITY;
+    }
+    let diag_term = mul_up_nonneg(mul_up_nonneg(3.01, u), diag_max_sq);
+    let off_term = mul_up_nonneg(mul_up_nonneg(2.85, u), h_frob);
+    let quad_term = mul_up_nonneg(mul_up_nonneg(2.0, beta), frob_sq);
+    let diag_max = if diag_max_sq == 0.0 {
+        0.0
+    } else {
+        sqrt_f64(diag_max_sq).next_up()
+    };
+    let uf_factor = add_up_nonneg(add_up_nonneg(n as f64, 1.0), diag_max);
+    let uf_term = mul_up_nonneg(mul_up_nonneg(n as f64, uf_factor), eta);
+    let num = add_up_nonneg(
+        add_up_nonneg(diag_term, off_term),
+        add_up_nonneg(quad_term, uf_term),
+    );
+    (num / one_minus_beta).next_up()
+}
+
+// A diagonal matrix of powers of two scales `A + diag(shift_at)` to `M` with a diagonal in [1, 4).
+// Tier 1 runs plain Cholesky on `M - c_tier1 I` with `c_tier1 = min(c_trace, c_pf)`.
+// Tier 2 falls back to compensated `Dot2` Cholesky on `M - c_dot2 I` (`c_dot2 = O(sqrt(n) u)`)
+// and verifies the exact outward a posteriori error bound `dot2_total_bound(L) <= c_dot2`.
+fn completes_below_fn(
+    n: usize,
+    shift_at: impl Fn(usize) -> f64,
+    entry: impl Fn(usize, usize) -> f64 + Sync,
+) -> bool {
+    if n == 0 {
+        return true;
+    }
     if n > 1 << 25 {
         return false;
     }
     let u = unit_roundoff();
-    // For each row the diagonal of `M` and the exponent of its scale.
+    // For each row: scaled lower bound on diagonal of `M`, and the exponent of its scale.
     let mut rows = vec![(0.0, 0_i32); n];
-    let mut c = 0.0;
+    let mut c_trace = 0.0_f64;
+    let mut min_diag = f64::INFINITY;
+    let mut max_diag = 0.0_f64;
+    let mut trace_m = 0.0_f64;
     for (j, row) in rows.iter_mut().enumerate() {
-        let (sum, error) = two_sum(entry(j, j), shift);
-        let diagonal = if error >= 0.0 { sum } else { sum.next_down() };
+        let a_jj = entry(j, j);
+        let s_j = shift_at(j);
+        if !a_jj.is_finite() || !s_j.is_finite() {
+            return false;
+        }
+        let (sum, error) = two_sum(a_jj, s_j);
+        let diagonal = if error.is_finite() && error >= 0.0 {
+            sum
+        } else {
+            sum.next_down()
+        };
         if !(sum < f64::INFINITY && diagonal >= f64::MIN_POSITIVE) {
             return false;
         }
         let scale = -((diagonal.to_bits() >> 52) as i32 - 1023).div_euclid(2);
         let diagonal = diagonal * pow2_normal(2 * scale);
         *row = (diagonal, scale);
-        c += (j + 3) as f64 * u * diagonal;
+        c_trace += (j + 3) as f64 * u * diagonal;
+        if diagonal < min_diag {
+            min_diag = diagonal;
+        }
+        if diagonal > max_diag {
+            max_diag = diagonal;
+        }
+        trace_m = add_up_nonneg(trace_m, diagonal);
     }
-    c *= 1.0 + 2.0 * (n + 8) as f64 * u;
+    c_trace *= 1.0 + 2.0 * (n + 8) as f64 * u;
+
+    // Rump (SIMAX 2026, Lemma 2.10): `||Phi||_2 = 1 / (4 sin^2(pi / (2(2n+1))))`
+    // satisfies `||Phi||_2 < 0.405285 * (n + 0.5)^2 + 0.1` for all `n >= 1`, plus `||e e^T||_2 = n`
+    // for the `+1` in `gamma_{min(i,j)+2}`.
+    let half_n = n as f64 + 0.5;
+    let pf_norm = add_up_nonneg(
+        add_up_nonneg(
+            mul_up_nonneg(0.405_285, mul_up_nonneg(half_n, half_n)),
+            n as f64,
+        ),
+        0.1,
+    );
+    let pf_safety = add_up_nonneg(1.0, mul_up_nonneg(3.0 * (n + 8) as f64, u));
+    let c_pf = mul_up_nonneg(
+        mul_up_nonneg(max_diag, mul_up_nonneg(pf_norm, u)),
+        pf_safety,
+    );
+    let c_tier1 = c_trace.min(c_pf);
+
+    if c_tier1 < min_diag {
+        let mut m = Triangle::from_fn(n, |i, j| {
+            let ((diagonal, down), (_, right)) = (rows[i], rows[j]);
+            if i == j {
+                (diagonal - c_tier1).next_down()
+            } else {
+                entry(i, j) * pow2_normal(down + right)
+            }
+        });
+        if m.factor::<false>().is_ok() {
+            return true;
+        }
+    }
+
+    // Tier 2: compensated `Dot2` Cholesky with `O(sqrt(n) u)` shift and a posteriori verification.
+    let h_est = if n <= 1 {
+        0.0
+    } else {
+        sqrt_f64(mul_up_nonneg(max_diag, trace_m)).next_up()
+    };
+    let c_dot2 = mul_up_nonneg(dot2_total_bound(n, max_diag, trace_m, h_est), 1.001);
+    if !(c_dot2.is_finite() && c_dot2 < min_diag) {
+        return false;
+    }
     let mut m = Triangle::from_fn(n, |i, j| {
         let ((diagonal, down), (_, right)) = (rows[i], rows[j]);
         if i == j {
-            (diagonal - c).next_down()
+            (diagonal - c_dot2).next_down()
         } else {
             entry(i, j) * pow2_normal(down + right)
         }
     });
-    m.factor::<false>().is_ok()
+    if m.factor::<true>().is_err() {
+        return false;
+    }
+    let Some((diag_max_sq, frob_sq, h_frob_sq)) = m.dot2_error_metrics() else {
+        return false;
+    };
+    let h_frob = if h_frob_sq == 0.0 {
+        0.0
+    } else {
+        sqrt_f64(h_frob_sq).next_up()
+    };
+    let verified_bound = dot2_total_bound(n, diag_max_sq, frob_sq, h_frob);
+    verified_bound.is_finite() && verified_bound <= c_dot2
 }
 
 fn all_finite(x: &[f64]) -> Result<(), SpdFactorError> {

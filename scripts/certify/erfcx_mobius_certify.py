@@ -11,11 +11,12 @@
 
 With t = (x - 3) / (x + 3) in [-1, 1], P(t) / Q(t) approximates
 
-- (x + 3) * erfcx(x) with polynomials of degree 11, for `erfcx_mobius_cert.json`, and
-- -(x + 3)^2 * erfcx'(x) with polynomials of degree 12, for `erfcx_deriv_mobius_cert.json`.
+- (x + 3) * erfcx(x) with polynomials of degree 11, for `erfcx_mobius_cert.json`,
+- -(x + 3)^2 * erfcx'(x) with polynomials of degree 12, for `erfcx_deriv_mobius_cert.json`, and
+- (x + 3) * erfcx(x) with degree 18 to resolve close roundings of erf and erfc.
 
 Neither function has a zero, and both have a finite limit at each end. A
-Chebyshev-Lawson fit in 70-digit arithmetic gives the coefficients, each as a sum of two
+Chebyshev-Lawson fit in 70-digit arithmetic (100 for degree 18) gives the coefficients, each as a sum of two
 binary64 numbers.
 
 The script reports the least value of |Q| on [-1, 1] and evaluates each quotient in
@@ -29,6 +30,7 @@ from __future__ import annotations
 import ctypes
 import json
 import math
+import struct
 from pathlib import Path
 
 import mpmath as mp
@@ -229,12 +231,14 @@ def derive(c_val: float, deg: int, power: int, exact, ends, name: str):
     deriv = [k * q_mono[k] for k in range(1, deg + 1)]
     crit = [mp.mpf(-1), mp.mpf(1)]
     if any(v != 0 for v in deriv):
-        for root in mp.polyroots(list(reversed(deriv))):
+        for root in mp.polyroots(list(reversed(deriv)), maxsteps=500, extraprec=128):
             if root.imag == 0 and -1 <= root.real <= 1:
                 crit.append(root.real)
     min_q = float(
-        min(abs(sum(q_mono[k] * (t**k) for k in range(deg + 1))) for t in crit)
+        min(sum(q_mono[k] * (t**k) for k in range(deg + 1)) for t in crit)
     )
+    if min_q <= 0:
+        raise ValueError("denominator has a zero in [-1, 1]")
     print(f"Mobius ({deg},{deg}) c={c_val}: exact max_rel={float(max_rel):.3e}, min Q(t)={min_q:.4f}")
 
     # Each coefficient as a sum of two binary64 numbers
@@ -312,10 +316,39 @@ def derive(c_val: float, deg: int, power: int, exact, ends, name: str):
         "q_hi_hex": [v.hex() for v in q_hi],
         "q_lo_hex": [v.hex() for v in q_lo],
     }
-    Path(__file__).with_name(f"{name}_mobius_cert.json").write_text(json.dumps(out, indent=2))
+    payload = json.dumps(out, indent=2)
+    if name == "erfcx_fine":
+        write_refinement(out)
+        payload += "\n"
+    Path(__file__).with_name(f"{name}_mobius_cert.json").write_text(payload)
+
+
+def write_refinement(fit: dict) -> None:
+    """Write the split coefficients as raw bits so every target loads the same values."""
+
+    def bits(x: str) -> str:
+        word = int.from_bytes(struct.pack(">d", float.fromhex(x)), "big")
+        return f"0x{word:019_x}"
+
+    path = Path(__file__).resolve().parents[2] / "crates/rgsafemath-core/src/special/erfcx_fine.rs"
+    lines = [
+        "// MIT License",
+        "// Copyright (c) 2026 Rohit Goswami",
+        "",
+        "// Coefficients from scripts/certify/erfcx_mobius_certify.py, in ascending order.",
+    ]
+    for label in ("p", "q"):
+        hi, lo = fit[f"{label}_hi_hex"], fit[f"{label}_lo_hex"]
+        lines.extend(("", f"pub(super) const {label.upper()}: [(u64, u64); {len(hi)}] = ["))
+        lines.extend(f"    ({bits(h)}, {bits(l)})," for h, l in zip(hi, lo, strict=True))
+        lines.append("];")
+    path.write_text("\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":
     limit = 1 / mp.sqrt(mp.pi)
     derive(3.0, 11, 1, erfcx_ref, (mp.mpf(3), limit), "erfcx")
     derive(3.0, 12, 2, slope_ref, (18 * limit, limit), "erfcx_deriv")
+    with mp.workdps(100):
+        limit = 1 / mp.sqrt(mp.pi)
+        derive(3.0, 18, 1, erfcx_ref, (mp.mpf(3), limit), "erfcx_fine")

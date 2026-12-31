@@ -307,6 +307,7 @@ jobs:
           cargo build --release -p rgsafemath-capi
           uv run --script scripts/certify/verify_ulp.py --lib target/release/librgsafemath.so --out /tmp/ulp_report.json
           uv run --script scripts/certify/exp_oracle.py target/release/librgsafemath.so
+          uv run --script scripts/certify/erf_oracle.py target/release/librgsafemath.so
           cargo build --release --locked -p rgsafemath-core --example interval_stream
           uv run --script scripts/certify/interval_oracle.py target/release/examples/interval_stream
           uv run --script scripts/certify/audit_v020_binary_ulp.py target/release/librgsafemath.so /tmp/binary_ulp_audit.json

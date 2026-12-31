@@ -28,6 +28,7 @@
 use alloc::{vec, vec::Vec};
 
 use crate::centered_crt::{ExactGemmSelect, exact_gemm_dispatch_into};
+use crate::cert::decode_f64;
 use crate::eft::{two_sum, unit_roundoff};
 use crate::environment::in_default;
 use crate::exact::largest;
@@ -36,6 +37,7 @@ use crate::lanes::packed::{Eight, Job, dispatch, fused};
 use crate::lanes::sum::{Acc, left_out, per_lane};
 use crate::repro::repro_dot;
 use crate::shared::for_rows;
+use crate::siam::{ldexp_f64, sqrt_f64};
 
 mod gram;
 
@@ -597,6 +599,436 @@ fn integer_dot(x: &[f64], y: &[f64], factors: [f64; 2]) -> f64 {
         sum += i128::from(integers[0] as i64) * i128::from(integers[1] as i64);
     }
     sum as f64
+}
+
+/// Twenty pairwise-coprime INT8-range moduli (`prod ~= 2^153.4`, `sqrt(P/2) ~= 2^76.2`),
+/// extending [`OZAKI_II_INT8_MODULI`] for certified Grade-B binary64 products at large `k`.
+pub const OZAKI_II_INT8_MODULI_20: [u32; 20] = [
+    256, 255, 253, 251, 247, 239, 233, 229, 227, 223, 217, 211, 199, 197, 193, 191, 181, 179, 173,
+    167,
+];
+
+/// Row/column quantization scaling policy for adaptive Ozaki Scheme II products.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum OzakiScalePolicy {
+    /// Classic Scheme II infinity-norm ceiling power-of-two scaling.
+    InfinityNorm = 0,
+    /// Scale-invariant Cauchy-Schwarz L2 shift `alpha_i` guaranteeing
+    /// `2^{alpha_i} ||x_i||_2 + 0.5 sqrt(k) < sqrt(P_N / 2)` with outward rounding.
+    CauchySchwarzL2 = 1,
+}
+
+/// Deterministic Grade-B modulus count plan for Ozaki Scheme II.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct OzakiAccuracyPlan {
+    /// Minimum number of leading moduli `N*` from the supplied pool.
+    pub moduli: usize,
+    /// Rigorous outward lower bound on `sqrt(P_{N*} / 2)`.
+    pub sqrt_half_p_lo: f64,
+    /// Rigorous outward upper bound on `2 eps + eps^2` where
+    /// `eps = sqrt(k) / (sqrt(P_{N*} / 2) - 0.5 sqrt(k))`.
+    pub rel_bound_factor: f64,
+    /// Whether `rel_bound_factor <= target_rel_tol` and `sqrt(P_{N*} / 2) > 0.5 sqrt(k)` hold.
+    pub feasible: bool,
+}
+
+/// Certified scale-invariant L2 shift and factored norm upper bound of a finite slice.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OzakiCsShift {
+    /// Power-of-two shift `alpha = a_base - e_max` applied before integer rounding.
+    pub shift: i32,
+    /// Base shift `a_base` of the unit-exponent normalized vector (independent of `2^m` scaling).
+    pub base_shift: i32,
+    /// Exact normalized binary exponent `e_max` of `max_t |x_t|` (`0` for an all-zero slice).
+    pub max_exp: i32,
+    /// Outward upper bound on `||x||_2 * 2^{-max_exp}` (`0.0` for an all-zero slice).
+    pub norm_scaled_up: f64,
+}
+
+#[inline(always)]
+fn add_up_pos(a: f64, b: f64) -> f64 {
+    if a == 0.0 {
+        b
+    } else if b == 0.0 {
+        a
+    } else {
+        (a + b).next_up()
+    }
+}
+
+#[inline(always)]
+fn mul_up_pos(a: f64, b: f64) -> f64 {
+    if a == 0.0 || b == 0.0 {
+        0.0
+    } else {
+        (a * b).next_up()
+    }
+}
+
+/// Exact integer `floor(log2(x))` for positive finite `x`.
+#[inline(always)]
+fn floor_log2_pos(x: f64) -> i32 {
+    let (_, sig, exp) = decode_f64(x);
+    exp + (63 - sig.leading_zeros() as i32)
+}
+
+/// Nearest integer to `y` (ties to even), exact for `|y| >= 2^52`.
+#[inline(always)]
+fn round_to_integer_f64(y: f64) -> f64 {
+    const TWO52: f64 = (1_u64 << 52) as f64;
+    let ay = y.abs();
+    if ay >= TWO52 {
+        y
+    } else {
+        let r = (ay + TWO52) - TWO52;
+        if y.is_sign_negative() && r != 0.0 {
+            -r
+        } else {
+            r
+        }
+    }
+}
+
+/// Rigorous outward lower bound on `sqrt(prod(moduli) / 2)` without intermediate overflow.
+///
+/// Returns `None` if `moduli` is empty, contains any entry `< 2`, or if `sqrt(P / 2)` overflows
+/// `f64::MAX`.
+#[must_use]
+pub fn ozaki2_sqrt_half_product_lo(moduli: &[u32]) -> Option<f64> {
+    if moduli.is_empty() {
+        return None;
+    }
+    let mut mant = 1.0_f64;
+    let mut exp: i32 = 0;
+    for &m in moduli {
+        if m < 2 {
+            return None;
+        }
+        mant = (mant * f64::from(m)).next_down();
+        while mant >= 2.0 {
+            mant *= 0.5;
+            exp = exp.checked_add(1)?;
+        }
+    }
+    // P >= mant * 2^exp => P / 2 >= mant * 2^(exp - 1).
+    let half_exp = exp.checked_sub(1)?;
+    let (radicand, root_exp) = if half_exp.rem_euclid(2) == 0 {
+        (mant, half_exp / 2)
+    } else {
+        (2.0 * mant, (half_exp - 1) / 2)
+    };
+    let root_mant = sqrt_f64(radicand).next_down();
+    let res = ldexp_f64(root_mant, root_exp);
+    if res.is_finite() && res > 0.0 {
+        Some(res)
+    } else {
+        None
+    }
+}
+
+/// Deterministic Grade-B modulus count planner `N*(target_rel_tol, k)`.
+///
+/// Selects the smallest prefix `moduli_pool[..N*]` whose rigorous Cauchy-Schwarz quantization
+/// forward-error factor satisfies
+/// `2 eps + eps^2 <= target_rel_tol` where `eps = sqrt(k) / (sqrt(P_N / 2) - 0.5 sqrt(k))`,
+/// guaranteeing both zero modular wrap and certified forward accuracy
+/// `|(C_hat - A B)_ij| <= target_rel_tol * ||a_i||_2 ||b_j||_2 + u |C_hat_ij|`.
+#[must_use]
+pub fn plan_ozaki2_moduli(target_rel_tol: f64, k: usize, moduli_pool: &[u32]) -> OzakiAccuracyPlan {
+    if moduli_pool.is_empty() || !(target_rel_tol.is_finite() && target_rel_tol > 0.0) {
+        return OzakiAccuracyPlan {
+            moduli: 0,
+            sqrt_half_p_lo: 0.0,
+            rel_bound_factor: f64::INFINITY,
+            feasible: false,
+        };
+    }
+    let sqrt_k_up = if k == 0 {
+        0.0
+    } else {
+        sqrt_f64(k as f64).next_up()
+    };
+    let slack_up = if sqrt_k_up == 0.0 {
+        0.0
+    } else {
+        (0.5 * sqrt_k_up).next_up()
+    };
+
+    let mut last = OzakiAccuracyPlan {
+        moduli: moduli_pool.len(),
+        sqrt_half_p_lo: 0.0,
+        rel_bound_factor: f64::INFINITY,
+        feasible: false,
+    };
+
+    for n in 1..=moduli_pool.len() {
+        let Some(bhp_lo) = ozaki2_sqrt_half_product_lo(&moduli_pool[..n]) else {
+            break;
+        };
+        if bhp_lo <= slack_up {
+            last = OzakiAccuracyPlan {
+                moduli: n,
+                sqrt_half_p_lo: bhp_lo,
+                rel_bound_factor: f64::INFINITY,
+                feasible: false,
+            };
+            continue;
+        }
+        let denom_lo = (bhp_lo - slack_up).next_down();
+        if !(denom_lo > 0.0 && denom_lo.is_finite()) {
+            continue;
+        }
+        let eps_up = if sqrt_k_up == 0.0 {
+            0.0
+        } else {
+            (sqrt_k_up / denom_lo).next_up()
+        };
+        let factor_up = add_up_pos(mul_up_pos(2.0, eps_up), mul_up_pos(eps_up, eps_up));
+        let feasible = factor_up.is_finite() && factor_up <= target_rel_tol;
+        last = OzakiAccuracyPlan {
+            moduli: n,
+            sqrt_half_p_lo: bhp_lo,
+            rel_bound_factor: factor_up,
+            feasible,
+        };
+        if feasible {
+            return last;
+        }
+    }
+    last
+}
+
+/// Computes the exact scale-invariant Cauchy-Schwarz shift `alpha` for slice `x` against a lower
+/// bound `sqrt_half_p_lo <= sqrt(P / 2)`.
+///
+/// For every finite nonzero vector `x` and exact power of two `2^m` keeping entries normal,
+/// `shift(2^m x) == shift(x) - m` bit for bit, and the rounded integer vector
+/// `q_t = round(2^shift x_t)` satisfies `||q||_2 < sqrt(P / 2)`.
+///
+/// Returns `None` if `x` contains a non-finite entry or if `sqrt_half_p_lo <= 0.5 sqrt(x.len())`.
+#[must_use]
+pub fn ozaki2_certified_cs_shift(x: &[f64], sqrt_half_p_lo: f64) -> Option<OzakiCsShift> {
+    if !(sqrt_half_p_lo.is_finite() && sqrt_half_p_lo > 0.0) {
+        return None;
+    }
+    let k = x.len();
+    let sqrt_k_up = if k == 0 {
+        0.0
+    } else {
+        sqrt_f64(k as f64).next_up()
+    };
+    let round_slack_up = if sqrt_k_up == 0.0 {
+        0.0
+    } else {
+        (0.5 * sqrt_k_up).next_up()
+    };
+    if sqrt_half_p_lo <= round_slack_up {
+        return None;
+    }
+
+    let mut max_abs = 0.0_f64;
+    for &v in x {
+        if !v.is_finite() {
+            return None;
+        }
+        let av = v.abs();
+        if av > max_abs {
+            max_abs = av;
+        }
+    }
+    if max_abs == 0.0 {
+        return Some(OzakiCsShift {
+            shift: 0,
+            base_shift: 0,
+            max_exp: 0,
+            norm_scaled_up: 0.0,
+        });
+    }
+
+    let max_exp = floor_log2_pos(max_abs);
+    let eta = f64::from_bits(1);
+    let mut sumsq_up = 0.0_f64;
+    for &v in x {
+        if v == 0.0 {
+            continue;
+        }
+        let s = ldexp_f64(v.abs(), -max_exp);
+        let sq = if s == 0.0 { eta } else { mul_up_pos(s, s) };
+        sumsq_up = add_up_pos(sumsq_up, sq);
+    }
+    let norm_scaled_up = sqrt_f64(sumsq_up).next_up();
+    if !(norm_scaled_up.is_finite() && norm_scaled_up > 0.0) {
+        return None;
+    }
+
+    let target_lo = (sqrt_half_p_lo - round_slack_up).next_down();
+    if !(target_lo > 0.0 && target_lo.is_finite()) {
+        return None;
+    }
+    let mut base_shift = floor_log2_pos(target_lo) - floor_log2_pos(norm_scaled_up);
+    let fits = |ab: i32| -> bool {
+        let scaled = ldexp_f64(norm_scaled_up, ab);
+        if !scaled.is_finite() {
+            return false;
+        }
+        add_up_pos(scaled, round_slack_up) < sqrt_half_p_lo
+    };
+    while !fits(base_shift) {
+        base_shift = base_shift.checked_sub(1)?;
+    }
+    while base_shift < 1020 && fits(base_shift + 1) {
+        base_shift += 1;
+    }
+    let shift = base_shift.checked_sub(max_exp)?;
+    Some(OzakiCsShift {
+        shift,
+        base_shift,
+        max_exp,
+        norm_scaled_up,
+    })
+}
+
+/// Adaptive Ozaki Scheme II matrix product `C = A * B` using either classic infinity-norm scaling
+/// or Theorem 1.1/1.2 scale-invariant Cauchy-Schwarz L2 scaling with a deterministic modulus plan.
+///
+/// When `policy == OzakiScalePolicy::InfinityNorm`, delegates directly to [`ozaki2_gemm`].
+/// When `policy == OzakiScalePolicy::CauchySchwarzL2`, quantizes every row of `A` and column of
+/// `B` to integers satisfying `||q||_2 < sqrt(P_{N*} / 2)` for `plan`, computes the exact integer
+/// product rounded once, rescales by `2^{-(alpha_i + beta_j)}`, and attaches rigorous entrywise
+/// outward forward-error bounds when `mode == OzakiMode::Certified`.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn ozaki2_gemm_adaptive(
+    a: &[f64],
+    b: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    mode: OzakiMode,
+    policy: OzakiScalePolicy,
+    plan: OzakiAccuracyPlan,
+) -> OzakiGemm {
+    assert_eq!(a.len(), m * k, "ozaki2_gemm_adaptive: a.len() != m * k");
+    assert_eq!(b.len(), k * n, "ozaki2_gemm_adaptive: b.len() != k * n");
+    if policy == OzakiScalePolicy::InfinityNorm {
+        return ozaki2_gemm(a, b, m, k, n, mode);
+    }
+    if m == 0 || n == 0 || k == 0 {
+        let abs_bound = (mode == OzakiMode::Certified).then(|| vec![0.0; m * n]);
+        return OzakiGemm {
+            value: vec![0.0; m * n],
+            abs_bound,
+            m,
+            n,
+            moduli: 0,
+            sigma: SIGMA,
+        };
+    }
+
+    in_default(|| {
+        let mut value = vec![0.0_f64; m * n];
+        let mut abs_bound = (mode == OzakiMode::Certified).then(|| vec![0.0_f64; m * n]);
+
+        let sqrt_k_up = sqrt_f64(k as f64).next_up();
+        let round_slack_up = (0.5 * sqrt_k_up).next_up();
+        let bhp_lo = plan.sqrt_half_p_lo;
+
+        let row_shifts: Vec<Option<OzakiCsShift>> = (0..m)
+            .map(|i| ozaki2_certified_cs_shift(&a[i * k..(i + 1) * k], bhp_lo))
+            .collect();
+        let mut col_buf = vec![0.0_f64; k];
+        let col_shifts: Vec<Option<OzakiCsShift>> = (0..n)
+            .map(|j| {
+                for (t, slot) in col_buf.iter_mut().enumerate() {
+                    *slot = b[t * n + j];
+                }
+                ozaki2_certified_cs_shift(&col_buf, bhp_lo)
+            })
+            .collect();
+
+        let mut qa = vec![0.0_f64; m * k];
+        for (i, rs) in row_shifts.iter().enumerate() {
+            if let Some(s) = rs
+                && s.norm_scaled_up > 0.0
+            {
+                let src = &a[i * k..(i + 1) * k];
+                let dst = &mut qa[i * k..(i + 1) * k];
+                for (d, &x) in dst.iter_mut().zip(src) {
+                    *d = round_to_integer_f64(ldexp_f64(x, s.shift));
+                }
+            }
+        }
+        let mut qb = vec![0.0_f64; k * n];
+        for (j, cs) in col_shifts.iter().enumerate() {
+            if let Some(s) = cs
+                && s.norm_scaled_up > 0.0
+            {
+                for (t, row) in qb.chunks_exact_mut(n).enumerate() {
+                    row[j] = round_to_integer_f64(ldexp_f64(b[t * n + j], s.shift));
+                }
+            }
+        }
+
+        let dispatch_ok =
+            exact_gemm_dispatch_into(&qa, &qb, m, k, n, ExactGemmSelect::Auto, &mut value).is_ok();
+        let eta = f64::from_bits(1);
+
+        for (i, rs) in row_shifts.iter().enumerate() {
+            for (j, cs) in col_shifts.iter().enumerate() {
+                let idx = i * n + j;
+                if dispatch_ok && let (Some(r), Some(c)) = (rs, cs) {
+                    if r.norm_scaled_up == 0.0 || c.norm_scaled_up == 0.0 {
+                        value[idx] = 0.0;
+                        if let Some(ref mut bounds) = abs_bound {
+                            bounds[idx] = 0.0;
+                        }
+                        continue;
+                    }
+                    let total_shift = r.shift.saturating_add(c.shift);
+                    let rescaled = ldexp_f64(value[idx], -total_shift) + 0.0;
+                    if rescaled.is_finite() {
+                        value[idx] = rescaled;
+                        if let Some(ref mut bounds) = abs_bound {
+                            let da_scaled = ldexp_f64(round_slack_up, -r.base_shift).next_up();
+                            let db_scaled = ldexp_f64(round_slack_up, -c.base_shift).next_up();
+                            let q_scaled = add_up_pos(
+                                add_up_pos(
+                                    mul_up_pos(da_scaled, c.norm_scaled_up),
+                                    mul_up_pos(db_scaled, r.norm_scaled_up),
+                                ),
+                                mul_up_pos(da_scaled, db_scaled),
+                            );
+                            let q_err = ldexp_f64(q_scaled, r.max_exp + c.max_exp).next_up();
+                            let out_err = add_up_pos(mul_up_pos(U, rescaled.abs()), eta);
+                            bounds[idx] = add_up_pos(q_err, out_err);
+                        }
+                        continue;
+                    }
+                }
+                // Non-finite input, infeasible modulus plan, or overflow: fall back to exact dot.
+                for (t, slot) in col_buf.iter_mut().enumerate() {
+                    *slot = b[t * n + j];
+                }
+                let exact = repro_dot(&a[i * k..(i + 1) * k], &col_buf);
+                value[idx] = exact;
+                if let Some(ref mut bounds) = abs_bound {
+                    bounds[idx] = error_once(exact);
+                }
+            }
+        }
+
+        OzakiGemm {
+            value,
+            abs_bound,
+            m,
+            n,
+            moduli: plan.moduli,
+            sigma: SIGMA,
+        }
+    })
 }
 
 /// Ozaki Scheme II inner product of two binary64 slices.
@@ -1391,6 +1823,169 @@ mod tests {
                 .expect("spawn 2 MiB stack thread")
                 .join()
                 .expect("narrow ozaki2_gemm overflowed 2 MiB stack");
+        }
+    }
+
+    #[test]
+    fn int8_moduli_20_are_pairwise_coprime_and_sqrt_bound_is_sound() {
+        fn gcd(mut a: u32, mut b: u32) -> u32 {
+            while b != 0 {
+                let r = a % b;
+                a = b;
+                b = r;
+            }
+            a
+        }
+        for (i, &mi) in OZAKI_II_INT8_MODULI_20.iter().enumerate() {
+            assert!(mi >= 2);
+            for &mj in &OZAKI_II_INT8_MODULI_20[(i + 1)..] {
+                assert_eq!(gcd(mi, mj), 1, "moduli {mi} and {mj} not coprime");
+            }
+        }
+        // Check sqrt_half_p_lo^2 <= P_N / 2 against exact u128 products for N = 1..=16.
+        let mut prod: u128 = 1;
+        for (idx, &m) in OZAKI_II_INT8_MODULI_20[..16].iter().enumerate() {
+            prod *= u128::from(m);
+            let lo = ozaki2_sqrt_half_product_lo(&OZAKI_II_INT8_MODULI_20[..=idx]).unwrap();
+            let half_p = (prod / 2) as f64;
+            assert!(lo > 0.0 && lo * lo <= half_p, "N = {}", idx + 1);
+            // Tight within a few ULPs.
+            assert!(lo >= half_p.sqrt() * (1.0 - 1e-13), "N = {}", idx + 1);
+        }
+        assert_eq!(ozaki2_sqrt_half_product_lo(&[]), None);
+        assert_eq!(ozaki2_sqrt_half_product_lo(&[1, 255]), None);
+    }
+
+    #[test]
+    fn grade_b_moduli_planner_selects_exact_minimum_count() {
+        for &k in &[16usize, 256, 1024, 16_384] {
+            let p_fp32 = plan_ozaki2_moduli(1e-6, k, &OZAKI_II_INT8_MODULI_20);
+            let p_mid = plan_ozaki2_moduli(1e-12, k, &OZAKI_II_INT8_MODULI_20);
+            let p_fp64 = plan_ozaki2_moduli(U, k, &OZAKI_II_INT8_MODULI_20);
+            assert!(p_fp32.feasible && p_fp32.rel_bound_factor <= 1e-6);
+            assert!(p_mid.feasible && p_mid.rel_bound_factor <= 1e-12);
+            assert!(p_fp64.feasible && p_fp64.rel_bound_factor <= U);
+            assert!(p_fp32.moduli < p_mid.moduli && p_mid.moduli < p_fp64.moduli);
+            // Prefix N* - 1 must not satisfy target_rel_tol.
+            let prev = plan_ozaki2_moduli(U, k, &OZAKI_II_INT8_MODULI_20[..p_fp64.moduli - 1]);
+            assert!(
+                !prev.feasible,
+                "N* = {} was not minimal for k = {k}",
+                p_fp64.moduli
+            );
+        }
+        assert!(!plan_ozaki2_moduli(0.0, 64, &OZAKI_II_INT8_MODULI_20).feasible);
+        assert!(!plan_ozaki2_moduli(f64::NAN, 64, &OZAKI_II_INT8_MODULI_20).feasible);
+    }
+
+    #[test]
+    fn cauchy_schwarz_shift_is_scale_invariant_and_never_wraps() {
+        let mut bits = Bits(77);
+        let plan = plan_ozaki2_moduli(1e-12, 128, &OZAKI_II_INT8_MODULI_20);
+        assert!(plan.feasible);
+        let bhp = plan.sqrt_half_p_lo;
+
+        for kind in 0..4 {
+            let x: Vec<f64> = (0..128)
+                .map(|t| match kind {
+                    0 => 1.0,
+                    1 if t == 17 => 1.0,
+                    1 => 1e-8 * bits.number(4),
+                    2 => bits.number(12) * ldexp_f64(1.0, -(t % 20)),
+                    _ => {
+                        if t % 2 == 0 {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    }
+                })
+                .collect();
+            let base = ozaki2_certified_cs_shift(&x, bhp).expect("valid shift");
+            // Exact zero-wrap check on the quantized integer vector: ||q||_2 < sqrt(P/2).
+            let q_norm_sq: f64 = x
+                .iter()
+                .map(|&v| {
+                    let q = round_to_integer_f64(ldexp_f64(v, base.shift));
+                    q * q
+                })
+                .sum();
+            assert!(
+                sqrt_f64(q_norm_sq) < bhp,
+                "quantized norm wrapped for kind {kind}"
+            );
+
+            // Theorem 1.1: exact power-of-two scale invariance across extreme normal exponents.
+            for &m in &[-300i32, -53, -1, 1, 53, 300] {
+                let scaled: Vec<f64> = x.iter().map(|&v| ldexp_f64(v, m)).collect();
+                let got = ozaki2_certified_cs_shift(&scaled, bhp).expect("scaled shift");
+                assert_eq!(got.base_shift, base.base_shift, "kind {kind}, m = {m}");
+                assert_eq!(got.shift, base.shift - m, "kind {kind}, m = {m}");
+            }
+        }
+        assert_eq!(ozaki2_certified_cs_shift(&[1.0, f64::NAN], bhp), None);
+        assert_eq!(ozaki2_certified_cs_shift(&[1.0; 16], 1.5), None);
+    }
+
+    #[test]
+    fn adaptive_ozaki2_gemm_certifies_forward_error_and_preserves_scaling() {
+        let mut bits = Bits(99);
+        let (m, k, n) = (9, 96, 7);
+        let mut a = entries(&mut bits, m, k, 14);
+        let b = entries(&mut bits, k, n, 14);
+        // Inject a localized heavy spike in row 0 so Cauchy-Schwarz L2 beats InfinityNorm.
+        for v in &mut a[1..k] {
+            *v *= 1e-6;
+        }
+        a[0] = 100.0;
+
+        for &tol in &[1e-6, 1e-12, U] {
+            let plan = plan_ozaki2_moduli(tol, k, &OZAKI_II_INT8_MODULI_20);
+            assert!(plan.feasible);
+            let res = ozaki2_gemm_adaptive(
+                &a,
+                &b,
+                m,
+                k,
+                n,
+                OzakiMode::Certified,
+                OzakiScalePolicy::CauchySchwarzL2,
+                plan,
+            );
+            let bounds = res.abs_bound.as_ref().unwrap();
+            for i in 0..m {
+                for j in 0..n {
+                    let col = column(&b, n, j);
+                    let exact = exact_dot_f64(&a[i * k..(i + 1) * k], &col);
+                    let err = (res.value[i * n + j] - exact).abs();
+                    assert!(
+                        err <= bounds[i * n + j],
+                        "tol={tol:e} ({i},{j}): err {err:e} > bound {:e}",
+                        bounds[i * n + j]
+                    );
+                }
+            }
+
+            // Exact power-of-two scaling invariance of adaptive output.
+            let a_scaled: Vec<f64> = a.iter().map(|&v| ldexp_f64(v, 37)).collect();
+            let b_scaled: Vec<f64> = b.iter().map(|&v| ldexp_f64(v, -61)).collect();
+            let res_s = ozaki2_gemm_adaptive(
+                &a_scaled,
+                &b_scaled,
+                m,
+                k,
+                n,
+                OzakiMode::Accurate,
+                OzakiScalePolicy::CauchySchwarzL2,
+                plan,
+            );
+            for (v, vs) in res.value.iter().zip(&res_s.value) {
+                assert_eq!(
+                    vs.to_bits(),
+                    ldexp_f64(*v, 37 - 61).to_bits(),
+                    "adaptive output broke exact power-of-two scaling at tol={tol:e}"
+                );
+            }
         }
     }
 }

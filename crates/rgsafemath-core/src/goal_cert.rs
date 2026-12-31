@@ -43,8 +43,8 @@
 //! small part of the width. If the entries of `K` are right to a few units of roundoff `u`, a floor
 //! that is lower than `N` by a few `n u` times the largest of them has no such fault. The
 //! intervals are almost the same. [`crate::proves_positive_definite`] proves a floor `s I` with the
-//! shift `-s`, and any other one if it gets `K` with a diagonal from which the floor is
-//! subtracted.
+//! shift `-s`, and [`crate::proves_noise_floor`] proves any diagonal floor `D` without rounding
+//! error in `K_jj - d_j`.
 //!
 //! A matrix `K` that is not symmetric stands for `(K + K^T) / 2`, and what differs in `K X` widens
 //! the intervals.

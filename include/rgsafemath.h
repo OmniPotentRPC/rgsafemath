@@ -1254,6 +1254,67 @@ int32_t rgsafemath_ozaki_fp8_e5m2_gemm(
     const double *a, const double *b, size_t m, size_t k, size_t n,
     size_t slices, double *out_val, double *out_bound);
 
+/* Rectangular assignment. A null config, and a zero-initialized config, are the
+ * default: minimize, crossover at 98, matching only, reject non-finite entries,
+ * fall back when Kuhn-Munkres gives up, and repair a coarse walk.
+ * objective: 0 minimize, 1 maximize.
+ * solver: 0 crossover, 1 Kuhn-Munkres, 2 shortest paths.
+ * crossover_from: 0 means 98. Any other value is that square order.
+ * detail: 0 matching, 1 uniqueness, 2 certificate.
+ * non_finite: 0 reject, 1 forbid +inf under minimize and -inf under maximize.
+ * stall: 0 fall back to shortest paths, 1 refuse.
+ * guard: 0 repair, 1 preserve the unguarded walk.
+ * costs has rows * columns entries. matched_rows and matched_columns need
+ * matched_cap >= min(rows, columns) entries. matched_count and total are required.
+ * unique, solver_used, the dual pointers, has_certificate, and non_finite_index
+ * may be null. When the smaller side is not empty, a non-null row_duals has rows
+ * entries and a non-null column_duals has columns entries. An empty side does not
+ * read either dual pointer, and it returns no pairs.
+ * Written buffers do not overlap each other or costs.
+ * unique receives -1, 0, or 1. solver_used receives 1 or 2. has_certificate
+ * receives 1 only when a certificate exists, and only then are the dual buffers
+ * written. A unique value of 1 can leave has_certificate at 0.
+ * For a maximum, those duals are the duals of the negated costs.
+ * A matched sum that is not finite is still status 0.
+ * RGSAFEMATH_ERR_SHAPE: the dimension product overflows, or matched_cap is short.
+ * RGSAFEMATH_ERR_RANGE: the solver's arithmetic left binary64.
+ * RGSAFEMATH_ERR_PIVOT: no matching of the smaller side exists.
+ * RGSAFEMATH_ERR_NOT_CONVERGED: Kuhn-Munkres gave up.
+ * RGSAFEMATH_ERR_INVALID_ARG: a pointer, an overlap, an enumerator, a refused
+ * non-finite entry, or a solver that does not apply. non_finite_index is written
+ * only for a refused non-finite entry, and then receives that row-major index. */
+#define RGSAFEMATH_ASSIGN_MINIMIZE 0
+#define RGSAFEMATH_ASSIGN_MAXIMIZE 1
+#define RGSAFEMATH_ASSIGN_CROSSOVER 0
+#define RGSAFEMATH_ASSIGN_KUHN_MUNKRES 1
+#define RGSAFEMATH_ASSIGN_SHORTEST_PATHS 2
+#define RGSAFEMATH_ASSIGN_MATCHING 0
+#define RGSAFEMATH_ASSIGN_UNIQUENESS 1
+#define RGSAFEMATH_ASSIGN_CERTIFICATE 2
+#define RGSAFEMATH_ASSIGN_REJECT 0
+#define RGSAFEMATH_ASSIGN_FORBID 1
+#define RGSAFEMATH_ASSIGN_FALLBACK 0
+#define RGSAFEMATH_ASSIGN_REFUSE 1
+#define RGSAFEMATH_ASSIGN_REPAIR 0
+#define RGSAFEMATH_ASSIGN_PRESERVE 1
+
+typedef struct rgsafemath_assignment_config {
+    int32_t objective;
+    int32_t solver;
+    uint32_t crossover_from;
+    int32_t detail;
+    int32_t non_finite;
+    int32_t stall;
+    int32_t guard;
+} rgsafemath_assignment_config_t;
+
+int32_t rgsafemath_solve_assignment(
+    const double *costs, size_t rows, size_t columns,
+    const rgsafemath_assignment_config_t *config, size_t *matched_rows,
+    size_t *matched_columns, size_t matched_cap, size_t *matched_count, double *total,
+    int32_t *unique, int32_t *solver_used, double *row_duals, double *column_duals,
+    int32_t *has_certificate, size_t *non_finite_index);
+
 #ifdef __cplusplus
 }
 #endif

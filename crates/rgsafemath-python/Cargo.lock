@@ -242,6 +242,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rgsafemath-algo"
+version = "0.26.0"
+dependencies = [
+ "rgsafemath-core",
+]
+
+[[package]]
 name = "rgsafemath-core"
 version = "0.26.0"
 dependencies = [
@@ -254,6 +261,7 @@ version = "0.26.0"
 dependencies = [
  "numpy",
  "pyo3",
+ "rgsafemath-algo",
  "rgsafemath-core",
 ]
 

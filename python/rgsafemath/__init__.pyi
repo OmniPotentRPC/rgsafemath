@@ -20,6 +20,16 @@ DispatchPolicyName: TypeAlias = Literal[
 ]
 
 @type_check_only
+class AssignmentReport(TypedDict):
+    rows: list[int]
+    columns: list[int]
+    total: float
+    unique: bool | None
+    solver: Literal["kuhn_munkres", "shortest_paths"]
+    row_duals: list[float] | None
+    column_duals: list[float] | None
+
+@type_check_only
 class GevRefineReport(TypedDict):
     x: NDArray[np.float64]
     lam: NDArray[np.float64]
@@ -193,6 +203,19 @@ def sinhcosh_certified(x: float) -> tuple[float, float]:
 
 def sinpi_certified(x: float) -> float:
     """``sin(pi * x)``, exactly zero for an integer ``x``."""
+
+def solve_assignment(
+    costs: ArrayLike,
+    *,
+    objective: Literal["minimize", "maximize"] = "minimize",
+    solver: Literal["crossover", "kuhn_munkres", "shortest_paths"] = "crossover",
+    crossover_from: int = 98,
+    detail: Literal["matching", "uniqueness", "certificate"] = "matching",
+    non_finite: Literal["reject", "forbid"] = "reject",
+    stall: Literal["refuse", "fallback"] = "fallback",
+    guard: Literal["repair", "preserve"] = "repair",
+) -> AssignmentReport:
+    """Matching of the rows of ``costs`` to distinct columns."""
 
 def solve_quadratic_real(a: float, b: float, c: float) -> tuple[float, float] | None:
     """Real solutions ``(low, high)`` of ``a * x**2 + b * x + c = 0``, or None without any."""
@@ -1221,6 +1244,7 @@ __all__ = [
     "sinhcosh_certified_slice",
     "sinpi_certified",
     "sinpi_certified_slice",
+    "solve_assignment",
     "solve_quadratic_real",
     "spd_factor_ozaki_adaptive",
     "spd_solve_refine",

@@ -480,6 +480,8 @@ Other parts of the library are not in every language:
 - =fused_norm_dot= and =place_local= are in Rust and C11.
 - The functions for frames, the batches of distances, and the Simpson rule are
   in Rust.
+- The Horn spectrum is in Rust only.
+- Assignment is in Rust, C11, and Python.
 
 | Family | Rust | C11 | C++20 | Fortran 2008 | Python |
 |--------+------+-----+-------+--------------+--------|
@@ -588,6 +590,9 @@ The functions of =frameops=, =batchgeom= and =binary128= are the exception.
   =frame_exact_sqdist=.
   Two frames: =frame_rmsd=, =frame_rotate=, =frame_kabsch_rotation=,
   =frame_singular_values=.
+  Horn spectrum: =frame_horn_spectrum=, =FrameSpectrum=,
+  =frame_quaternion_rotation=, and =frame_symmetric_eigen=.
+  The Horn spectrum section below states the order and the NaN rule.
 - =rgsafemath_core::batchgeom=: squared distances and wraps of many rows.
   Open cell: =open_dist2_many= and =open_pair_distances=.
   Orthorhombic cell: =dist2_ortho_many=, =dist2_ortho_pairs=, =wrap_ortho_many=.
@@ -1395,3 +1400,67 @@ Code 0 is the magnitude minimum, 1 the mask, and 2 the rescan.
 Code 3 is the repaired step, 4 the dropped-product mask, and 5 the xored bits.
 Any other code, and an omitted code, selects the repaired step.
 Lane and block shares stay on Knuth's two-sum and do not read that code.
+
+* Horn spectrum
+
+=frame_horn_spectrum= returns =FrameSpectrum= for the covariance =H= of
+=frame_kabsch_rotation=.
+=H[j][k]= is the sum over =i= of =w_i * a_i[j] * b_i[k]=.
+The rotation =R= brings the rows =b_i R= onto the rows =a_i=.
+=values= holds four eigenvalues in descending order, in the units of =H=.
+=vectors[k]= is the quaternion =(w, x, y, z)= of =values[k]=.
+Read as a map of column vectors, =R= is the standard right-handed (Hamilton)
+rotation matrix of the stored quaternion =(w, x, y, z)=.
+Because =R= multiplies rows from the right, the stored quaternion equals the
+right-handed quaternion of the inverse rotation, which takes =a_i= onto =b_i=.
+The right-handed quaternion of the rotation from =b_i= onto =a_i= is its
+conjugate =(w, -x, -y, -z)=.
+For example, a right-handed quarter turn about =z= from =b = (1, 0, 0)= onto
+=a = (0, 1, 0)= is stored as =(sqrt(1/2), 0, 0, -sqrt(1/2))=.
+Each eigenvalue is =trace(H R)= of its quaternion.
+The last eigenpair is the proper rotation =R= of the best improper map =-R=.
+=rotation(k)= is the row-form matrix of quaternion =k=, and =k= above 3 returns
+NaN.
+=frame_quaternion_rotation= maps one quaternion to the same matrix.
+=signed_singular_values= returns =s0=, =s1=, and =s2=, with =s0= at least =s1=
+and =s1= at least =s2=.
+=s2= is negative when the determinant of =H= is negative.
+A zero matrix gives four zero values, and =rotation(0)= is the identity.
+An entry that is not finite gives NaN in every value and every vector.
+The solver scales =H= by a power of two and scales the eigenvalues back.
+Multiplying =H= by a power of two leaves the vectors unchanged when every
+nonzero entry of the product stays normal.
+The vectors are unit length and orthonormal, including inside a tie.
+The first nonzero component of each vector is positive.
+Exact ties keep that sign and a fixed order.
+When the largest eigenvalue is separated from the next, that eigenpair agrees
+with =frame_kabsch_rotation=.
+The tests reject an eigenvalue error above 32 roundoff units.
+A unit is roundoff of the largest absolute entry.
+They reject a residual above the same bound.
+The functions do not allocate and do not panic.
+=frame_symmetric_eigen= solves the leading =n= by =n= block of a symmetric
+matrix, =n= at most 4, and reads the upper triangle.
+It is the block solve used when a frame alignment refits a tie.
+It is not a general symmetric eigensolver.
+Values past that block are zero, and the matching vectors are unit vectors.
+=n= above 4, or an entry that is not finite, gives NaN in every value and every
+vector.
+There is no C entry and no Python entry.
+@@rst::cite:`hornClosedFormAbsoluteOrientation1987`@@, @@rst::cite:`kabschSolutionBestRotation1976`@@,
+and @@rst::cite:`theobaldQuaternionCharacteristicPolynomial2005`@@ are the
+sources.
+=frame_symmetric_eigen= uses cyclic Jacobi and the relative rule of @@rst::cite:`demmelJacobiMethodMoreAccurate1992`@@.
+The calls are in @@rst::doc:`../howto/assignment`@@.
+
+* Assignment
+
+=rgsafemath_algo::assignment= solves a dense linear assignment problem.
+The functions are =solve_assignment= and =minimum_cost_assignment=.
+The types are =Assignment=, =AssignmentConfig=, =AssignmentWork=, =Certificate=,
+and =AssignmentError=.
+The choices are =Objective=, =Solver=, =Detail=, =NonFinite=, =Stall=, and
+=Guard=.
+=SHORTEST_PATH_FROM= is 98.
+C11 and Python export =solve_assignment=.
+See @@rst::doc:`../howto/assignment`@@.

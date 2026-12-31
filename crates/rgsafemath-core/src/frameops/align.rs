@@ -1,10 +1,12 @@
 // MIT License
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
-//! Kabsch alignment from the covariance of two frames.
+//! Kabsch alignment from the covariance of two frames, and the spectrum of that fit.
 
 use crate::siam::{acos_certified, frexp_exp, ldexp_f64, sqrt_f64};
 use crate::special::cospi_certified;
+
+pub(super) mod spectrum;
 
 /// `h` over a power of two that leaves its largest magnitude between 1/2 and 1, and the
 /// exponent of that power. Nothing if an entry is not finite.

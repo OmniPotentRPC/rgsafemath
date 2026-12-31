@@ -114,6 +114,40 @@ jobs:
               sleep 5
             done
           fi
+      - name: Publish rgsafemath-algo
+        if: steps.check.outputs.tag != ''
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+          VERSION: ${{ steps.check.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "::error::no crates.io registry token available (configure Trusted Publishing or CARGO_REGISTRY_TOKEN)"
+            exit 1
+          fi
+          url="https://crates.io/api/v1/crates/rgsafemath-algo/${VERSION}"
+          code="$(curl -sS -o /dev/null -w '%{http_code}' -A 'rgsafemath-ci/1.0' "${url}" || true)"
+          if [ "${code}" = "200" ]; then
+            echo "rgsafemath-algo ${VERSION} already on crates.io; skipping"
+          else
+            cargo publish --locked -p rgsafemath-algo
+            deadline=$((SECONDS + 120))
+            index_url="https://index.crates.io/rg/sa/rgsafemath-algo"
+            while true; do
+              code="$(curl -sS -o /dev/null -w '%{http_code}' -A 'rgsafemath-ci/1.0' "${url}" || true)"
+              index_body="$(curl -fsSL -A 'rgsafemath-ci/1.0' "${index_url}" || true)"
+              if [ "${code}" = "200" ] && grep -Fq "\"vers\":\"${VERSION}\"" <<<"${index_body}"; then
+                echo "rgsafemath-algo ${VERSION} is visible in API and sparse index"
+                break
+              fi
+              if [ "${SECONDS}" -ge "${deadline}" ]; then
+                echo "::error::rgsafemath-algo ${VERSION} not visible after 120s (HTTP ${code})"
+                exit 1
+              fi
+              sleep 5
+            done
+          fi
       - name: Publish rgsafemath-capi
         if: steps.check.outputs.tag != ''
         env:

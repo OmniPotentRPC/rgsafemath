@@ -46,6 +46,19 @@ namespace rgsafemath {
 
 namespace detail {
 
+#if defined(__SSE2__)
+/// Two numbers that no later operation fuses with.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline __m128d round_barrier(__m128d x) noexcept {
+#if defined(__GNUC__)
+    __asm__("" : "+x"(x));
+#endif
+    return x;
+}
+#endif
+
 #if defined(__x86_64__) && defined(__GNUC__)
 /// `vaddsd` with `a` as the first source. A commuted add selects the other NaN.
 static inline double add_ord(double a, double b) noexcept {
@@ -341,6 +354,176 @@ static inline EftPair two_prod_fma_inline(double a, double b) noexcept {
     const double p = detail::round_barrier(a * b);
     const double e = detail::round_barrier(detail::fused(a, b, -p));
     return {p, e};
+}
+
+/// A double as the sum of two parts with at most 26 significant bits each.
+struct SplitParts {
+    double hi = 0.0;
+    double lo = 0.0;
+};
+
+/// Veltkamp's split of `a`, for `|a| < 2^996`.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline SplitParts split_inline(double a) noexcept {
+#if defined(FP_FAST_FMA) || defined(__FMA__) || defined(__aarch64__)
+    const double c = detail::round_barrier(134217729.0 * a); // 2^27 + 1
+#else
+    const double c = 134217729.0 * a;
+#endif
+    const double hi = c - (c - a);
+    return {hi, a - hi};
+}
+
+/// `v` as one rounded number. The compiler cannot fuse the product that gave `v` into the next
+/// sum.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double rounded_inline(double v) noexcept { return detail::round_barrier(v); }
+
+/// `two_sum_inline` for terms that are already rounded: loaded numbers, sums, and products that
+/// went through `rounded_inline`. No term can then fuse with a product, so the compiler may keep
+/// several of these sums in one vector register.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline EftPair two_sum_rounded(double a, double b) noexcept {
+    const double s = a + b;
+    const double v = s - a;
+    return {s, (a - (s - v)) + (b - v)};
+}
+
+/// `a * b` and its rounding error from the parts of both factors (Dekker). A build with FMA
+/// instructions takes the error from one of them. A build without them has no library call here,
+/// unlike `two_prod_fma_inline`, and a factor that repeats is split once.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline EftPair two_prod_split_inline(double a, SplitParts as, double b,
+                                            SplitParts bs) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const double p = detail::round_barrier(a * b);
+#if defined(FP_FAST_FMA) || defined(__FMA__) || defined(__aarch64__)
+    (void)as;
+    (void)bs;
+    return {p, std::fma(a, b, -p)};
+#else
+    return {p, ((as.hi * bs.hi - p) + as.hi * bs.lo + as.lo * bs.hi) + as.lo * bs.lo};
+#endif
+}
+
+/// The correctly rounded square root in one instruction, without the library call that sets
+/// `errno` for a negative number.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double sqrt_inline(double x) noexcept {
+#if defined(__SSE2__)
+    return _mm_cvtsd_f64(_mm_sqrt_pd(_mm_set1_pd(x)));
+#else
+    return std::sqrt(x);
+#endif
+}
+
+/// `d` less the multiple of `period` that brings it to `[-period / 2, period / 2)`, up to
+/// rounding.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double nearest_period_inline(double d, double period) noexcept {
+    return d - period * floor_inline(d / period + 0.5);
+}
+
+/// The dot product of two short vectors of fixed length in binary64. The products add up in a
+/// balanced tree, so the longest chain of additions is about `log2(N)`.
+template <int N>
+static inline double dot_fixed(const double *x, const double *y) noexcept {
+    static_assert(N > 0, "a dot product needs an element");
+    if constexpr (N == 1) {
+        return rounded_inline(x[0] * y[0]);
+    } else {
+        constexpr int half = (N + 1) / 2;
+        return dot_fixed<half>(x, y) + dot_fixed<N - half>(x + half, y + half);
+    }
+}
+
+/// The sum from left to right in binary64, one number at a time.
+static inline double sum_plain(const double *x, std::size_t n) noexcept {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < n; ++i) sum += x[i];
+    return sum;
+}
+
+/// The dot product from left to right in binary64, one product at a time. No sum fuses with a
+/// product.
+static inline double dot_plain(const double *x, const double *y, std::size_t n) noexcept {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < n; ++i) sum += rounded_inline(x[i] * y[i]);
+    return sum;
+}
+
+/// The plain sums of a Hermitian product and the sums of the magnitudes of their terms.
+struct HermitianSums {
+    double re = 0.0;       ///< real part of `sum a conj(b)`
+    double im = 0.0;       ///< imaginary part of `sum a conj(b)`
+    double square_a = 0.0; ///< `sum |a|^2`
+    double square_b = 0.0; ///< `sum |b|^2`
+    double size_re = 0.0;  ///< sum of the magnitudes in `re`
+    double size_im = 0.0;  ///< sum of the magnitudes in `im`
+};
+
+/// Products of two complex rows, given as real and imaginary parts in turn. Each sum runs from
+/// left to right in binary64, so `re`, `square_a` and `square_b` have the bits of `dot_plain`
+/// over the `2 n` parts.
+static inline HermitianSums hermitian_plain(const double *a, const double *b,
+                                            std::size_t n) noexcept {
+#if defined(__SSE2__)
+    // Two sums to a register: the products, the squares and the magnitudes.
+    const __m128d second_minus = _mm_set_pd(-0.0, 0.0);
+    const __m128d minus = _mm_set1_pd(-0.0);
+    __m128d sums = _mm_setzero_pd();
+    __m128d squares = _mm_setzero_pd();
+    __m128d sizes = _mm_setzero_pd();
+    for (std::size_t i = 0; i < n; ++i) {
+        const __m128d x = _mm_loadu_pd(a + 2 * i);
+        const __m128d y = _mm_loadu_pd(b + 2 * i);
+        const __m128d along = detail::round_barrier(_mm_mul_pd(x, y));
+        const __m128d across = detail::round_barrier(_mm_mul_pd(_mm_shuffle_pd(x, x, 1), y));
+        const __m128d xx = detail::round_barrier(_mm_mul_pd(x, x));
+        const __m128d yy = detail::round_barrier(_mm_mul_pd(y, y));
+        const __m128d p = _mm_unpacklo_pd(along, across);
+        const __m128d q = _mm_unpackhi_pd(along, across);
+        sums = _mm_add_pd(_mm_add_pd(sums, p), _mm_xor_pd(q, second_minus));
+        squares = _mm_add_pd(_mm_add_pd(squares, _mm_unpacklo_pd(xx, yy)), _mm_unpackhi_pd(xx, yy));
+        sizes = _mm_add_pd(sizes, _mm_add_pd(_mm_andnot_pd(minus, p), _mm_andnot_pd(minus, q)));
+    }
+    const auto low = [](__m128d v) { return _mm_cvtsd_f64(v); };
+    const auto high = [](__m128d v) { return _mm_cvtsd_f64(_mm_unpackhi_pd(v, v)); };
+    return {low(sums), high(sums), low(squares), high(squares), low(sizes), high(sizes)};
+#else
+    HermitianSums out;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double ar = a[2 * i];
+        const double ai = a[2 * i + 1];
+        const double br = b[2 * i];
+        const double bi = b[2 * i + 1];
+        const double rr = rounded_inline(ar * br);
+        const double ii = rounded_inline(ai * bi);
+        const double ir = rounded_inline(ai * br);
+        const double ri = rounded_inline(ar * bi);
+        out.re = (out.re + rr) + ii;
+        out.im = (out.im + ir) - ri;
+        out.square_a = (out.square_a + rounded_inline(ar * ar)) + rounded_inline(ai * ai);
+        out.square_b = (out.square_b + rounded_inline(br * br)) + rounded_inline(bi * bi);
+        out.size_re += std::fabs(rr) + std::fabs(ii);
+        out.size_im += std::fabs(ir) + std::fabs(ri);
+    }
+    return out;
+#endif
 }
 
 /// Inline header-only streaming compensated Sum2 accumulator (zero FFI overhead).

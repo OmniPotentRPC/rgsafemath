@@ -14,6 +14,10 @@ All notable changes to `rgsafemath` will be documented in this file.
 - `rgsafemath_frame_kabsch_rotation` in C and C++ aligns two centered frames.
 - `rgsafemath_gemm_plain` in C and C++ is a matrix product in working precision.
   It takes the flags and the steps of `dgemm`.
+- `two_prod_split_inline` gives the exact error of a product without FMA.
+  `split_inline` splits a repeated factor once.
+  Four plain sums have a fixed order.
+  They are `dot_fixed`, `sum_plain`, `dot_plain` and `hermitian_plain`.
 
 ### Fixed
 - `frame_kabsch_rotation` is accurate when its two largest eigenvalues are close.

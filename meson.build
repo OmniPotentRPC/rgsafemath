@@ -289,13 +289,21 @@ if get_option('build_tests')
   test('rounded_eigen', rounded_eigen_test)
 
   if cpp.get_id() in ['gcc', 'clang']
-    inline_test = executable(
-      'inline_test',
-      files('tests/inline_test.cpp'),
-      cpp_args: ['-O3', '-ffp-contract=fast'],
-      dependencies: [rgsafemath_dep],
-    )
-    test('inline', inline_test)
+    inline_tests = {'inline': []}
+    if host_machine.cpu_family() == 'x86_64'
+      # With this instruction the compiler can fuse a product into the sum after it. GCC does so
+      # in a chain of sums only when it tunes for a processor that gains from it.
+      inline_tests += {'inline_fma': ['-mfma', '-mtune=haswell']}
+    endif
+    foreach name, args : inline_tests
+      inline_test = executable(
+        name + '_test',
+        files('tests/inline_test.cpp'),
+        cpp_args: ['-O3', '-ffp-contract=fast'] + args,
+        dependencies: [rgsafemath_dep],
+      )
+      test(name, inline_test)
+    endforeach
     rounded_fast_math_test = executable(
       'rounded_fast_math_test',
       files('tests/rounded_fast_math_test.cpp'),

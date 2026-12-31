@@ -222,6 +222,17 @@ if(RGSAFEMATH_BUILD_TESTS)
     target_compile_options(inline_test PRIVATE -Wall -Wextra -Werror -O3 -ffp-contract=fast)
     target_link_libraries(inline_test PRIVATE rgsafemath::rgsafemath)
     add_test(NAME inline_test COMMAND inline_test)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+      # With this instruction the compiler can fuse a product into the sum after it. GCC does so
+      # in a chain of sums only when it tunes for a processor that gains from it.
+      add_executable(inline_fma_test tests/inline_test.cpp)
+      target_compile_features(inline_fma_test PRIVATE cxx_std_20)
+      target_compile_options(inline_fma_test PRIVATE -Wall -Wextra -Werror -O3 -mfma -mtune=haswell
+        -ffp-contract=fast)
+      target_link_libraries(inline_fma_test PRIVATE rgsafemath::rgsafemath)
+      add_test(NAME inline_fma_test COMMAND inline_fma_test)
+      set_tests_properties(inline_fma_test PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
     add_executable(rounded_fast_math_test tests/rounded_fast_math_test.cpp)
     target_compile_features(rounded_fast_math_test PRIVATE cxx_std_20)
     target_compile_options(rounded_fast_math_test PRIVATE -O3 -ffast-math)

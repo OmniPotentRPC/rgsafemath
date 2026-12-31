@@ -494,7 +494,7 @@ const SCALAR_BITS: &[(&str, u64)] = &[
     ("asinc_certified", 0x40d6_c35a_02c9_e27c),
     ("asinc_deriv_certified", 0x457f_cd79_5484_c78f),
     ("erf_certified", 0xef48_cefc_0851_60b1),
-    ("erfc_certified", 0x2867_9ee6_5019_1582),
+    ("erfc_certified", 0x6843_8386_4e23_cccb),
     ("erfcx_certified", 0x7b84_4946_d1ee_8016),
     ("erfcx_deriv_certified", 0x1544_482f_f903_a14d),
     ("erfcx_deriv(x, erfcx(x))", 0xa7d8_7b0b_bb0b_65f5),

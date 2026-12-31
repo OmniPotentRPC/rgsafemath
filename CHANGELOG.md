@@ -4,6 +4,18 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-30
+
+### Added
+- The `Binary128` type adds directed rounding (`add_down`, `add_up`, `sub_down`, `sub_up`, `mul_down`, `mul_up`, `div_down`, `div_up`, `sqrt_down`, `sqrt_up`, `fma_down`, `fma_up`). The `exp_certified` and `ln_certified` functions add 128-bit Ziv refinement. Both `Interval::exp` and `Interval::ln` tighten to 1 unit in the last place (ULP), checked against directed Multiple Precision Floating-Point Reliable (MPFR) oracles across 112,589 `log` and 598,924 `exp` cases.
+- Adaptive Ozaki-II matrix multiplication adds scale-invariant L2-norm shift selection and Grade-B modulus planning. The CUDA Ozaki-II 8-bit integer (INT8) kernel adds directed rounding modes.
+- Symmetric positive-definite checks verify compensated `Dot2` residuals (`O(sqrt(n) u)`) in `proves_positive_definite` and `proves_positive_definite_packed`. Triangular routines add zero-copy transposed solves.
+- Certification suites add published hard-case tables, exact rounding checks, and special-value tables (`tests/special_values.rs`, `tests/certified_hard_cases.rs`, `scripts/certify/hard_case_oracles.py`, `scripts/certify/exp_oracle.py`).
+
+### Fixed
+- Close-rounding Gaussian tails (`erf_certified`, `erfc_certified`, `erfcx_certified`) use a tighter derived `erfcx` rational quotient across scalar and vector widths. Both `erf_series` and `erfc_close` stay inline for lane dispatch.
+- Elementary and special functions quiet signaling NaN inputs. The `log_add_exp_certified` function normalizes signed zeros, `robust_complex_div` handles infinite complex quotients, and `SpdFactor::lower_packed` drops a production `.expect()` call.
+
 ## [0.21.0] - 2026-12-30
 
 ### Added

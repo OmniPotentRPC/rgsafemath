@@ -17,7 +17,7 @@ use super::u256::{U256, widening_mul};
 /// The quotient is assumed to fit in `u128`. Callers keep that true by the
 /// shift they apply before dividing.
 #[inline]
-pub(super) fn div_u256_u128(num: U256, den: u128) -> (u128, u128) {
+pub(crate) fn div_u256_u128(num: U256, den: u128) -> (u128, u128) {
     debug_assert!(den != 0, "division by zero");
     if num.hi == 0 {
         return (num.lo / den, num.lo % den);

@@ -94,7 +94,7 @@
 use crate::eft::{fma_dispatch, fma_f64, two_prod_fma};
 use crate::elem::{
     PI_2_HI, abs_f64, copysign_f64, exp_fine_unscaled, exp_inline, expm1_dd, expm1_inline, ln_dd,
-    ln_inline, ln_reduce, ln1p_certified, ln1p_dd, pow2_normal, scale_pow2_exact_or_ro,
+    ln_inline, ln_reduce, ln1p_certified, ln1p_dd, pow2_normal, quiet_nan, scale_pow2_exact_or_ro,
 };
 use crate::lanes::{fast_two_sum, two_sum};
 use crate::siam::sqrt_f64;
@@ -319,7 +319,7 @@ fn ln_gamma_reflected(x: f64) -> Dd {
 #[inline(always)]
 fn ln_gamma_inline(x: f64) -> f64 {
     if x.is_nan() {
-        return x;
+        return quiet_nan(x);
     }
     if x > LN_GAMMA_MAX_ARGUMENT || x == 0.0 {
         return f64::INFINITY;
@@ -473,7 +473,7 @@ fn normal_sf_inline(x: f64) -> f64 {
         return s + (s_lo + c_lo);
     }
     if x.is_nan() {
-        return x;
+        return quiet_nan(x);
     }
     // The tail is below 2^-1075.
     if x > 38.6 {
@@ -515,7 +515,7 @@ fma_dispatch! {
 #[inline(always)]
 fn normal_pdf_inline(x: f64) -> f64 {
     if x.is_nan() {
-        return x;
+        return quiet_nan(x);
     }
     // The density is below 2^-1075.
     if abs_f64(x) > 38.6 {

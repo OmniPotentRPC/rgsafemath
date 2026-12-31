@@ -36,8 +36,9 @@ fn gamma_of_count(n: u64) -> f64 {
 /// Forward-error class count \(\mathcal{E}_D\) for subtraction-free positive
 /// arithmetic (as used in certified Grassmann--Taksar--Heyman elimination).
 ///
-/// An exact real quantity \(x > 0\) approximated by \(\hat{x}\) in error class
-/// \(k\) satisfies \(|\hat{x} - x| \le \gamma_k \, x\) whenever \(k u < 1\).
+/// An approximation \(\hat{x}\) of an exact real quantity \(x > 0\) is in error class
+/// \(k\) if \((1 - u)^k \le \hat{x} / x \le (1 - u)^{-k}\). It then satisfies
+/// \(|\hat{x} - x| \le \gamma_k \, x\) whenever \(k u < 1\).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ErrorClass(pub u64);
@@ -62,17 +63,22 @@ impl ErrorClass {
     /// Class of a `Sum2` compensated sum of `n_terms` positive inputs whose
     /// maximum input class is `max_input`.
     ///
-    /// By Ogita--Rump--Oishi (2005), a compensated sum of nonnegative terms adds
-    /// at most `1` ulp for `n_terms <= 2` and `2` for `n_terms >= 3` while
-    /// `(n_terms - 1) u < 1/2`.
+    /// The sum of two terms is rounded once. By Ogita--Rump--Oishi (2005) the relative error
+    /// for more nonnegative terms is at most \(u + \gamma_{n-1}^2\). This adds 2 up to
+    /// \(2^{26}\) terms, and beyond it a number that grows with the square of `n_terms`. For
+    /// more than \(2^{51}\) terms the result is the largest class, which bounds nothing.
     #[inline]
     pub const fn sum2_positive(max_input: Self, n_terms: usize) -> Self {
         let overhead = if n_terms <= 1 {
             0
         } else if n_terms == 2 {
             1
+        } else if (n_terms as u64) <= 1 << 51 {
+            // The square of gamma is below `q^2 u`, because `n - 1 < 2^26 q`.
+            let q = ((n_terms as u64 - 1) >> 26) + 1;
+            1 + q * q
         } else {
-            2
+            u64::MAX
         };
         Self(max_input.0.saturating_add(overhead))
     }
@@ -98,6 +104,19 @@ pub struct Interval {
     pub hi: f64,
 }
 
+/// The smaller number, and the first one of two zeros. Which zero `f64::min` returns depends on
+/// the CPU.
+#[inline]
+fn smaller(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
+}
+
+/// The larger number, and the first one of two zeros.
+#[inline]
+fn larger(a: f64, b: f64) -> f64 {
+    if b > a { b } else { a }
+}
+
 impl Interval {
     /// Degenerate point interval `[x, x]`.
     #[inline]
@@ -115,8 +134,8 @@ impl Interval {
             }
         } else {
             Self {
-                lo: lo.min(hi),
-                hi: lo.max(hi),
+                lo: smaller(lo, hi),
+                hi: larger(hi, lo),
             }
         }
     }
@@ -133,10 +152,10 @@ impl Interval {
         self.lo == 0.0 && self.hi == 0.0
     }
 
-    /// Interval width `hi - lo`.
+    /// Interval width `hi - lo`, rounded up.
     #[inline]
     pub fn width(self) -> f64 {
-        self.hi - self.lo
+        add_endpoint::<true>(self.hi, -self.lo)
     }
 
     /// Midpoint `(lo + hi) / 2`, finite for every pair of finite endpoints.
@@ -223,8 +242,8 @@ impl Interval {
             };
         }
         Self {
-            lo: self.lo.min(other.lo),
-            hi: self.hi.max(other.hi),
+            lo: smaller(self.lo, other.lo),
+            hi: larger(self.hi, other.hi),
         }
     }
 
@@ -315,13 +334,10 @@ impl Interval {
                 });
             }
         }
-        match acc {
-            Some(iv) => iv,
-            None => Self {
-                lo: f64::NAN,
-                hi: f64::NAN,
-            },
-        }
+        // Without a corner one factor is zero, and both ends of the other one are infinite. The
+        // product of zero and the whole line is zero.
+        let whole_line = self.lo < self.hi || other.lo < other.hi;
+        acc.unwrap_or(Self::point(if whole_line { 0.0 } else { f64::NAN }))
     }
 
     /// Verified division by a nonzero finite scalar `d`.
@@ -1071,6 +1087,42 @@ fn round_u128_outside(magnitude: u128, field: i32, neg: bool) -> f64 {
     f64::from_bits(bits | u64::from(neg) << 63)
 }
 
+/// `magnitude * 2^exp` rounded directed toward `+inf` (`up = true`) or `-inf` (`up = false`),
+/// with the sign of `neg`.
+///
+/// Pure integer arithmetic; independent of the caller's floating-point rounding mode.
+#[inline]
+pub(crate) fn round_u128_directed(magnitude: u128, exp: i32, neg: bool, up: bool) -> f64 {
+    if magnitude == 0 {
+        return f64::from_bits(u64::from(neg) << 63);
+    }
+    let away = up != neg;
+    let zeros = magnitude.leading_zeros();
+    let field = exp + 127 - zeros as i32 + 1023;
+    let top = magnitude << zeros;
+    let bits = if (1..2047).contains(&field) {
+        let kept = (top >> 75) as u64;
+        let sticky = (top << 53) != 0;
+        let inc = away && sticky;
+        (((field - 1) as u64) << 52) + kept + u64::from(inc)
+    } else if field >= 2047 {
+        if away {
+            0x7ff_u64 << 52
+        } else {
+            f64::MAX.to_bits()
+        }
+    } else {
+        let drop = (76 - field) as u32;
+        let (kept, sticky) = if drop >= 128 {
+            (0_u64, true)
+        } else {
+            ((top >> drop) as u64, (top << (128 - drop)) != 0)
+        };
+        kept + u64::from(away && sticky)
+    };
+    f64::from_bits(bits | (u64::from(neg) << 63))
+}
+
 /// Decompose a finite `f64` into exact `(neg, significand_u64, exp2_i32)`
 /// such that `x = (-1)^neg * significand * 2^exp2`.
 #[inline]
@@ -1365,5 +1417,136 @@ mod tests {
         let s = ErrorClass::sum2_positive(c, 100);
         assert_eq!(s, ErrorClass(3));
         assert!(s.rel_bound() < 4.0e-16);
+    }
+
+    #[test]
+    fn unbounded_intervals_enclose_the_products_of_their_points() {
+        let ends = [
+            f64::NEG_INFINITY,
+            -f64::MAX,
+            -1.0,
+            -f64::from_bits(1),
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            1.0,
+            f64::MAX,
+            f64::INFINITY,
+        ];
+        let mut intervals = alloc::vec::Vec::new();
+        for lo in ends {
+            for hi in ends {
+                if lo <= hi && !(lo == hi && lo.is_infinite()) {
+                    intervals.push(Interval { lo, hi });
+                }
+            }
+        }
+        let inside = |iv: Interval| {
+            let points = ends.into_iter().filter(|x| x.is_finite());
+            points.filter(move |&x| iv.lo <= x && x <= iv.hi)
+        };
+        for &a in &intervals {
+            for &b in &intervals {
+                let (sum, product) = (a + b, a * b);
+                for x in inside(a) {
+                    for y in inside(b) {
+                        let (x, y) = (Interval::point(x), Interval::point(y));
+                        let holds = |outer: Interval, inner: Interval| {
+                            outer.lo <= inner.lo && inner.hi <= outer.hi
+                        };
+                        assert!(holds(sum, x + y), "{a:?} + {b:?} = {sum:?}");
+                        assert!(holds(product, x * y), "{a:?} * {b:?} = {product:?}");
+                    }
+                }
+            }
+        }
+        let whole = Interval::new(f64::NEG_INFINITY, f64::INFINITY);
+        assert_eq!(whole * Interval::point(0.0), Interval::point(0.0));
+        assert!(
+            (Interval::point(0.0) * Interval::point(f64::INFINITY))
+                .lo
+                .is_nan()
+        );
+    }
+
+    #[test]
+    fn the_first_of_two_zeros_is_kept() {
+        let bits = |iv: Interval| (iv.lo.to_bits(), iv.hi.to_bits());
+        let (plus, minus) = (Interval::point(0.0), Interval::point(-0.0));
+        assert_eq!(bits(plus.join(minus)), bits(plus));
+        assert_eq!(bits(minus.join(plus)), bits(minus));
+        let mixed = Interval { lo: -0.0, hi: 0.0 };
+        assert_eq!(bits(Interval::new(-0.0, 0.0)), bits(mixed));
+        assert_eq!(Interval::new(2.0, 1.0), Interval { lo: 1.0, hi: 2.0 });
+    }
+
+    #[test]
+    fn width_is_an_upper_bound() {
+        assert_eq!(Interval::new(1.0, 3.0).width(), 2.0);
+        assert_eq!(Interval::point(0.1).width().to_bits(), 0);
+        // The exact width is 1 + 2^-60.
+        let above = 1.0_f64.next_up();
+        let small = -1.0 / (1_u64 << 60) as f64;
+        assert_eq!(Interval::new(small, 1.0).width(), above);
+        assert_eq!(Interval::new(-f64::MAX, f64::MAX).width(), f64::INFINITY);
+        assert_eq!(Interval::new(1.0, f64::INFINITY).width(), f64::INFINITY);
+        assert!(Interval::point(f64::NAN).width().is_nan());
+    }
+
+    /// The class allows a relative error of at least `c u - (c u)^2 / 2`.
+    #[test]
+    fn error_class_of_a_compensated_sum_covers_its_bound() {
+        let class = |n| ErrorClass::sum2_positive(ErrorClass::EXACT, n).0;
+        assert_eq!([0, 1, 2, 3, 1 << 26].map(class), [0, 0, 1, 2, 2]);
+        let u = 0.5 * f64::EPSILON;
+        for shift in 26..usize::BITS.min(51) {
+            for n in [1 << shift, (1 << shift) + 1, 3 << (shift - 1)] {
+                let (c, g) = (class(n) as f64 * u, gamma(n - 1));
+                assert!(c - 0.5 * c * c >= u + g * g, "{n}");
+            }
+        }
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(class((1 << 51) + 1), u64::MAX);
+    }
+
+    #[test]
+    fn round_u128_directed_handles_exact_inexact_subnormal_and_overflow() {
+        // Exact 1.0 = (1 << 100) * 2^-100
+        assert_eq!(round_u128_directed(1u128 << 100, -100, false, false), 1.0);
+        assert_eq!(round_u128_directed(1u128 << 100, -100, false, true), 1.0);
+        // Slightly above 1.0
+        assert_eq!(
+            round_u128_directed((1u128 << 100) + 1, -100, false, false),
+            1.0
+        );
+        assert_eq!(
+            round_u128_directed((1u128 << 100) + 1, -100, false, true),
+            1.0_f64.next_up()
+        );
+        // Negative slightly below -1.0
+        assert_eq!(
+            round_u128_directed((1u128 << 100) + 1, -100, true, false),
+            (-1.0_f64).next_down()
+        );
+        assert_eq!(
+            round_u128_directed((1u128 << 100) + 1, -100, true, true),
+            -1.0
+        );
+        // Tiny positive underflow
+        assert_eq!(round_u128_directed(1, -2000, false, false), 0.0);
+        assert_eq!(
+            round_u128_directed(1, -2000, false, true),
+            f64::from_bits(1)
+        );
+        assert_eq!(
+            round_u128_directed(1, -2000, true, false),
+            -f64::from_bits(1)
+        );
+        assert_eq!(round_u128_directed(1, -2000, true, true), -0.0);
+        // Overflow
+        assert_eq!(round_u128_directed(1, 2000, false, false), f64::MAX);
+        assert_eq!(round_u128_directed(1, 2000, false, true), f64::INFINITY);
+        assert_eq!(round_u128_directed(1, 2000, true, false), f64::NEG_INFINITY);
+        assert_eq!(round_u128_directed(1, 2000, true, true), -f64::MAX);
     }
 }

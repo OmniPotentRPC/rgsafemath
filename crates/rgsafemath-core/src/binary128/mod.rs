@@ -43,6 +43,9 @@ mod text;
 mod u256;
 mod wide;
 
+pub(crate) use u256::{U256, widening_mul};
+pub(crate) use wide::div_u256_u128;
+
 /// IEEE 754 binary128 in little-endian limb order.
 ///
 /// `lo` holds significand bits 0 through 63. `hi` holds the sign, the exponent,
@@ -353,6 +356,78 @@ impl Binary128 {
     #[inline]
     pub fn to_f64_up(self) -> f64 {
         interval::to_f64_up(self)
+    }
+
+    /// Correctly rounded IEEE 754 binary128 addition toward `-inf`.
+    #[inline]
+    pub fn add_down(self, rhs: Self) -> Self {
+        arith::add_down(self, rhs)
+    }
+
+    /// Correctly rounded IEEE 754 binary128 addition toward `+inf`.
+    #[inline]
+    pub fn add_up(self, rhs: Self) -> Self {
+        arith::add_up(self, rhs)
+    }
+
+    /// Correctly rounded IEEE 754 binary128 subtraction toward `-inf`.
+    #[inline]
+    pub fn sub_down(self, rhs: Self) -> Self {
+        arith::sub_down(self, rhs)
+    }
+
+    /// Correctly rounded IEEE 754 binary128 subtraction toward `+inf`.
+    #[inline]
+    pub fn sub_up(self, rhs: Self) -> Self {
+        arith::sub_up(self, rhs)
+    }
+
+    /// Correctly rounded IEEE 754 binary128 multiplication toward `-inf`.
+    #[inline]
+    pub fn mul_down(self, rhs: Self) -> Self {
+        arith::mul_down(self, rhs)
+    }
+
+    /// Correctly rounded IEEE 754 binary128 multiplication toward `+inf`.
+    #[inline]
+    pub fn mul_up(self, rhs: Self) -> Self {
+        arith::mul_up(self, rhs)
+    }
+
+    /// Correctly rounded IEEE 754 binary128 division toward `-inf`.
+    #[inline]
+    pub fn div_down(self, rhs: Self) -> Self {
+        arith::div_down(self, rhs)
+    }
+
+    /// Correctly rounded IEEE 754 binary128 division toward `+inf`.
+    #[inline]
+    pub fn div_up(self, rhs: Self) -> Self {
+        arith::div_up(self, rhs)
+    }
+
+    /// Correctly rounded IEEE 754 binary128 square root toward `-inf`.
+    #[inline]
+    pub fn sqrt_down(self) -> Self {
+        arith::sqrt_down(self)
+    }
+
+    /// Correctly rounded IEEE 754 binary128 square root toward `+inf`.
+    #[inline]
+    pub fn sqrt_up(self) -> Self {
+        arith::sqrt_up(self)
+    }
+
+    /// Correctly rounded IEEE 754 binary128 fused multiply-add `self * b + c` toward `-inf`.
+    #[inline]
+    pub fn fma_down(self, b: Self, c: Self) -> Self {
+        arith::fma_down(self, b, c)
+    }
+
+    /// Correctly rounded IEEE 754 binary128 fused multiply-add `self * b + c` toward `+inf`.
+    #[inline]
+    pub fn fma_up(self, b: Self, c: Self) -> Self {
+        arith::fma_up(self, b, c)
     }
 }
 

@@ -67,6 +67,8 @@ unsafe fn dot_ifma(x: &[f64], y: &[f64]) -> Option<f64> {
 
     const MASK52_U64: u64 = (1_u64 << 52) - 1;
     const DRAIN_CHUNKS: usize = 256;
+    // Sentinel outside any valid normal product exponent sum (`2..=4092`).
+    const UNANCHORED: u64 = 1_u64 << 20;
 
     #[inline(always)]
     unsafe fn hmin_epu64(v: __m512i) -> u64 {
@@ -92,6 +94,35 @@ unsafe fn dot_ifma(x: &[f64], y: &[f64]) -> Option<f64> {
             }
         }
         out
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shl_384(tot: &mut [u64; 6], shift: u32) {
+        debug_assert!(shift < 64);
+        if shift == 0 {
+            return;
+        }
+        let r = 64 - shift;
+        for k in (1..6).rev() {
+            tot[k] = (tot[k] << shift) | (tot[k - 1] >> r);
+        }
+        tot[0] <<= shift;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shr_384(tot: &mut [u64; 6], shift: u32) {
+        debug_assert!(shift < 64);
+        if shift == 0 {
+            return;
+        }
+        debug_assert_eq!(tot[0] & ((1_u64 << shift) - 1), 0);
+        let l = 64 - shift;
+        for k in 0..5 {
+            tot[k] = (tot[k] >> shift) | (tot[k + 1] << l);
+        }
+        tot[5] >>= shift;
     }
 
     #[inline(always)]
@@ -142,10 +173,31 @@ unsafe fn dot_ifma(x: &[f64], y: &[f64]) -> Option<f64> {
     let mag_mask = _mm512_set1_epi64(0x7fff_ffff_ffff_ffff_u64 as i64);
     let one = _mm512_set1_epi64(1);
     let v2046 = _mm512_set1_epi64(2046);
+    let mask52 = _mm512_set1_epi64(MASK52_U64 as i64);
+    let one52 = _mm512_set1_epi64((1_u64 << 52) as i64);
+    let sign_bit = _mm512_set1_epi64(i64::MIN);
+    let v51 = _mm512_set1_epi64(51);
+    let v52 = _mm512_set1_epi64(52);
 
-    // Pass 1: verify finite normal/zero class and measure active product exponent span.
-    let mut vmin = _mm512_set1_epi64(-1); // u64::MAX
-    let mut vmax = zero;
+    // Single-pass speculative-anchoring IFMA accumulation:
+    // anchor the 51-bit exponent window around the first active chunk with half
+    // the slack below `cur_min`, and re-anchor at most 6 times on the cold path
+    // whenever a later active product falls outside `[e_base, e_base + 51]`.
+    let mut vmin_all = _mm512_set1_epi64(-1); // u64::MAX
+    let mut vmax_all = zero;
+    let mut e_base = UNANCHORED;
+    let mut ve_base = _mm512_set1_epi64(UNANCHORED as i64);
+
+    let mut pos0 = zero;
+    let mut pos1 = zero;
+    let mut pos2 = zero;
+    let mut neg0 = zero;
+    let mut neg1 = zero;
+    let mut neg2 = zero;
+    let mut pos_tot = [0_u64; 6];
+    let mut neg_tot = [0_u64; 6];
+
+    let mut chunk_count = 0usize;
     let mut i = 0usize;
     while i < n {
         let rem = n - i;
@@ -182,63 +234,47 @@ unsafe fn dot_ifma(x: &[f64], y: &[f64]) -> Option<f64> {
         let active = norm_a & norm_b & lane_mask;
         if active != 0 {
             let esum = _mm512_add_epi64(exp_a, exp_b);
-            vmin = _mm512_mask_min_epu64(vmin, active, vmin, esum);
-            vmax = _mm512_mask_max_epu64(vmax, active, vmax, esum);
-        }
-        i += 8;
-    }
+            vmin_all = _mm512_mask_min_epu64(vmin_all, active, vmin_all, esum);
+            vmax_all = _mm512_mask_max_epu64(vmax_all, active, vmax_all, esum);
 
-    let e_max = hmax_epu64(vmax);
-    if e_max == 0 {
-        return None;
-    }
-    let e_min = hmin_epu64(vmin);
-    if e_max.saturating_sub(e_min) > 51 {
-        return None;
-    }
+            let mut s = _mm512_sub_epi64(esum, ve_base);
+            let oob = _mm512_cmplt_epu64_mask(v51, s) & active;
+            if oob != 0 {
+                let cur_min = hmin_epu64(vmin_all);
+                let cur_max = hmax_epu64(vmax_all);
+                let span = cur_max.saturating_sub(cur_min);
+                if span > 51 {
+                    return None;
+                }
+                let slack = 51 - span;
+                let new_base = cur_min.saturating_sub(slack / 2);
+                if e_base != UNANCHORED {
+                    if chunk_count != 0 {
+                        drain_zmm(pos0, pos1, pos2, &mut pos_tot);
+                        drain_zmm(neg0, neg1, neg2, &mut neg_tot);
+                        pos0 = zero;
+                        pos1 = zero;
+                        pos2 = zero;
+                        neg0 = zero;
+                        neg1 = zero;
+                        neg2 = zero;
+                        chunk_count = 0;
+                    }
+                    if new_base < e_base {
+                        let delta = (e_base - new_base) as u32;
+                        shl_384(&mut pos_tot, delta);
+                        shl_384(&mut neg_tot, delta);
+                    } else if new_base > e_base {
+                        let delta = (new_base - e_base) as u32;
+                        shr_384(&mut pos_tot, delta);
+                        shr_384(&mut neg_tot, delta);
+                    }
+                }
+                e_base = new_base;
+                ve_base = _mm512_set1_epi64(e_base as i64);
+                s = _mm512_sub_epi64(esum, ve_base);
+            }
 
-    // Pass 2: exact AVX-512 IFMA accumulation into 6 ZMM registers (pos/neg x 3 radix-2^52 limbs).
-    let mask52 = _mm512_set1_epi64(MASK52_U64 as i64);
-    let one52 = _mm512_set1_epi64((1_u64 << 52) as i64);
-    let sign_bit = _mm512_set1_epi64(i64::MIN);
-    let v52 = _mm512_set1_epi64(52);
-    let ve_min = _mm512_set1_epi64(e_min as i64);
-
-    let mut pos0 = zero;
-    let mut pos1 = zero;
-    let mut pos2 = zero;
-    let mut neg0 = zero;
-    let mut neg1 = zero;
-    let mut neg2 = zero;
-    let mut pos_tot = [0_u64; 6];
-    let mut neg_tot = [0_u64; 6];
-
-    let mut chunk_count = 0usize;
-    let mut j = 0usize;
-    while j < n {
-        let rem = n - j;
-        let lane_mask: __mmask8 = if rem >= 8 {
-            0xff
-        } else {
-            ((1_u16 << rem) - 1) as u8
-        };
-        let va = _mm512_castpd_si512(if rem >= 8 {
-            _mm512_loadu_pd(px.add(j))
-        } else {
-            _mm512_maskz_loadu_pd(lane_mask, px.add(j))
-        });
-        let vb = _mm512_castpd_si512(if rem >= 8 {
-            _mm512_loadu_pd(py.add(j))
-        } else {
-            _mm512_maskz_loadu_pd(lane_mask, py.add(j))
-        });
-
-        let exp_a = _mm512_srli_epi64::<52>(_mm512_and_si512(va, mag_mask));
-        let exp_b = _mm512_srli_epi64::<52>(_mm512_and_si512(vb, mag_mask));
-        let active = _mm512_cmpneq_epi64_mask(exp_a, zero)
-            & _mm512_cmpneq_epi64_mask(exp_b, zero)
-            & lane_mask;
-        if active != 0 {
             let neg_m = _mm512_test_epi64_mask(_mm512_xor_si512(va, vb), sign_bit) & active;
             let pos_m = active & !neg_m;
 
@@ -251,7 +287,6 @@ unsafe fn dot_ifma(x: &[f64], y: &[f64]) -> Option<f64> {
             let h_lo = _mm512_and_si512(p_hi, mask52);
             let h_top = _mm512_srli_epi64::<52>(p_hi);
 
-            let s = _mm512_maskz_sub_epi64(active, _mm512_add_epi64(exp_a, exp_b), ve_min);
             let rshift = _mm512_sub_epi64(v52, s);
 
             let d0 = _mm512_and_si512(_mm512_sllv_epi64(p_lo, s), mask52);
@@ -282,7 +317,11 @@ unsafe fn dot_ifma(x: &[f64], y: &[f64]) -> Option<f64> {
                 chunk_count = 0;
             }
         }
-        j += 8;
+        i += 8;
+    }
+
+    if e_base == UNANCHORED {
+        return None;
     }
 
     if chunk_count != 0 {
@@ -304,5 +343,5 @@ unsafe fn dot_ifma(x: &[f64], y: &[f64]) -> Option<f64> {
         borrow = u64::from(b1) + u64::from(b2);
     }
 
-    Some(round_signed(diff, (e_min as i32) - 2150))
+    Some(round_signed(diff, (e_base as i32) - 2150))
 }

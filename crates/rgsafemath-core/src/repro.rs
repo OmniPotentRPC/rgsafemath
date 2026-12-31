@@ -2176,5 +2176,93 @@ mod tests {
         if let Some(got) = ifma::dot(&ux, &uy) {
             assert_eq!(got.to_bits(), want_un.to_bits());
         }
+
+        // Single-pass speculative re-anchoring stress cases across >2048 elements
+        // (past DRAIN_CHUNKS = 256) exercising both `shl_384` (downward) and
+        // `shr_384` (upward) re-anchors plus mid-array 52-bit span bailout.
+        let len = 2120usize;
+        // 1. Upward re-anchor (`new_base > e_base`, exact `shr_384`): start at 2^0,
+        //    then jump late to 2^51 (total span = 51, exceeds initial +26 headroom).
+        let mut up_x = alloc::vec![1.25_f64; len];
+        let mut up_y = alloc::vec![1.5_f64; len];
+        for i in (1..len).step_by(2) {
+            up_y[i] = -1.5_f64;
+        }
+        up_x[len - 5] = f64::from_bits((1023 + 25) << 52 | 0x12345);
+        up_y[len - 5] = f64::from_bits((1023 + 26) << 52 | 0x54321);
+        let want_up = accumulated_dot(&up_x, &up_y);
+        assert_eq!(repro_dot(&up_x, &up_y).to_bits(), want_up.to_bits());
+        if ifma::ready() {
+            assert_eq!(
+                ifma::dot(&up_x, &up_y).map(f64::to_bits),
+                Some(want_up.to_bits())
+            );
+        }
+
+        // 2. Downward re-anchor (`new_base < e_base`, exact `shl_384`): start at 2^51,
+        //    then drop late to 2^0 (total span = 51, below initial -25 headroom).
+        let mut dn_x = alloc::vec![f64::from_bits((1023 + 25) << 52 | 0xabcde); len];
+        let mut dn_y = alloc::vec![f64::from_bits((1023 + 26) << 52 | 0x11111); len];
+        for i in (1..len).step_by(2) {
+            dn_y[i] = -dn_y[i];
+        }
+        dn_x[len - 3] = 1.75_f64;
+        dn_y[len - 3] = 1.125_f64;
+        let want_dn = accumulated_dot(&dn_x, &dn_y);
+        assert_eq!(repro_dot(&dn_x, &dn_y).to_bits(), want_dn.to_bits());
+        if ifma::ready() {
+            assert_eq!(
+                ifma::dot(&dn_x, &dn_y).map(f64::to_bits),
+                Some(want_dn.to_bits())
+            );
+        }
+
+        // 3. Alternating multi-step re-anchor with leading zeros (span grows 0 -> 28 -> 51).
+        let mut alt_x = alloc::vec![0.0_f64; len];
+        let mut alt_y = alloc::vec![0.0_f64; len];
+        for i in 40..len {
+            alt_x[i] = f64::from_bits(((1023 + 12) << 52) | (((i as u64) * 97) & ((1 << 52) - 1)));
+            alt_y[i] = f64::from_bits(((1023 + 13) << 52) | (((i as u64) * 31) & ((1 << 52) - 1)));
+            if i % 2 == 1 {
+                alt_y[i] = -alt_y[i];
+            }
+        }
+        alt_x[1024] = f64::from_bits((1023 + 26) << 52 | 0x7777);
+        alt_y[1024] = f64::from_bits((1023 + 25) << 52 | 0x9999);
+        alt_x[2080] = 1.375_f64;
+        alt_y[2080] = -1.625_f64;
+        let want_alt = accumulated_dot(&alt_x, &alt_y);
+        assert_eq!(repro_dot(&alt_x, &alt_y).to_bits(), want_alt.to_bits());
+        if ifma::ready() {
+            assert_eq!(
+                ifma::dot(&alt_x, &alt_y).map(f64::to_bits),
+                Some(want_alt.to_bits())
+            );
+        }
+
+        // 4. Mid-array 52-bit span bailout returns None from ifma::dot, exact via repro_dot.
+        let mut wide_x = up_x.clone();
+        let mut wide_y = up_y.clone();
+        wide_x[len - 1] = f64::from_bits((1023 + 26) << 52);
+        wide_y[len - 1] = f64::from_bits((1023 + 26) << 52);
+        assert_eq!(ifma::dot(&wide_x, &wide_y), None);
+        assert_eq!(
+            repro_dot(&wide_x, &wide_y).to_bits(),
+            accumulated_dot(&wide_x, &wide_y).to_bits()
+        );
+
+        // 5. Exact near-min-normal anchor (`e_base = 0` via saturating_sub).
+        let mut lo_x = alloc::vec![f64::MIN_POSITIVE; 32];
+        let mut lo_y = alloc::vec![f64::MIN_POSITIVE; 32];
+        lo_x[29] = f64::from_bits(26 << 52 | 0x123);
+        lo_y[29] = f64::from_bits(27 << 52 | 0x456);
+        let want_lo = accumulated_dot(&lo_x, &lo_y);
+        assert_eq!(repro_dot(&lo_x, &lo_y).to_bits(), want_lo.to_bits());
+        if ifma::ready() {
+            assert_eq!(
+                ifma::dot(&lo_x, &lo_y).map(f64::to_bits),
+                Some(want_lo.to_bits())
+            );
+        }
     }
 }

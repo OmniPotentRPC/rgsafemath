@@ -28,6 +28,9 @@ All notable changes to `rgsafemath` will be documented in this file.
 - Batches of 3 to 8 squared distances in a straight cell take fewer steps.
   A row forms the steps of far images only when it needs them.
   The bits stay the same.
+- The dense matrix product has a kernel for AVX2 and FMA.
+  Processors without AVX-512 used the portable loop before.
+  The last bits of a product change on such a processor.
 
 ## [0.25.0] - 2026-12-30
 

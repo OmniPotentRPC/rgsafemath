@@ -72,6 +72,8 @@
 #![allow(clippy::too_many_arguments)]
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
+mod avx2;
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
 mod avx512;
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 mod avx512_gemv;
@@ -154,6 +156,8 @@ pub struct GemmTuning {
     pub unpacked: usize,
     /// Whether full tiles run the kernel written in assembly.
     pub asm: bool,
+    /// Whether the kernels with AVX-512 run on a CPU that has it.
+    pub avx512: bool,
 }
 
 impl GemmTuning {
@@ -164,6 +168,7 @@ impl GemmTuning {
         nc: 4096,
         unpacked: 147_456,
         asm: true,
+        avx512: true,
     };
 
     /// The largest block size that [`Self::normalized`] keeps.
@@ -180,6 +185,7 @@ impl GemmTuning {
             nc: self.nc.clamp(1, Self::LIMIT).div_ceil(8) * 8,
             unpacked: self.unpacked,
             asm: self.asm,
+            avx512: self.avx512,
         }
     }
 
@@ -187,7 +193,7 @@ impl GemmTuning {
     ///
     /// The row block and the size of the operands that are multiplied where they lie follow
     /// the second-level cache of the core. The variable `RGSAFEMATH_GEMM` replaces fields, as
-    /// in `kc=192,mc=384,nc=4096,unpacked=8192,asm=0`. It is read once.
+    /// in `kc=192,mc=384,nc=4096,unpacked=8192,asm=0,avx512=0`. It is read once.
     #[cfg(feature = "std")]
     pub fn current() -> Self {
         static TUNING: std::sync::OnceLock<GemmTuning> = std::sync::OnceLock::new();
@@ -214,6 +220,7 @@ impl GemmTuning {
                         "nc" => tuning.nc = value,
                         "unpacked" => tuning.unpacked = value,
                         "asm" => tuning.asm = value != 0,
+                        "avx512" => tuning.avx512 = value != 0,
                         _ => {}
                     }
                 }
@@ -320,10 +327,17 @@ pub unsafe fn gemm_raw_with(
     let b = View::of(op_b, b, ldb);
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
-        if std::is_x86_feature_detected!("avx512f") {
+        if tuning.avx512 && std::is_x86_feature_detected!("avx512f") {
             let tuning = tuning.normalized();
             // SAFETY: the CPU has AVX-512F and the caller upholds the contract of `gemm_raw`.
             unsafe { avx512::gemm(&tuning, m, n, k, alpha, a, b, beta, c, ldc as isize) };
+            return;
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            let tuning = tuning.normalized();
+            // SAFETY: the CPU has AVX2 and FMA, and the caller upholds the contract of
+            // `gemm_raw`.
+            unsafe { avx2::gemm(&tuning, m, n, k, alpha, a, b, beta, c, ldc as isize) };
             return;
         }
     }

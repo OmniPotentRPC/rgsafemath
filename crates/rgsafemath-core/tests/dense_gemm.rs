@@ -19,7 +19,7 @@ use rgsafemath_core::dense::{GemmTuning, Op, gemm, gemm_raw_with};
 const GUARD: f64 = -1234.5;
 
 /// The default, two packed paths with small blocks, and the path without packing.
-const TUNINGS: [GemmTuning; 4] = [
+const TUNINGS: [GemmTuning; 6] = [
     GemmTuning::DEFAULT,
     GemmTuning {
         kc: 5,
@@ -27,6 +27,7 @@ const TUNINGS: [GemmTuning; 4] = [
         nc: 8,
         unpacked: 0,
         asm: true,
+        avx512: true,
     },
     GemmTuning {
         kc: 7,
@@ -34,6 +35,7 @@ const TUNINGS: [GemmTuning; 4] = [
         nc: 16,
         unpacked: 0,
         asm: false,
+        avx512: true,
     },
     GemmTuning {
         kc: 256,
@@ -41,6 +43,23 @@ const TUNINGS: [GemmTuning; 4] = [
         nc: 4096,
         unpacked: usize::MAX,
         asm: false,
+        avx512: true,
+    },
+    GemmTuning {
+        kc: 5,
+        mc: 24,
+        nc: 8,
+        unpacked: 0,
+        asm: true,
+        avx512: false,
+    },
+    GemmTuning {
+        kc: 256,
+        mc: 288,
+        nc: 4096,
+        unpacked: usize::MAX,
+        asm: true,
+        avx512: false,
     },
 ];
 
@@ -776,6 +795,7 @@ fn a_tuning_of_any_size_is_valid() {
                     nc,
                     unpacked: 0,
                     asm: round.is_multiple_of(2),
+                    avx512: !round.is_multiple_of(3),
                 };
                 let kept = raw.normalized();
                 assert!(

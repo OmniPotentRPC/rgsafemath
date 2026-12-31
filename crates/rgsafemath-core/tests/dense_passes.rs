@@ -20,7 +20,7 @@ const OPS: [Op; 2] = [Op::NoTrans, Op::Trans];
 
 /// The default blocks, three sets of small packed blocks whose depths cut the sums of
 /// these tests into two to seven passes, and operands where they lie.
-const TUNINGS: [GemmTuning; 5] = [
+const TUNINGS: [GemmTuning; 7] = [
     GemmTuning::DEFAULT,
     GemmTuning {
         kc: 3,
@@ -28,6 +28,7 @@ const TUNINGS: [GemmTuning; 5] = [
         nc: 8,
         unpacked: 0,
         asm: true,
+        avx512: true,
     },
     GemmTuning {
         kc: 5,
@@ -35,6 +36,7 @@ const TUNINGS: [GemmTuning; 5] = [
         nc: 16,
         unpacked: 0,
         asm: false,
+        avx512: true,
     },
     GemmTuning {
         kc: 10,
@@ -42,6 +44,7 @@ const TUNINGS: [GemmTuning; 5] = [
         nc: 8,
         unpacked: 0,
         asm: true,
+        avx512: true,
     },
     GemmTuning {
         kc: 256,
@@ -49,6 +52,23 @@ const TUNINGS: [GemmTuning; 5] = [
         nc: 4096,
         unpacked: usize::MAX,
         asm: false,
+        avx512: true,
+    },
+    GemmTuning {
+        kc: 5,
+        mc: 24,
+        nc: 8,
+        unpacked: 0,
+        asm: true,
+        avx512: false,
+    },
+    GemmTuning {
+        kc: 256,
+        mc: 288,
+        nc: 4096,
+        unpacked: usize::MAX,
+        asm: true,
+        avx512: false,
     },
 ];
 

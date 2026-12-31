@@ -62,7 +62,7 @@ const STEPS: [(isize, isize); 6] = [(1, 1), (2, 1), (1, 3), (-1, 1), (1, -2), (-
 
 /// The kernels of the matrix product: the default choice, small packed blocks through the
 /// assembly tile and through the tiles in Rust, and operands where they lie.
-const GEMM_TUNINGS: [GemmTuning; 4] = [
+const GEMM_TUNINGS: [GemmTuning; 6] = [
     GemmTuning::DEFAULT,
     GemmTuning {
         kc: 5,
@@ -70,6 +70,7 @@ const GEMM_TUNINGS: [GemmTuning; 4] = [
         nc: 8,
         unpacked: 0,
         asm: true,
+        avx512: true,
     },
     GemmTuning {
         kc: 7,
@@ -77,6 +78,7 @@ const GEMM_TUNINGS: [GemmTuning; 4] = [
         nc: 16,
         unpacked: 0,
         asm: false,
+        avx512: true,
     },
     GemmTuning {
         kc: 256,
@@ -84,6 +86,23 @@ const GEMM_TUNINGS: [GemmTuning; 4] = [
         nc: 4096,
         unpacked: usize::MAX,
         asm: false,
+        avx512: true,
+    },
+    GemmTuning {
+        kc: 5,
+        mc: 24,
+        nc: 8,
+        unpacked: 0,
+        asm: true,
+        avx512: false,
+    },
+    GemmTuning {
+        kc: 256,
+        mc: 288,
+        nc: 4096,
+        unpacked: usize::MAX,
+        asm: true,
+        avx512: false,
     },
 ];
 

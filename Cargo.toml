@@ -4,6 +4,7 @@ members = [
     "crates/rgsafemath-core",
     "crates/rgsafemath-capi",
     "crates/rgsafemath-blas",
+    "crates/rgsafemath-algo",
 ]
 exclude = [
     "crates/rgsafemath-python",
@@ -22,7 +23,7 @@ keywords = ["floating-point", "compensated", "ozaki", "eft", "numerics"]
 categories = ["science", "mathematics", "algorithms"]
 
 [workspace.dependencies]
-rgsafemath-core = { path = "crates/rgsafemath-core", version = "0.25.0" }
+rgsafemath-core = { path = "crates/rgsafemath-core", version = "0.25.0", default-features = false }
 ndarray = "0.17"
 rayon = "1.12"
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
@@ -40,5 +41,9 @@ lto = "thin"
 codegen-units = 1
 
 [profile.test.package.rgsafemath-core]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.test.package.rgsafemath-algo]
 opt-level = 3
 debug = "line-tables-only"

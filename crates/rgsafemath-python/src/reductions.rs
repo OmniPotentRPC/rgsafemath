@@ -225,7 +225,10 @@ pub fn log_softmax_rows<'py>(
 /// (0.0, 1.0)
 #[pyfunction]
 #[pyo3(signature = (values, k=3))]
-pub fn sum_k(values: &Bound<'_, PyAny>, k: i64) -> PyResult<f64> {
+pub fn sum_k(
+    values: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_k)] k: i64,
+) -> PyResult<f64> {
     let k: usize = count(k, "k")?;
     let cost = k.saturating_mul(8);
     Ok(reduce(reals(values, "values")?, cost, |xs| {
@@ -282,7 +285,10 @@ pub fn exact_sum_sign(xs: &Bound<'_, PyAny>) -> PyResult<i8> {
 /// 1000.0
 #[pyfunction]
 #[pyo3(signature = (xs, block_size=64))]
-pub fn fab_sum(xs: &Bound<'_, PyAny>, block_size: i64) -> PyResult<f64> {
+pub fn fab_sum(
+    xs: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_block_size)] block_size: i64,
+) -> PyResult<f64> {
     let block_size = count(block_size, "block_size")?;
     Ok(reduce(reals(xs, "xs")?, 4, |xs| {
         rgsafemath_core::fab_sum(xs, block_size)
@@ -838,7 +844,11 @@ pub fn dot2_dekker(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> 
 /// 1.0
 #[pyfunction]
 #[pyo3(signature = (x, y, k=3))]
-pub fn dot_k(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>, k: i64) -> PyResult<f64> {
+pub fn dot_k(
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_k)] k: i64,
+) -> PyResult<f64> {
     let k: usize = count(k, "k")?;
     let cost = k.saturating_mul(16);
     reduce_reals(x, y, cost, |xs, ys| rgsafemath_core::dot_k(xs, ys, k))

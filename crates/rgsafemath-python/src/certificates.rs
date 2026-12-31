@@ -96,9 +96,9 @@ pub fn goal_cert_pcg_refine<'py>(
     l_mat: &Bound<'py, PyAny>,
     b_mat: &Bound<'py, PyAny>,
     k_star_star: &Bound<'py, PyAny>,
-    tau_mu: f64,
-    tau_var: f64,
-    max_rounds: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_f64_tau_mu)] tau_mu: f64,
+    #[pyo3(from_py_with = crate::arguments::arg_f64_tau_var)] tau_var: f64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_max_rounds)] max_rounds: i64,
 ) -> PyResult<(
     Vector<'py>,
     Vector<'py>,

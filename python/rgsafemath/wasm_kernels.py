@@ -341,17 +341,14 @@ def torch_log1mexp(values: ArrayLike) -> np.ndarray:
 
 def torch_sigmoid(values: ArrayLike) -> np.ndarray:
     data = _f64(values)
-    out = sm.sigmoid_certified_slice(data.reshape(-1)).reshape(data.shape)
+    out = sm.sigmoid_slice(data.reshape(-1)).reshape(data.shape)
     return _round_like(out, values)
 
 
 def torch_log_sigmoid(values: ArrayLike) -> np.ndarray:
     data = _f64(values)
-    flat = data.reshape(-1)
-    out = np.empty(flat.shape, dtype=np.float64)
-    for index, value in enumerate(flat):
-        out[index] = sm.log_sigmoid_certified(float(value))
-    return _round_like(out.reshape(data.shape), values)
+    out = sm.log_sigmoid_slice(data.reshape(-1)).reshape(data.shape)
+    return _round_like(out, values)
 
 
 def sum2_grad(grad: ArrayLike, shape: tuple[int, ...]) -> np.ndarray:

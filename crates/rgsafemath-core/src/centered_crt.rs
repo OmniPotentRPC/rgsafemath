@@ -826,7 +826,7 @@ fn reconstruct_centered(
         return Ok(out);
     }
     // Some outputs pay for a table of the multiples of a weight.
-    let tables = mn >= 48;
+    let tables = mn >= 256;
     let mut weights = Vec::with_capacity(s);
     for &m in &CENTERED_MODULI[..s] {
         let mu = u128::from(m);

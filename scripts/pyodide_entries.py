@@ -26,15 +26,15 @@ def pack(value):
         if np.issubdtype(flat.dtype, np.integer):
             return [int(item) for item in flat.reshape(-1)]
         return [pack(item) for item in flat.reshape(-1)]
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, list | tuple):
         return [pack(item) for item in value]
-    if isinstance(value, (bool, np.bool_)):
+    if isinstance(value, bool | np.bool_):
         return bool(value)
-    if isinstance(value, (np.floating, float)):
+    if isinstance(value, np.floating | float):
         return float(value).hex()
-    if isinstance(value, (np.integer, int)):
+    if isinstance(value, np.integer | int):
         return int(value)
-    if isinstance(value, (bytes, bytearray)):
+    if isinstance(value, bytes | bytearray):
         return value.hex()
     if isinstance(value, str):
         return value
@@ -83,11 +83,16 @@ def calls() -> dict:
         "mean2_rows": lambda: sm.mean2_rows(a),
         "sum_k": lambda: sm.sum_k(x, 3),
         "dot2": lambda: sm.dot2(x, y),
+        "dot2_tuned": lambda: sm.dot2_tuned(x, y),
+        "dot2_tuned_floor": lambda: sm.dot2_tuned_floor(x, y),
         "dot2_rows": lambda: sm.dot2_rows(a, b),
+        "repro_dot_rows": lambda: sm.repro_dot_rows(a, b),
+        "repro_dot_rows_broadcast": lambda: sm.repro_dot_rows_broadcast(a, vec),
         "dot2_dekker": lambda: sm.dot2_dekker(x, y),
         "dot_k": lambda: sm.dot_k(x, y, 3),
         "exact_sum": lambda: sm.exact_sum(x),
         "exact_dot": lambda: sm.exact_dot(x, y),
+        "exact_dot3": lambda: sm.exact_dot3(x, y, y),
         "gemv_dot2": lambda: sm.gemv_dot2(a, vec),
         "gemm_dot2": lambda: sm.gemm_dot2(a, b),
         "gemm_exact_residual": lambda: sm.gemm_exact_residual(a, b, a @ b),
@@ -110,6 +115,9 @@ def calls() -> dict:
         ),
         "ozaki2_dot": lambda: sm.ozaki2_dot(x, y, False),
         "ozaki2_gemm": lambda: sm.ozaki2_gemm(a, b, False),
+        "plan_ozaki_fp8_slices": lambda: sm.plan_ozaki_fp8_slices(1.0e-12, 64),
+        "ozaki_fp8_e4m3_gemm": lambda: sm.ozaki_fp8_e4m3_gemm(a, b, 14, False),
+        "ozaki_fp8_e5m2_gemm": lambda: sm.ozaki_fp8_e5m2_gemm(a, b, 18, False),
         "gram_upper_u64": lambda: sm.gram_upper_u64(rows),
         "gram_upper_f64_simd": lambda: sm.gram_upper_f64_simd(rows),
         "gram_upper_ozaki_ii": lambda: sm.gram_upper_ozaki_ii(rows),
@@ -121,6 +129,9 @@ def calls() -> dict:
         "binary128_add": lambda: sm.binary128_add(limbs, limbs),
         "binary128_sum": lambda: sm.binary128_sum(limbs),
         "binary128_dot": lambda: sm.binary128_dot(limbs, limbs),
+        "binary128_gemm_ozaki2": lambda: sm.binary128_gemm_ozaki2(
+            limbs.reshape(1, 2, 2), limbs.reshape(2, 1, 2)
+        ),
         "binary128_parse": lambda: sm.binary128_parse("0.1"),
         "binary128_from_f64": lambda: sm.binary128_from_f64(2.0),
         "binary128_format": lambda: sm.binary128_format(0, 0x4000000000000000),
@@ -213,7 +224,16 @@ def calls() -> dict:
         "asin_certified": lambda: sm.asin_certified(0.5),
         "acos_certified": lambda: sm.acos_certified(0.5),
         "blue_norm2": lambda: sm.blue_norm2(vec),
+        "blue_norm2_tuned": lambda: sm.blue_norm2_tuned(vec),
         "blue_norm2_rows": lambda: sm.blue_norm2_rows(a),
+        "l1_distance_certified": lambda: sm.l1_distance_certified(x, y),
+        "lp_norm_certified": lambda: sm.lp_norm_certified(y, 3.0),
+        "lp_distance_certified": lambda: sm.lp_distance_certified(x, y, 3.0),
+        "sin_deg_certified": lambda: sm.sin_deg_certified(30.0),
+        "cos_deg_certified": lambda: sm.cos_deg_certified(120.0),
+        "sincos_deg_certified": lambda: sm.sincos_deg_certified(90.0),
+        "erf_diff_certified": lambda: sm.erf_diff_certified(3.0, 3.0),
+        "ewald_split_lambda_certified": lambda: sm.ewald_split_lambda_certified(1.0, 0.0, 0.0),
         "angle_rad": lambda: sm.angle_rad(vec, y[:2]),
         "acute_angle_rad": lambda: sm.acute_angle_rad(vec, y[:2]),
         "subspace_angles_rad": lambda: sm.subspace_angles_rad(eye, eye),
@@ -228,7 +248,18 @@ def calls() -> dict:
         "exact_sum_sign": lambda: sm.exact_sum_sign(x),
         "fab_sum": lambda: sm.fab_sum(x, 2),
         "welford_stats": lambda: sm.welford_stats(x),
+        "weighted_welford_stats": lambda: sm.weighted_welford_stats(x, [1.0, 2.0, 1.0, 2.0]),
         "chan_merge": lambda: sm.chan_merge(2, 1.0, 0.5, 2, 2.0, 0.25),
+        "weighted_chan_merge": lambda: sm.weighted_chan_merge(
+            2, 2.0, 2.0, 1.0, 2.0, 2, 2.0, 2.0, 3.0, 2.0
+        ),
+        "entropy_bits_certified": lambda: sm.entropy_bits_certified([0.5, 0.5]),
+        "pebay_cov_stats": lambda: sm.pebay_cov_stats(x, y),
+        "lag1_autocorr_certified": lambda: sm.lag1_autocorr_certified(y),
+        "brier_score_certified": lambda: sm.brier_score_certified([0.2, 0.8], [0.0, 1.0]),
+        "log_loss_certified": lambda: sm.log_loss_certified([0.2, 0.8], [0.0, 1.0]),
+        "flyvbjerg_petersen_certified_se": lambda: sm.flyvbjerg_petersen_certified_se(y),
+        "suffix_scatter_equilibration": lambda: sm.suffix_scatter_equilibration(y),
         "ruiz_equilibrate": lambda: sm.ruiz_equilibrate(a, 5, 1.0e-8),
         "solve_quadratic_real": lambda: sm.solve_quadratic_real(1.0, -3.0, 2.0),
         "kahan_triangle_area": lambda: sm.kahan_triangle_area(3.0, 4.0, 5.0),
@@ -259,6 +290,56 @@ def calls() -> dict:
             eye, eye, eye, np.ones(2), 1, 1.0e-8
         ),
         "spd_solve_refine": lambda: sm.spd_solve_refine(a, vec, 2, 1.0e-10),
+        "cell_geometry_certified": lambda: sm.cell_geometry_certified(np.eye(3)),
+        "triclinic_cell_certified": lambda: sm.triclinic_cell_certified(
+            3.0, 4.0, 5.0, 90.0, 90.0, 90.0
+        ),
+        "schur_rank1_residual_certified": lambda: sm.schur_rank1_residual_certified(
+            4.0, [1.0, 1.0]
+        ),
+        "dpp_greedy_map_certified": lambda: sm.dpp_greedy_map_certified(a, 2),
+        "spd_factor_ozaki_adaptive": lambda: sm.spd_factor_ozaki_adaptive(a),
+        "sym_matrix_exp_certified": lambda: sm.sym_matrix_exp_certified(a),
+        "sym_matrix_sqrt_certified": lambda: sm.sym_matrix_sqrt_certified(a),
+        "sym_gev_subset_refine_compact_wy": lambda: sm.sym_gev_subset_refine_compact_wy(
+            eye, eye, eye, np.ones(2), 1, 1.0e-8
+        ),
+        "sym_gev_cluster_subspace_bound": lambda: sm.sym_gev_cluster_subspace_bound(
+            np.diag([1.0, 5.0]), eye, [[1.0], [0.0]], [1.0], 3.0
+        ),
+        "gsvd_certified_bounds": lambda: sm.gsvd_certified_bounds(
+            [[0.6, 0.0], [0.0, 0.8]],
+            [[0.8, 0.0], [0.0, 0.6]],
+            eye,
+            eye,
+            eye,
+            [0.6, 0.8],
+            [0.8, 0.6],
+        ),
+        "gth_triplet_solve": lambda: sm.gth_triplet_solve(
+            [[0.0, 0.4], [0.2, 0.0]], [1.0, 2.0], [0.5, 0.25], [0.5, 0.25]
+        ),
+        "gth_friedkin_johnsen_solve": lambda: sm.gth_friedkin_johnsen_solve(
+            [[0.0, 1.0], [1.0, 0.0]], [0.25, 0.5], [1.0, -1.0]
+        ),
+        "gth_degroot_stationary": lambda: sm.gth_degroot_stationary(
+            [[0.0, 0.5, 0.5], [0.25, 0.0, 0.75], [1.0 / 3.0, 2.0 / 3.0, 0.0]]
+        ),
+        "gth_triplet_interval_certify": lambda: sm.gth_triplet_interval_certify(
+            [[0.0, 0.4], [0.2, 0.0]],
+            [[0.0, 0.4], [0.2, 0.0]],
+            [1.0, 2.0],
+            [0.5, 0.25],
+            [0.5, 0.25],
+            [0.5, 0.25],
+            [0.5, 0.25],
+        ),
+        "graph_laplacian_effective_resistance": lambda: sm.graph_laplacian_effective_resistance(
+            [[0.0, 2.0, 0.0], [2.0, 0.0, 2.0], [0.0, 2.0, 0.0]], 0, 2
+        ),
+        "weiszfeld_geometric_median_certified": lambda: sm.weiszfeld_geometric_median_certified(
+            [[-1.0, 0.0], [1.0, 0.0], [0.0, -1.0], [0.0, 1.0]]
+        ),
     }
 
 

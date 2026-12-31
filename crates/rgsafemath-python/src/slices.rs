@@ -6,7 +6,7 @@
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::arguments::value_error;
+use crate::arguments::{named, value_error};
 use crate::arrays::{Array, Numbers, Output, addresses, is_f32_array, reals, run, singles};
 
 /// The work for one element, in additions. The functions differ, but none is much cheaper.
@@ -179,7 +179,7 @@ pub fn erfcx_deriv_slice<'py>(
 #[pyo3(signature = (xs, *, out=None))]
 pub fn sincos_certified_slice<'py>(
     xs: &Bound<'py, PyAny>,
-    out: Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
+    out: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Array<'py>, Array<'py>)> {
     map_two(xs, out, rgsafemath_core::sincos_certified_slice)
 }
@@ -198,7 +198,7 @@ pub fn sincos_certified_slice<'py>(
 #[pyo3(signature = (xs, *, out=None))]
 pub fn sincospi_certified_slice<'py>(
     xs: &Bound<'py, PyAny>,
-    out: Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
+    out: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Array<'py>, Array<'py>)> {
     map_two(xs, out, rgsafemath_core::sincospi_certified_slice)
 }
@@ -217,7 +217,7 @@ pub fn sincospi_certified_slice<'py>(
 #[pyo3(signature = (xs, *, out=None))]
 pub fn sinhcosh_certified_slice<'py>(
     xs: &Bound<'py, PyAny>,
-    out: Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
+    out: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Array<'py>, Array<'py>)> {
     map_two(xs, out, rgsafemath_core::sinhcosh_certified_slice)
 }
@@ -283,13 +283,20 @@ fn map_f64_or_f32<'py>(
 /// Two arrays of values of `kernel` at the elements of `xs`.
 fn map_two<'py>(
     xs: &Bound<'py, PyAny>,
-    out: Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
+    out: Option<&Bound<'py, PyAny>>,
     kernel: fn(&[f64], &mut [f64], &mut [f64]),
 ) -> PyResult<(Array<'py>, Array<'py>)> {
     let py = xs.py();
     let numbers = reals(xs, "xs")?;
     let xs = &numbers[..];
-    let (out_first, out_second) = out.unzip();
+    let (out_first, out_second) = match out {
+        Some(pair) => {
+            let (first, second): (Bound<'py, PyAny>, Bound<'py, PyAny>) =
+                pair.extract().map_err(|err| named(py, "out", err))?;
+            (Some(first), Some(second))
+        }
+        None => (None, None),
+    };
     let shape = numbers.shape();
     let mut first = Output::place(py, out_first.as_ref(), shape, &[addresses(xs)])?;
     let taken = [addresses(xs), addresses(first.elements())];

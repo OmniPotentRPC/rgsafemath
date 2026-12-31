@@ -6,15 +6,15 @@
 use pyo3::prelude::*;
 use rgsafemath_core::WelfordState;
 
-use crate::arguments::count;
+use crate::arguments::{count, extract_named};
 
 /// Functions of real numbers that have the same name in the library.
 macro_rules! real_functions {
     ($($(#[$doc:meta])* $name:ident($($x:ident),*) -> $result:ty;)*) => {$(
         $(#[$doc])*
         #[pyfunction]
-        pub fn $name($($x: f64),*) -> $result {
-            rgsafemath_core::$name($($x),*)
+        pub fn $name($($x: &Bound<'_, PyAny>),*) -> PyResult<$result> {
+            Ok(rgsafemath_core::$name($(extract_named::<f64>($x, stringify!($x))?),*))
         }
     )*};
 }
@@ -384,8 +384,16 @@ real_functions! {
 /// >>> rgsafemath.exact_fma(0.1, 10.0, -1.0)
 /// 5.551115123125783e-17
 #[pyfunction]
-pub fn exact_fma(a: f64, b: f64, c: f64) -> f64 {
-    rgsafemath_core::exact_fma_ro(a, b, c)
+pub fn exact_fma(
+    a: &Bound<'_, PyAny>,
+    b: &Bound<'_, PyAny>,
+    c: &Bound<'_, PyAny>,
+) -> PyResult<f64> {
+    Ok(rgsafemath_core::exact_fma_ro(
+        extract_named(a, "a")?,
+        extract_named(b, "b")?,
+        extract_named(c, "c")?,
+    ))
 }
 
 /// ``x * 2**exp`` with a single rounding. An overflow gives an infinity.
@@ -393,9 +401,11 @@ pub fn exact_fma(a: f64, b: f64, c: f64) -> f64 {
 /// >>> rgsafemath.ldexp_f64(0.75, 3)
 /// 6.0
 #[pyfunction]
-pub fn ldexp_f64(x: f64, exp: i64) -> f64 {
+pub fn ldexp_f64(x: &Bound<'_, PyAny>, exp: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let x: f64 = extract_named(x, "x")?;
+    let exp: i64 = extract_named(exp, "exp")?;
     // Beyond these limits the result for a finite number is always zero or infinite.
-    rgsafemath_core::ldexp_f64(x, exp.clamp(-5000, 5000) as i32)
+    Ok(rgsafemath_core::ldexp_f64(x, exp.clamp(-5000, 5000) as i32))
 }
 
 /// Merges the statistics of two samples into those of all their values.
@@ -478,8 +488,10 @@ pub fn weighted_chan_merge(
 /// >>> rgsafemath.sin_deg_certified(30.0)
 /// 0.5
 #[pyfunction]
-pub fn sin_deg_certified(deg: f64) -> f64 {
-    rgsafemath_core::sin_deg_certified(deg)
+pub fn sin_deg_certified(deg: &Bound<'_, PyAny>) -> PyResult<f64> {
+    Ok(rgsafemath_core::sin_deg_certified(extract_named(
+        deg, "deg",
+    )?))
 }
 
 /// Certified cosine of ``deg`` in degrees with exact quadrant and 30-degree reduction.
@@ -487,8 +499,10 @@ pub fn sin_deg_certified(deg: f64) -> f64 {
 /// >>> rgsafemath.cos_deg_certified(120.0)
 /// -0.5
 #[pyfunction]
-pub fn cos_deg_certified(deg: f64) -> f64 {
-    rgsafemath_core::cos_deg_certified(deg)
+pub fn cos_deg_certified(deg: &Bound<'_, PyAny>) -> PyResult<f64> {
+    Ok(rgsafemath_core::cos_deg_certified(extract_named(
+        deg, "deg",
+    )?))
 }
 
 /// Certified ``(sin_deg, cos_deg)`` of ``deg`` in degrees from one exact reduction.
@@ -496,8 +510,10 @@ pub fn cos_deg_certified(deg: f64) -> f64 {
 /// >>> rgsafemath.sincos_deg_certified(90.0)
 /// (1.0, 0.0)
 #[pyfunction]
-pub fn sincos_deg_certified(deg: f64) -> (f64, f64) {
-    rgsafemath_core::sincos_deg_certified(deg)
+pub fn sincos_deg_certified(deg: &Bound<'_, PyAny>) -> PyResult<(f64, f64)> {
+    Ok(rgsafemath_core::sincos_deg_certified(extract_named(
+        deg, "deg",
+    )?))
 }
 
 /// Cancellation-free certified difference ``erf(a) - erf(b)``.
@@ -505,8 +521,11 @@ pub fn sincos_deg_certified(deg: f64) -> (f64, f64) {
 /// >>> rgsafemath.erf_diff_certified(3.0, 3.0)
 /// 0.0
 #[pyfunction]
-pub fn erf_diff_certified(a: f64, b: f64) -> f64 {
-    rgsafemath_core::erf_diff_certified(a, b)
+pub fn erf_diff_certified(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<f64> {
+    Ok(rgsafemath_core::erf_diff_certified(
+        extract_named(a, "a")?,
+        extract_named(b, "b")?,
+    ))
 }
 
 /// Certified Ewald Coulomb splitting ``(erf(alpha * r) - erf(beta * r)) / r``.
@@ -514,6 +533,14 @@ pub fn erf_diff_certified(a: f64, b: f64) -> f64 {
 /// >>> round(rgsafemath.ewald_split_lambda_certified(1.0, 0.0, 0.0), 6)
 /// 1.128379
 #[pyfunction]
-pub fn ewald_split_lambda_certified(alpha: f64, beta: f64, r: f64) -> f64 {
-    rgsafemath_core::ewald_split_lambda_certified(alpha, beta, r)
+pub fn ewald_split_lambda_certified(
+    alpha: &Bound<'_, PyAny>,
+    beta: &Bound<'_, PyAny>,
+    r: &Bound<'_, PyAny>,
+) -> PyResult<f64> {
+    Ok(rgsafemath_core::ewald_split_lambda_certified(
+        extract_named(alpha, "alpha")?,
+        extract_named(beta, "beta")?,
+        extract_named(r, "r")?,
+    ))
 }

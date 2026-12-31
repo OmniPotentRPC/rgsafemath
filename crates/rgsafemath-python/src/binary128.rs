@@ -29,7 +29,7 @@ const _: () = assert!(size_of::<Binary128>() == 16 && align_of::<Binary128>() ==
 pub fn binary128_add<'py>(
     a: &Bound<'py, PyAny>,
     b: &Bound<'py, PyAny>,
-    threads: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_threads)] threads: i64,
     out: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Array<'py>> {
     let py = a.py();
@@ -63,8 +63,8 @@ pub fn binary128_add<'py>(
 #[pyo3(signature = (values, threads=1, accumulate=0))]
 pub fn binary128_sum(
     values: &Bound<'_, PyAny>,
-    threads: i64,
-    accumulate: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_threads)] threads: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_accumulate)] accumulate: i64,
 ) -> PyResult<(u64, u64)> {
     let options = options(threads, accumulate)?;
     let values = words(values, "values")?;
@@ -89,8 +89,8 @@ pub fn binary128_sum(
 pub fn binary128_dot(
     x: &Bound<'_, PyAny>,
     y: &Bound<'_, PyAny>,
-    threads: i64,
-    accumulate: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_threads)] threads: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_accumulate)] accumulate: i64,
 ) -> PyResult<(u64, u64)> {
     let options = options(threads, accumulate)?;
     let (x, y) = (words(x, "x")?, words(y, "y")?);
@@ -118,7 +118,7 @@ pub fn binary128_dot(
 pub fn binary128_gemm_ozaki2<'py>(
     a: &Bound<'py, PyAny>,
     b: &Bound<'py, PyAny>,
-    threads: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_threads)] threads: i64,
     out: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Array<'py>> {
     let py = a.py();

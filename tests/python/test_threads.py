@@ -97,7 +97,9 @@ def test_threads_can_merge_two_ordered_sums_into_each_other():
     [
         lambda x: sm.dot_k(x, x, k=40),
         lambda x: sm.exact_sum(np.tile(x, 5)),
-        lambda x: sm.ozaki2_gemm(x.reshape(400, 1000), x.reshape(1000, 400)),
+        lambda x: sm.ozaki2_gemm(
+            np.tile(x, 2).reshape(800, 1000), np.tile(x, 2).reshape(1000, 800)
+        ),
         lambda x: sm.binary128_sum(np.ones((5 * x.size, 2), np.uint64), accumulate=2),
     ],
 )

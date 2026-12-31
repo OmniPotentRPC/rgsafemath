@@ -449,3 +449,20 @@ def test_webgpu_takes_the_exact_sum_where_the_running_sum_overflows(monkeypatch)
     monkeypatch.setattr(webgpu_repro, "repro_dot", wide)
     running = np.inf
     assert webgpu.dot2([1e200], [1e200]) == np.inf
+
+
+def test_the_new_torch_functions_return_the_values_of_the_kernels():
+    for dtype in (np.float64, np.float32):
+        values = np.array([-8.0, 0.0, 3.0], dtype=dtype)
+        positive = np.array([1.0e-6, 0.7, 4.0], dtype=dtype)
+        got_log1mexp = wk.torch_log1mexp(positive)
+        want_log1mexp = sm.log1mexp_slice(positive.astype(np.float64))
+        np.testing.assert_array_equal(got_log1mexp.view(np.uint64), want_log1mexp.view(np.uint64))
+        got_sigmoid = wk.torch_sigmoid(values)
+        assert got_sigmoid.dtype == dtype
+        want_sigmoid = sm.sigmoid_slice(values.astype(np.float64)).astype(dtype)
+        np.testing.assert_array_equal(got_sigmoid, want_sigmoid)
+        got_log_sigmoid = wk.torch_log_sigmoid(values)
+        assert got_log_sigmoid.dtype == dtype
+        want_log_sigmoid = sm.log_sigmoid_slice(values.astype(np.float64)).astype(dtype)
+        np.testing.assert_array_equal(got_log_sigmoid, want_log_sigmoid)

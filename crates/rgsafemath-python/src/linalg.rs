@@ -119,8 +119,8 @@ pub fn triclinic_cell_certified<'py>(
 #[pyo3(signature = (a, max_iters=100, tol=1e-12))]
 pub fn ruiz_equilibrate<'py>(
     a: &Bound<'py, PyAny>,
-    max_iters: i64,
-    tol: f64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_max_iters)] max_iters: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_f64_tol)] tol: f64,
 ) -> PyResult<(Array<'py>, Vector<'py>, Vector<'py>, usize)> {
     let py = a.py();
     let max_iters = count(max_iters, "max_iters")?;
@@ -293,8 +293,8 @@ pub fn sym_gev_subset_refine<'py>(
     b: &Bound<'py, PyAny>,
     x: &Bound<'py, PyAny>,
     lam: &Bound<'py, PyAny>,
-    max_iters: i64,
-    tol: f64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_max_iters)] max_iters: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_f64_tol)] tol: f64,
 ) -> PyResult<Refined<'py>> {
     let (max_iters, tol) = (count(max_iters, "max_iters")?, nonnegative(tol, "tol")?);
     let (a, b, x, lam) = (
@@ -331,8 +331,8 @@ pub fn sym_gev_subset_refine_block2<'py>(
     d_scale: &Bound<'py, PyAny>,
     x: &Bound<'py, PyAny>,
     lam: &Bound<'py, PyAny>,
-    max_iters: i64,
-    tol: f64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_max_iters)] max_iters: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_f64_tol)] tol: f64,
 ) -> PyResult<Refined<'py>> {
     let (max_iters, tol) = (count(max_iters, "max_iters")?, nonnegative(tol, "tol")?);
     let (a, s11, l11) = (reals(a, "a")?, reals(s11, "s11")?, reals(l11, "l11")?);
@@ -385,8 +385,8 @@ pub fn ogita_aishima_sygev_refine<'py>(
     b: &Bound<'py, PyAny>,
     x: &Bound<'py, PyAny>,
     lam: &Bound<'py, PyAny>,
-    max_iters: i64,
-    tol: f64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_max_iters)] max_iters: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_f64_tol)] tol: f64,
 ) -> PyResult<Refined<'py>> {
     let (max_iters, tol) = (count(max_iters, "max_iters")?, nonnegative(tol, "tol")?);
     let (a, b, x, lam) = (
@@ -419,8 +419,8 @@ pub fn ogita_aishima_sygev_refine<'py>(
 pub fn spd_solve_refine<'py>(
     a: &Bound<'py, PyAny>,
     b: &Bound<'py, PyAny>,
-    max_iters: i64,
-    tol: f64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_max_iters)] max_iters: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_f64_tol)] tol: f64,
 ) -> PyResult<(Array<'py>, usize, f64)> {
     let py = a.py();
     let (max_iters, tol) = (count(max_iters, "max_iters")?, nonnegative(tol, "tol")?);
@@ -476,7 +476,7 @@ pub fn schur_rank1_residual_certified(diag_orig: f64, c_row: &Bound<'_, PyAny>) 
 #[pyo3(signature = (kernel, max_select, min_gain=0.0))]
 pub fn dpp_greedy_map_certified<'py>(
     kernel: &Bound<'py, PyAny>,
-    max_select: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_max_select)] max_select: i64,
     min_gain: f64,
 ) -> PyResult<(Vec<usize>, Vector<'py>, f64)> {
     let py = kernel.py();
@@ -517,7 +517,7 @@ pub fn spd_factor_ozaki_adaptive<'py>(
     a: &Bound<'py, PyAny>,
     shift: f64,
     target_rel_tol: f64,
-    block_size: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_block_size)] block_size: i64,
 ) -> PyResult<(Array<'py>, f64, (usize, usize, usize, usize, usize))> {
     let py = a.py();
     let block_size = count(block_size, "block_size")?;
@@ -633,10 +633,10 @@ pub fn sym_gev_subset_refine_compact_wy<'py>(
     b: &Bound<'py, PyAny>,
     x: &Bound<'py, PyAny>,
     lam: &Bound<'py, PyAny>,
-    max_iters: i64,
-    tol: f64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_max_iters)] max_iters: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_f64_tol)] tol: f64,
 ) -> PyResult<Refined<'py>> {
-    let max_iters = count(max_iters, "max_iters")?;
+    let (max_iters, tol) = (count(max_iters, "max_iters")?, nonnegative(tol, "tol")?);
     let (a, b, x, lam) = (
         reals(a, "a")?,
         reals(b, "b")?,
@@ -1004,8 +1004,8 @@ pub fn graph_laplacian_effective_resistance(
 pub fn weiszfeld_geometric_median_certified<'py>(
     points: &Bound<'py, PyAny>,
     weights: Option<&Bound<'py, PyAny>>,
-    max_iters: i64,
-    tol: f64,
+    #[pyo3(from_py_with = crate::arguments::arg_i64_max_iters)] max_iters: i64,
+    #[pyo3(from_py_with = crate::arguments::arg_f64_tol)] tol: f64,
 ) -> PyResult<(Vector<'py>, f64, f64, f64, usize, bool)> {
     let py = points.py();
     let points = reals(points, "points")?;

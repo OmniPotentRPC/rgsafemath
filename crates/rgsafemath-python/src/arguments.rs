@@ -69,3 +69,33 @@ pub fn value_error(message: impl Display) -> PyErr {
 pub fn type_error(message: impl Display) -> PyErr {
     PyTypeError::new_err(message.to_string())
 }
+
+/// Extracts `value` as `T`, naming `name` in any conversion error.
+pub fn extract_named<'py, T: pyo3::FromPyObjectOwned<'py>>(
+    value: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<T> {
+    value.extract().map_err(|err| named(value.py(), name, err))
+}
+
+macro_rules! arg_extractors {
+    ($($fn_name:ident($param:literal) -> $ty:ty;)*) => {$(
+        pub fn $fn_name(value: &Bound<'_, PyAny>) -> PyResult<$ty> {
+            extract_named(value, $param)
+        }
+    )*};
+}
+
+arg_extractors! {
+    arg_i64_k("k") -> i64;
+    arg_i64_block_size("block_size") -> i64;
+    arg_i64_max_iters("max_iters") -> i64;
+    arg_i64_max_rounds("max_rounds") -> i64;
+    arg_i64_max_select("max_select") -> i64;
+    arg_i64_threads("threads") -> i64;
+    arg_i64_accumulate("accumulate") -> i64;
+    arg_f64_tol("tol") -> f64;
+    arg_f64_tau_mu("tau_mu") -> f64;
+    arg_f64_tau_var("tau_var") -> f64;
+    arg_f64_beta("beta") -> f64;
+}

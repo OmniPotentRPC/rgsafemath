@@ -24,6 +24,13 @@ All notable changes to `rgsafemath` will be documented in this file.
   They give distances, wraps, boxes, bins and sort orders.
   Each call takes the widest instructions of the processor.
   The results have the same bits at every width.
+- `SpdFactor::from_lower` takes over a Cholesky factor from elsewhere.
+  LAPACK or a GPU may have made it.
+  An entry that is not finite and a pivot that is not positive are errors.
+  `from_lower_packed` takes a packed triangle.
+- `SpdFactor::abs_product_bound` bounds the 2-norm of `|L| |L^T|`.
+  This number scales the errors of a factor and its solutions.
+  C and C++ have all three functions.
 
 ### Fixed
 - `frame_kabsch_rotation` is accurate when its two largest eigenvalues are close.

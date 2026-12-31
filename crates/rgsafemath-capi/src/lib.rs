@@ -4198,6 +4198,89 @@ pub unsafe extern "C" fn rgsafemath_spd_factor_new_packed(
     })
 }
 
+/// Gives the caller a handle of the factor that `take` makes from the `len` entries of `lower`.
+///
+/// # Safety
+/// `lower` addresses `len` readable values. `out` is writable. `out_column` and `out_value` are
+/// null or writable.
+unsafe fn spd_factor_from(
+    lower: *const f64,
+    len: usize,
+    out: *mut *mut RgsafemathSpdFactor,
+    out_column: *mut usize,
+    out_value: *mut f64,
+    take: impl Fn(&[f64]) -> Result<SpdFactor, SpdFactorError>,
+) -> Result<(), i32> {
+    let outputs = [
+        elem_span(out, 1)?,
+        optional_span(out_column, 1)?,
+        optional_span(out_value, 1)?,
+    ];
+    separate(&outputs, &[elem_span(lower, len)?])?;
+    let factor = take(unsafe { view(lower, len) }?)
+        .map_err(|err| unsafe { write_pivot_info(err, out_column, out_value) })?;
+    unsafe { *out = Box::into_raw(Box::new(RgsafemathSpdFactor(factor))) };
+    Ok(())
+}
+
+/// Takes over a Cholesky factor `L` that something else has made. Only its lower triangle is
+/// read, and the shift is 0.
+///
+/// # Safety
+/// `lower` addresses `n * n` readable values. `out` is writable. `out_column` and `out_value` are
+/// null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_from_lower(
+    lower: *const f64,
+    n: usize,
+    order: i32,
+    out: *mut *mut RgsafemathSpdFactor,
+    out_column: *mut usize,
+    out_value: *mut f64,
+) -> i32 {
+    status(|| {
+        elem_span(out, 1)?;
+        unsafe { *out = core::ptr::null_mut() };
+        let (len, order) = (area(n, n)?, storage_order(order)?);
+        let take = |l: &[f64]| SpdFactor::from_lower(l, n, order);
+        unsafe { spd_factor_from(lower, len, out, out_column, out_value, take) }
+    })
+}
+
+/// [`rgsafemath_spd_factor_from_lower`] for a row-major packed lower triangle of length
+/// `n * (n + 1) / 2`.
+///
+/// # Safety
+/// `lower_packed` addresses `n * (n + 1) / 2` readable values. `out` is writable. `out_column` and
+/// `out_value` are null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_from_lower_packed(
+    lower_packed: *const f64,
+    n: usize,
+    out: *mut *mut RgsafemathSpdFactor,
+    out_column: *mut usize,
+    out_value: *mut f64,
+) -> i32 {
+    status(|| {
+        elem_span(out, 1)?;
+        unsafe { *out = core::ptr::null_mut() };
+        let len = packed_lower_len(n).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let take = |l: &[f64]| SpdFactor::from_lower_packed(l, n);
+        unsafe { spd_factor_from(lower_packed, len, out, out_column, out_value, take) }
+    })
+}
+
+/// Upper bound `||L||_1 ||L||_inf` of the 2-norm of `|L| |L^T|`.
+///
+/// # Safety
+/// `factor` is null, which gives a NaN, or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_abs_product_bound(
+    factor: *const RgsafemathSpdFactor,
+) -> f64 {
+    unsafe { spd_factor(factor) }.map_or(f64::NAN, SpdFactor::abs_product_bound)
+}
+
 /// Writes the row-major packed lower triangle of `L` (`dim * (dim + 1) / 2` entries) into `out`.
 ///
 /// # Safety

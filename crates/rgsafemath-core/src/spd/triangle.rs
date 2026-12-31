@@ -335,6 +335,26 @@ impl Triangle {
         });
     }
 
+    /// Replaces `x` by `L L^T x`, in plain arithmetic.
+    pub(super) fn multiply_symmetric(&self, x: &mut [f64]) {
+        debug_assert_eq!(x.len(), self.order);
+        let mut y = vec![0.0; self.order];
+        for (g, rows) in x.chunks(8).enumerate() {
+            for (sum, column) in y.iter_mut().zip(&self.strips[start(g)..][..8 * g + 8]) {
+                *sum += column.iter().zip(rows).map(|(l, x)| l * x).sum::<f64>();
+            }
+        }
+        for (g, rows) in x.chunks_mut(8).enumerate() {
+            let mut sums = [0.0; 8];
+            for (y, column) in y.iter().zip(&self.strips[start(g)..][..8 * g + 8]) {
+                for (sum, l) in sums.iter_mut().zip(column) {
+                    *sum += l * y;
+                }
+            }
+            rows.copy_from_slice(&sums[..rows.len()]);
+        }
+    }
+
     /// Rigorous outward upper bounds `(max_j L_jj^2, ||L||_F^2, ||H||_F^2)` for a completed
     /// Cholesky factor, where `H_ij = |L_ij| L_jj` for `i > j`.
     ///

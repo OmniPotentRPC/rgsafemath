@@ -248,6 +248,17 @@ No entry is ever replaced.
 The condition number is estimated from a few solutions.
 See @@rst::cite:`highamFortranCodesEstimating1988`@@ for that method.
 
+=SpdFactor::from_lower= takes over a factor that something else has made, such
+as LAPACK or a GPU.
+It reads the lower triangle only.
+Every entry must be finite, and those on the diagonal must be positive.
+The solutions are as accurate as with an own factor, but for the product of the
+given factor and its transpose.
+How far this product is from the original matrix depends on where the factor
+comes from.
+=abs_product_bound= bounds the 2-norm of the product of the absolute values of
+the factor and its transpose, which scales these errors.
+
 A factorization that completes is no proof that every eigenvalue is positive.
 =proves_positive_definite= gives the proof.
 It factors the matrix after its diagonal was lowered by a bound for all rounding

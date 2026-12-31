@@ -15,12 +15,14 @@ use rgsafemath_core::{
     BlockingLevel, CellGeometry, ERFCX_MOMENTS_MAX_ORDER, EquilibrationResult, PebayCovState,
     ResidualBoundError, ResidualDims, TriclinicCell, WeightedWelfordState, affine_norm_sq_cmp,
     brier_score_certified, cell_geometry_certified, cos_deg_certified, division_cutoff_ge,
-    entropy_bits_certified, erfcx_gap_certified, erfcx_moments_certified, exact_weighted_dot,
-    flyvbjerg_petersen_blocking, flyvbjerg_petersen_certified_se, fma_residual_bound_colmajor,
-    inverse_residual_bound, l1_distance_certified, lag1_autocorr_certified, log_loss_certified,
-    logdet_moment_bounds, lp_distance_certified, lp_norm_certified, pebay_cov_stats,
-    row_abs_upper_colmajor, sin_deg_certified, sincos_deg_certified, suffix_scatter_equilibration,
-    triclinic_cell_certified, weighted_chan_merge, weighted_welford_stats,
+    dpp_greedy_map_certified, entropy_bits_certified, erfcx_gap_certified, erfcx_moments_certified,
+    exact_weighted_dot, flyvbjerg_petersen_blocking, flyvbjerg_petersen_certified_se,
+    fma_residual_bound_colmajor, inverse_residual_bound, l1_distance_certified,
+    lag1_autocorr_certified, log_loss_certified, logdet_moment_bounds, lp_distance_certified,
+    lp_norm_certified, pebay_cov_stats, row_abs_upper_colmajor, schur_rank1_residual_certified,
+    schur_rank1_update_certified, sin_deg_certified, sincos_deg_certified,
+    suffix_scatter_equilibration, triclinic_cell_certified, weighted_chan_merge,
+    weighted_welford_stats,
 };
 
 use crate::buffers::{
@@ -29,7 +31,7 @@ use crate::buffers::{
 };
 use crate::{
     RGSAFEMATH_ERR_INVALID_ARG, RGSAFEMATH_ERR_NOT_CONVERGED, RGSAFEMATH_ERR_RANGE,
-    RGSAFEMATH_ERR_SHAPE,
+    RGSAFEMATH_ERR_SHAPE, spd_status, storage_order,
 };
 
 #[inline]
@@ -664,6 +666,107 @@ pub unsafe extern "C" fn rgsafemath_triclinic_cell_certified(
     })
 }
 
+/// Certified Schur diagonal residual `max(0.0, diag_orig - ||c_row||_2^2)`.
+///
+/// # Safety
+/// When `len > 0`, `c_row` must point to `len` readable `f64` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_schur_rank1_residual_certified(
+    diag_orig: f64,
+    c_row: *const f64,
+    len: usize,
+) -> f64 {
+    value(|| {
+        let s = unsafe { view(c_row, len) }?;
+        Ok(schur_rank1_residual_certified(diag_orig, s))
+    })
+}
+
+/// One certified incremental Cholesky rank-1 Schur update step.
+///
+/// # Safety
+/// `diag_orig`, `kernel_col`, and `d2` address `n` elements; `c_mat` addresses `n * stride`
+/// elements; `out_log_gain` is null or writable. Outputs must not overlap inputs or each other.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_schur_rank1_update_certified(
+    diag_orig: *const f64,
+    kernel_col: *const f64,
+    c_mat: *mut f64,
+    d2: *mut f64,
+    n: usize,
+    stride: usize,
+    step: usize,
+    pivot: usize,
+    out_log_gain: *mut f64,
+) -> i32 {
+    status(|| {
+        let ns = area(n, stride)?;
+        separate(
+            &[
+                elem_span(c_mat, ns)?,
+                elem_span(d2, n)?,
+                optional_span(out_log_gain, 1)?,
+            ],
+            &[elem_span(diag_orig, n)?, elem_span(kernel_col, n)?],
+        )?;
+        let d_orig = unsafe { view(diag_orig, n) }?;
+        let k_col = unsafe { view(kernel_col, n) }?;
+        let c = unsafe { view_mut(c_mat, ns) }?;
+        let d2_s = unsafe { view_mut(d2, n) }?;
+        let lg = schur_rank1_update_certified(d_orig, k_col, c, d2_s, n, stride, step, pivot)
+            .map_err(spd_status)?;
+        unsafe { store_optional(out_log_gain, &[lg]) }
+    })
+}
+
+/// Certified greedy MAP DPP selection on an `n x n` symmetric PSD kernel matrix.
+///
+/// # Safety
+/// `kernel` addresses `n * n` readable values; `out_count` is writable; `out_selected` and
+/// `out_gains` are null or writable for `min(max_select, n)` elements; `out_log_det` is null or
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_dpp_greedy_map_certified(
+    kernel: *const f64,
+    n: usize,
+    order: i32,
+    max_select: usize,
+    min_gain: f64,
+    out_selected: *mut usize,
+    out_gains: *mut f64,
+    out_count: *mut usize,
+    out_log_det: *mut f64,
+) -> i32 {
+    status(|| {
+        let nn = area(n, n)?;
+        let k_lim = max_select.min(n);
+        separate(
+            &[
+                optional_span(out_selected, k_lim)?,
+                optional_span(out_gains, k_lim)?,
+                elem_span(out_count, 1)?,
+                optional_span(out_log_det, 1)?,
+            ],
+            &[elem_span(kernel, nn)?],
+        )?;
+        let order = storage_order(order)?;
+        let k_slice = unsafe { view(kernel, nn) }?;
+        let res = dpp_greedy_map_certified(k_slice, n, order, max_select, min_gain)
+            .map_err(spd_status)?;
+        unsafe {
+            store(out_count, &[res.selected.len()])?;
+            store_optional(out_log_det, &[res.log_det])?;
+            if !out_selected.is_null() && !res.selected.is_empty() {
+                store(out_selected, &res.selected)?;
+            }
+            if !out_gains.is_null() && !res.gains.is_empty() {
+                store(out_gains, &res.gains)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -953,6 +1056,52 @@ mod tests {
             );
             assert_eq!(cg.signed_volume, 60.0);
             assert_eq!(cg.rank, 3);
+
+            assert_eq!(
+                rgsafemath_schur_rank1_residual_certified(1.0, [1.0].as_ptr(), 1),
+                0.0
+            );
+            let k_dpp = [1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 4.0];
+            let mut sel = [0usize; 3];
+            let mut gains = [0.0f64; 3];
+            let mut count = 0usize;
+            let mut log_det = 0.0f64;
+            assert_eq!(
+                rgsafemath_dpp_greedy_map_certified(
+                    k_dpp.as_ptr(),
+                    3,
+                    0,
+                    3,
+                    1e-12,
+                    sel.as_mut_ptr(),
+                    gains.as_mut_ptr(),
+                    &mut count,
+                    &mut log_det,
+                ),
+                RGSAFEMATH_OK
+            );
+            assert_eq!(count, 2);
+            assert_eq!(sel[0], 2);
+            assert_eq!(sel[1], 0);
+            let mut d2_step = [1.0, 4.0];
+            let mut c_step = [0.0; 2];
+            let mut lg_step = 0.0;
+            assert_eq!(
+                rgsafemath_schur_rank1_update_certified(
+                    [1.0, 4.0].as_ptr(),
+                    [0.0, 4.0].as_ptr(),
+                    c_step.as_mut_ptr(),
+                    d2_step.as_mut_ptr(),
+                    2,
+                    1,
+                    0,
+                    1,
+                    &mut lg_step,
+                ),
+                RGSAFEMATH_OK
+            );
+            assert_eq!(d2_step[1], 0.0);
+            assert_eq!(d2_step[0], 1.0);
         }
     }
 }

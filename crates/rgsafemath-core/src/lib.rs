@@ -231,9 +231,10 @@ pub use siam::{
 };
 pub use simpson::{SimpsonError, simpson_sum_certified, simpson_weights_certified};
 pub use spd::{
-    CUDA_PACKED_SPD_ENTRY_POINTS, CUDA_PACKED_SPD_KERNELS_SRC, SpdFactor, SpdFactorError,
-    StorageOrder, packed_lower_len, packed_trsm_dot2, proves_noise_floor,
-    proves_noise_floor_packed, proves_positive_definite, proves_positive_definite_packed,
+    CUDA_PACKED_SPD_ENTRY_POINTS, CUDA_PACKED_SPD_KERNELS_SRC, DppMapResult, OzakiCholeskyStats,
+    SpdFactor, SpdFactorError, StorageOrder, dpp_greedy_map_certified, packed_lower_len,
+    packed_trsm_dot2, proves_noise_floor, proves_noise_floor_packed, proves_positive_definite,
+    proves_positive_definite_packed, schur_rank1_residual_certified, schur_rank1_update_certified,
 };
 pub use special::{
     ERFCX_MOBIUS_REL_BOUND, cos_deg_certified, cospi_certified, cospi_certified_slice,

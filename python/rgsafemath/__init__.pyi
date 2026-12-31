@@ -732,6 +732,19 @@ def spd_solve_refine(
 ) -> tuple[NDArray[np.float64], int, float]:
     """Solution ``x`` of ``a @ x = b`` for a symmetric positive definite ``(n, n)`` matrix ``a``."""
 
+def schur_rank1_residual_certified(diag_orig: float, c_row: ArrayLike) -> float:
+    """Certified Schur diagonal residual ``max(0.0, diag_orig - ||c_row||_2^2)``."""
+
+def dpp_greedy_map_certified(
+    kernel: ArrayLike, max_select: int, min_gain: float = 0.0
+) -> tuple[list[int], NDArray[np.float64], float]:
+    """Certified greedy MAP selection for a determinantal point process kernel ``kernel``."""
+
+def spd_factor_ozaki_adaptive(
+    a: ArrayLike, shift: float = 0.0, target_rel_tol: float = 0.0, block_size: int = 0
+) -> tuple[NDArray[np.float64], float, tuple[int, int, int, int, int]]:
+    """Blocked Cholesky factor of ``a + shift * I`` with adaptive Ozaki Scheme II Schur updates."""
+
 def subspace_angles_rad(q_a: ArrayLike, q_b: ArrayLike) -> NDArray[np.float64]:
     """Angles in radians between the spaces that the columns of ``q_a`` and of ``q_b`` span."""
 
@@ -922,6 +935,7 @@ __all__ = [
     "dot_bf16",
     "dot_f16",
     "dot_k",
+    "dpp_greedy_map_certified",
     "entropy_bits_certified",
     "erf_certified",
     "erf_certified_slice",
@@ -1002,6 +1016,7 @@ __all__ = [
     "robust_complex_div",
     "ruiz_equilibrate",
     "safe_givens",
+    "schur_rank1_residual_certified",
     "sin_certified",
     "sin_certified_slice",
     "sin_deg_certified",
@@ -1018,6 +1033,7 @@ __all__ = [
     "sinpi_certified",
     "sinpi_certified_slice",
     "solve_quadratic_real",
+    "spd_factor_ozaki_adaptive",
     "spd_solve_refine",
     "subspace_angles_rad",
     "suffix_scatter_equilibration",

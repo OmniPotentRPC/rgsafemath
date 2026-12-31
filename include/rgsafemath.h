@@ -696,6 +696,19 @@ typedef struct rgsafemath_spd_factor rgsafemath_spd_factor;
 int32_t rgsafemath_spd_factor_new(
     const double *a, size_t n, int32_t order, const double *shifts, size_t n_shifts,
     rgsafemath_spd_factor **out, size_t *out_column, double *out_value);
+
+typedef struct {
+    size_t blocks_total;
+    size_t blocks_ozaki;
+    size_t blocks_upgraded;
+    size_t moduli_min;
+    size_t moduli_max;
+} rgsafemath_ozaki_cholesky_stats_t;
+
+int32_t rgsafemath_spd_factor_new_ozaki_adaptive(
+    const double *a, size_t n, int32_t order, double shift, double target_rel_tol,
+    size_t block_size, rgsafemath_spd_factor **out, rgsafemath_ozaki_cholesky_stats_t *out_stats,
+    size_t *out_column, double *out_value);
 void rgsafemath_spd_factor_free(rgsafemath_spd_factor *factor);
 size_t rgsafemath_spd_factor_dim(const rgsafemath_spd_factor *factor);
 double rgsafemath_spd_factor_shift(const rgsafemath_spd_factor *factor);
@@ -1086,6 +1099,14 @@ int32_t rgsafemath_cell_geometry_certified(const double *h, double tol,
     rgsafemath_cell_geometry_t *out);
 int32_t rgsafemath_triclinic_cell_certified(double a, double b, double c, double alpha_deg,
     double beta_deg, double gamma_deg, rgsafemath_triclinic_cell_t *out);
+
+double rgsafemath_schur_rank1_residual_certified(double diag_orig, const double *c_row, size_t len);
+int32_t rgsafemath_schur_rank1_update_certified(
+    const double *diag_orig, const double *kernel_col, double *c_mat, double *d2,
+    size_t n, size_t stride, size_t step, size_t pivot, double *out_log_gain);
+int32_t rgsafemath_dpp_greedy_map_certified(
+    const double *kernel, size_t n, int32_t order, size_t max_select, double min_gain,
+    size_t *out_selected, double *out_gains, size_t *out_count, double *out_log_det);
 
 /* Subtraction-free dense GTH (I - L)(S - U), symmetric conductance LDL^T,
  * and compensated Dot2 column-major triangular solves.

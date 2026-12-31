@@ -46,8 +46,9 @@ mod _rgsafemath {
     use super::dlpack::{dlpack_dot2, dlpack_repro_dot, dlpack_repro_sum, dlpack_sum2};
     #[pymodule_export]
     use super::linalg::{
-        cell_geometry_certified, mgs2_reorthogonalize, ogita_aishima_sygev_refine,
-        ruiz_equilibrate, spd_solve_refine, subspace_angles_rad, sym_gev_b_orthonormalize,
+        cell_geometry_certified, dpp_greedy_map_certified, mgs2_reorthogonalize,
+        ogita_aishima_sygev_refine, ruiz_equilibrate, schur_rank1_residual_certified,
+        spd_factor_ozaki_adaptive, spd_solve_refine, subspace_angles_rad, sym_gev_b_orthonormalize,
         sym_gev_exact_rayleigh, sym_gev_exact_residual, sym_gev_subset_refine,
         sym_gev_subset_refine_block2, triclinic_cell_certified,
     };

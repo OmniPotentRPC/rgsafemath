@@ -446,6 +446,121 @@ pub fn spd_solve_refine<'py>(
     Ok((solution.finish()?, iterations, error))
 }
 
+/// Certified Schur diagonal residual ``max(0.0, diag_orig - ||c_row||_2^2)``.
+///
+/// Uses compensated ``Sum2`` with an automatic exact ``ReproAcc`` fallback under cancellation.
+///
+/// >>> rgsafemath.schur_rank1_residual_certified(1.0, [1.0])
+/// 0.0
+#[pyfunction]
+pub fn schur_rank1_residual_certified(diag_orig: f64, c_row: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let c = reals(c_row, "c_row")?;
+    c.check_shape("c_row", &[c.len()])?;
+    Ok(rgsafemath_core::schur_rank1_residual_certified(
+        diag_orig,
+        &c[..],
+    ))
+}
+
+/// Certified greedy MAP selection for a determinantal point process kernel ``kernel``.
+///
+/// Returns ``(selected, gains, log_det)`` for a symmetric positive semidefinite ``(n, n)``
+/// matrix ``kernel``.
+///
+/// >>> sel, gains, log_det = rgsafemath.dpp_greedy_map_certified(
+/// ...     [[1.0, 0.0], [0.0, 4.0]], 2
+/// ... )
+/// >>> sel
+/// [1, 0]
+#[pyfunction]
+#[pyo3(signature = (kernel, max_select, min_gain=0.0))]
+pub fn dpp_greedy_map_certified<'py>(
+    kernel: &Bound<'py, PyAny>,
+    max_select: i64,
+    min_gain: f64,
+) -> PyResult<(Vec<usize>, Vector<'py>, f64)> {
+    let py = kernel.py();
+    let max_select = count(max_select, "max_select")?;
+    let k = reals(kernel, "kernel")?;
+    let n = k.square("kernel")?;
+    let k_slice = &k[..];
+    let res = run(
+        py,
+        product_work(8, [n, max_select.min(n), max_select.min(n)]),
+        || {
+            rgsafemath_core::dpp_greedy_map_certified(
+                k_slice,
+                n,
+                rgsafemath_core::StorageOrder::RowMajor,
+                max_select,
+                min_gain,
+            )
+        },
+    )
+    .map_err(spd_failed)?;
+    Ok((res.selected, res.gains.into_pyarray(py), res.log_det))
+}
+
+/// Blocked Cholesky factor of ``a + shift * I`` with adaptive Ozaki Scheme II Schur updates.
+///
+/// Returns ``(lower, log_det, stats)`` where ``stats`` is
+/// ``(blocks_total, blocks_ozaki, blocks_upgraded, moduli_min, moduli_max)``.
+///
+/// >>> low, log_det, stats = rgsafemath.spd_factor_ozaki_adaptive([[4.0, 2.0], [2.0, 5.0]])
+/// >>> low
+/// array([[2., 0.],
+///        [1., 2.]])
+#[pyfunction]
+#[pyo3(signature = (a, shift=0.0, target_rel_tol=0.0, block_size=0))]
+#[allow(clippy::type_complexity)]
+pub fn spd_factor_ozaki_adaptive<'py>(
+    a: &Bound<'py, PyAny>,
+    shift: f64,
+    target_rel_tol: f64,
+    block_size: i64,
+) -> PyResult<(Array<'py>, f64, (usize, usize, usize, usize, usize))> {
+    let py = a.py();
+    let block_size = count(block_size, "block_size")?;
+    let arr = reals(a, "a")?;
+    let n = arr.square("a")?;
+    let a_slice = &arr[..];
+    let (lower, log_det, stats) = run(py, product_work(4, [n, n, n]), || {
+        let (factor, stats) = rgsafemath_core::SpdFactor::factor_ozaki_adaptive_with_stats(
+            a_slice,
+            n,
+            rgsafemath_core::StorageOrder::RowMajor,
+            shift,
+            target_rel_tol,
+            block_size,
+        )?;
+        Ok((
+            factor.lower(rgsafemath_core::StorageOrder::RowMajor),
+            factor.log_det(),
+            stats,
+        ))
+    })
+    .map_err(spd_failed)?;
+    Ok((
+        new_array(py, &[n, n], lower)?,
+        log_det,
+        (
+            stats.blocks_total,
+            stats.blocks_ozaki,
+            stats.blocks_upgraded,
+            stats.moduli_min,
+            stats.moduli_max,
+        ),
+    ))
+}
+
+fn spd_failed(err: rgsafemath_core::SpdFactorError) -> PyErr {
+    match err {
+        rgsafemath_core::SpdFactorError::Pivot { .. } => PyRuntimeError::new_err(err.to_string()),
+        rgsafemath_core::SpdFactorError::Shape
+        | rgsafemath_core::SpdFactorError::NonFinite { .. } => value_error(err.to_string()),
+    }
+}
+
 /// Runs `kernel` on copies of the vectors `x` and the values `lam`, and describes the result.
 fn refine<'py>(
     n: usize,

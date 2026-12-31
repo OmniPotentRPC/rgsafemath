@@ -18,9 +18,9 @@ use buffers::{
 use rgsafemath_core::{
     CenterMode, DenseResidualError, DispatchPolicy, EXACT_TRIPLE_ACC_WIRE_BYTES, ExactGemmSelect,
     ExactGevError, ExactTripleAcc, GevRefineReport, GoalCertError, GoalCertGpBounds,
-    GoalCertRefineResult, HardwareTopology, OzakiError, OzakiMode, REPRO_ACC_WIRE_BYTES, ReproAcc,
-    SpdFactor, SpdFactorError, StorageOrder, Sum2, TopologySource, atan_certified,
-    beta_inc_certified, beta_quantile_certified, bf16_to_f64, blue_norm2_rows,
+    GoalCertRefineResult, HardwareTopology, OzakiCholeskyStats, OzakiError, OzakiMode,
+    REPRO_ACC_WIRE_BYTES, ReproAcc, SpdFactor, SpdFactorError, StorageOrder, Sum2, TopologySource,
+    atan_certified, beta_inc_certified, beta_quantile_certified, bf16_to_f64, blue_norm2_rows,
     centered_crt_gemm_i64, cospi_certified, csr_dot2_residual, dot_bf16_certified,
     dot_f16_certified, dot_k, dot2, dot2_dekker, dot2_rows, dot2_seq, erf_certified,
     erfc_certified, erfcx_certified, exact_dot3, exact_fma_ro, exact_gemm_dispatch_colmajor_into,
@@ -3588,7 +3588,7 @@ pub unsafe extern "C" fn rgsafemath_spd_solve_refine_cm(
 /// Opaque Cholesky factor of `A + shift I`.
 pub struct RgsafemathSpdFactor(SpdFactor);
 
-fn storage_order(order: i32) -> Result<StorageOrder, i32> {
+pub(crate) fn storage_order(order: i32) -> Result<StorageOrder, i32> {
     match order {
         0 => Ok(StorageOrder::RowMajor),
         1 => Ok(StorageOrder::ColMajor),
@@ -3596,7 +3596,7 @@ fn storage_order(order: i32) -> Result<StorageOrder, i32> {
     }
 }
 
-fn spd_status(err: SpdFactorError) -> i32 {
+pub(crate) fn spd_status(err: SpdFactorError) -> i32 {
     match err {
         SpdFactorError::Shape => RGSAFEMATH_ERR_SHAPE,
         SpdFactorError::Pivot { .. } => RGSAFEMATH_ERR_PIVOT,
@@ -3666,6 +3666,69 @@ pub unsafe extern "C" fn rgsafemath_spd_factor_new(
         match SpdFactor::factor_with_shifts(a, n, order, shifts) {
             Ok(factor) => {
                 unsafe { *out = Box::into_raw(Box::new(RgsafemathSpdFactor(factor))) };
+                Ok(())
+            }
+            Err(err) => {
+                if let SpdFactorError::Pivot { column, value } = err {
+                    unsafe {
+                        store_optional(out_column, &[column])?;
+                        store_optional(out_value, &[value])?;
+                    }
+                }
+                Err(spd_status(err))
+            }
+        }
+    })
+}
+
+/// Factors `A + shift I` using blocked Cholesky with adaptive Ozaki Scheme II trailing Schur
+/// updates.
+///
+/// Pass `target_rel_tol <= 0.0` for full binary64 accuracy (`2^-52`) and `block_size == 0` for
+/// the default panel width (`64`).
+///
+/// # Safety
+/// `a` addresses `n * n` readable values; `out` is writable. `out_stats`, `out_column`, and
+/// `out_value` are null or writable and must not overlap `a` or each other.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_new_ozaki_adaptive(
+    a: *const f64,
+    n: usize,
+    order: i32,
+    shift: f64,
+    target_rel_tol: f64,
+    block_size: usize,
+    out: *mut *mut RgsafemathSpdFactor,
+    out_stats: *mut OzakiCholeskyStats,
+    out_column: *mut usize,
+    out_value: *mut f64,
+) -> i32 {
+    status(|| {
+        let out_span = elem_span(out, 1)?;
+        unsafe { *out = core::ptr::null_mut() };
+        let (stats_span, col_span, val_span) = (
+            optional_span(out_stats, 1)?,
+            optional_span(out_column, 1)?,
+            optional_span(out_value, 1)?,
+        );
+        let nn = area(n, n)?;
+        let inputs = [elem_span(a, nn)?];
+        separate(&[out_span, stats_span, col_span, val_span], &inputs)?;
+        let order = storage_order(order)?;
+        let a = unsafe { view(a, nn) }?;
+        match SpdFactor::factor_ozaki_adaptive_with_stats(
+            a,
+            n,
+            order,
+            shift,
+            target_rel_tol,
+            block_size,
+        ) {
+            Ok((factor, stats)) => {
+                unsafe {
+                    *out = Box::into_raw(Box::new(RgsafemathSpdFactor(factor)));
+                    store_optional(out_stats, &[stats])?;
+                }
                 Ok(())
             }
             Err(err) => {

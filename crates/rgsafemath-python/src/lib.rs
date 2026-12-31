@@ -11,6 +11,7 @@
 
 mod arguments;
 mod arrays;
+mod assignment;
 mod binary128;
 mod certificates;
 mod dispatcher;
@@ -29,6 +30,8 @@ mod _rgsafemath {
     #[expect(non_upper_case_globals, reason = "Python has this name for it")]
     #[pymodule_export]
     const __version__: &str = env!("CARGO_PKG_VERSION");
+    #[pymodule_export]
+    use super::assignment::solve_assignment;
     #[pymodule_export]
     use super::binary128::{
         binary128_add, binary128_dot, binary128_format, binary128_from_f64, binary128_gemm_ozaki2,

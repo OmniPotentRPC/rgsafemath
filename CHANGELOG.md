@@ -4,9 +4,34 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
-## [0.26.0] - 2026-12-30
+## [0.26.0] - 2026-12-31
 
 ### Added
+- `rgsafemath-algo` adds dense linear assignment.
+  `solve_assignment` takes square and rectangular costs.
+  `minimum_cost_assignment` takes a square matrix.
+  The objective can maximize the total.
+  Forbidden pairs, uniqueness, and certificates are optional.
+  C11 and Python export `solve_assignment`.
+  The guide is `docs/orgmode/howto/assignment.org`.
+- The default assignment guard replaces a Kuhn-Munkres matching that
+  costs more than successive shortest paths by more than the repair slack.
+  The slack uses the largest remaining magnitude.
+  Above `1e11` the compared entries are summed exactly.
+  `Guard::Preserve` keeps the unguarded walk.
+- A shortest-path certificate bounds every other matching, including a
+  free row or free column, from the stored duals.
+  The threshold is the measured dual violation plus reduced-cost rounding,
+  the dual gap of an exchanged free row or column, and the uniqueness slack.
+  The check accepts after one pass when every unmatched reduced cost
+  clears that margin, and searches only otherwise.
+- A Kuhn-Munkres certificate is issued whenever the square separation
+  holds.
+  Both detail settings report that optimum as unique.
+- Frame alignment reports the four Horn eigenpairs
+  (`frame_horn_spectrum`), the rotation of a quaternion
+  (`frame_quaternion_rotation`), and the eigenpairs of a symmetric block
+  of order at most four (`frame_symmetric_eigen`).
 - `rgsafemath.hpp` has inline forms of functions in `<cmath>`.
   Rounding: `floor_inline`, `ceil_inline`, `trunc_inline` and `round_inline`.
   Rounding to even is `rint_inline`.
@@ -35,7 +60,7 @@ All notable changes to `rgsafemath` will be documented in this file.
   The last bits of the rotation change.
 - A strided DLPack tensor that is too large to copy raises `MemoryError`.
   The failed allocation ended the process before.
-- The AVX-512 IFMA `repro_dot` path resolves exact-zero cancellation to `+0.0` before finalizing the superaccumulator.
+- The AVX-512 Integer Fused Multiply-Add (IFMA) `repro_dot` path resolves exact-zero cancellation to `+0.0` before finalizing the superaccumulator.
 
 ### Changed
 - `sincospi_certified_slice` takes vector instructions from two numbers on.

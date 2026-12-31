@@ -188,6 +188,7 @@ MATRICES = {
     "dpp_greedy_map_certified": (COVARIANCE, 3),
     "spd_factor_ozaki_adaptive": (COVARIANCE,),
     "spd_solve_refine": (COVARIANCE, RIGHT_SIDES),
+    "solve_assignment": (np.array([[4.0, 1.0, 3.0], [2.0, 0.0, 5.0], [3.0, 2.0, 2.0]]),),
     "binary128_add": (WORDS, WORDS[::-1].copy()),
     "binary128_sum": (WORDS,),
     "binary128_dot": (WORDS, WORDS[::-1].copy()),

@@ -5,10 +5,16 @@
 // data, so the same functions run on the host and on a device:
 //   CUDA and HIP    the functions are __host__ __device__
 //   OpenMP offload  define RGSAFEMATH_OFFLOAD before the include
+//
+// LowerCell, squared3 and norm3 have the bits of rgsafemath_lanes.hpp: each
+// product rounds before it enters a sum. The compiler may fuse the products of
+// the other functions.
 #ifndef RGSAFEMATH_GEOMETRY_HPP
 #define RGSAFEMATH_GEOMETRY_HPP
 
 #include <cmath>
+
+#include "rgsafemath_scalar.hpp"
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define RGSAFEMATH_ANYWHERE __host__ __device__ static inline
@@ -22,10 +28,17 @@
 #define RGSAFEMATH_ANYWHERE_MEMBER inline
 #endif
 
-#if defined(__SSE2__) && !defined(__FMA__) && !defined(RGSAFEMATH_OFFLOAD) && \
-    !defined(__CUDACC__) && !defined(__HIPCC__)
+// A device may run what this pass compiles. CUDA, HIP and SYCL name such a pass. An OpenMP pass for
+// a device can have all macros of the host, so with RGSAFEMATH_OFFLOAD every pass counts.
+#if defined(RGSAFEMATH_OFFLOAD) || defined(__CUDA_ARCH__) || defined(__NVCOMPILER_CUDA__) || \
+    defined(__HIP_DEVICE_COMPILE__) || defined(__SYCL_DEVICE_ONLY__) || defined(__NVPTX__) || \
+    defined(__AMDGCN__) || defined(__SPIR__) || defined(__SPIRV__)
+#define RGSAFEMATH_GEOMETRY_DEVICE 1
+#endif
+
+#if defined(__SSE2__) && !defined(RGSAFEMATH_GEOMETRY_DEVICE) && !defined(__CUDACC__) && \
+    !defined(__HIPCC__)
 #define RGSAFEMATH_GEOMETRY_PAIR 1
-#include <emmintrin.h>
 #endif
 
 #if defined(RGSAFEMATH_OFFLOAD)
@@ -35,12 +48,48 @@
 namespace rgsafemath {
 namespace geometry {
 
+/// A product as one rounded number, which no later sum fuses with.
+RGSAFEMATH_ANYWHERE double rounded(double product) noexcept {
+#if defined(RGSAFEMATH_GEOMETRY_DEVICE)
+    // Device code takes no register barrier of the host.
+    volatile double kept = product;
+    return kept;
+#elif defined(__CUDACC__) || defined(__HIPCC__)
+    // The host pass. A function for both sides calls no function of the host alone.
+#if defined(__SSE2__) && !defined(__FMA__) && !defined(__FMA4__) && !defined(__AVX512F__)
+    return product;
+#elif defined(__SSE2__)
+    __asm__("" : "+x"(product));
+    return product;
+#elif defined(__aarch64__)
+    __asm__("" : "+w"(product));
+    return product;
+#else
+    volatile double kept = product;
+    return kept;
+#endif
+#else
+    return detail::unfused(product);
+#endif
+}
+
+/// `x * x` as one rounded number. Where the target has the instruction, a fused step with zero
+/// gives the same bits, because a square is never -0. Unlike the barrier it lets loops vectorize.
+RGSAFEMATH_ANYWHERE double rounded_square(double x) noexcept {
+#if defined(__FMA__) || defined(__AVX512F__) || defined(__aarch64__) || defined(__CUDA_ARCH__) || \
+    defined(__HIP_DEVICE_COMPILE__) || defined(__NVPTX__) || defined(__AMDGCN__)
+    return std::fma(x, x, 0.0);
+#else
+    return rounded(x * x);
+#endif
+}
+
 RGSAFEMATH_ANYWHERE double dot3(const double *a, const double *b) noexcept {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
 RGSAFEMATH_ANYWHERE double squared3(double x, double y, double z) noexcept {
-    return x * x + y * y + z * z;
+    return rounded_square(x) + rounded_square(y) + rounded_square(z);
 }
 
 RGSAFEMATH_ANYWHERE double squared2(double x, double y) noexcept { return x * x + y * y; }
@@ -61,7 +110,8 @@ RGSAFEMATH_ANYWHERE double root(double x) noexcept { return std::sqrt(x); }
 RGSAFEMATH_ANYWHERE double norm2(double x, double y) noexcept { return std::sqrt(squared2(x, y)); }
 
 RGSAFEMATH_ANYWHERE double norm3(double x, double y, double z) noexcept {
-    return std::sqrt(squared3(x, y, z));
+    // With a sign that it knows, GCC leaves out the call that sets errno.
+    return std::sqrt(std::fabs(squared3(x, y, z)));
 }
 
 /// Three components by value. A pointer to a local array keeps it in memory.
@@ -147,8 +197,8 @@ struct LowerCell {
     /// Coordinates of a vector along the edge vectors.
     RGSAFEMATH_ANYWHERE_MEMBER Three fractions(double x, double y, double z) const noexcept {
         const double c = z / lz;
-        const double b = (y - yz * c) / ly;
-        return {(x - xy * b - xz * c) / lx, b, c};
+        const double b = (rounded(y) - rounded(yz * c)) / ly;
+        return {(rounded(x) - rounded(xy * b) - rounded(xz * c)) / lx, b, c};
     }
     /// `fractions(ax, ay, az)` less `fractions(bx, by, bz)`, with the bits of the two calls. On
     /// the host each division serves both points.
@@ -156,12 +206,13 @@ struct LowerCell {
                                            double bz) const noexcept {
 #if defined(RGSAFEMATH_GEOMETRY_PAIR)
         const auto both = [](double v) { return _mm_set1_pd(v); };
+        const auto points = [](double p, double q) { return detail::unfused(_mm_set_pd(q, p)); };
+        const auto product = [](__m128d p, __m128d q) { return detail::unfused(_mm_mul_pd(p, q)); };
         const auto apart = [](__m128d v) { return _mm_cvtsd_f64(_mm_sub_sd(v, _mm_unpackhi_pd(v, v))); };
         const __m128d c = _mm_div_pd(_mm_set_pd(bz, az), both(lz));
-        const __m128d y = _mm_sub_pd(_mm_set_pd(by, ay), _mm_mul_pd(both(yz), c));
+        const __m128d y = _mm_sub_pd(points(ay, by), product(both(yz), c));
         const __m128d b = _mm_div_pd(y, both(ly));
-        const __m128d x = _mm_sub_pd(_mm_sub_pd(_mm_set_pd(bx, ax), _mm_mul_pd(both(xy), b)),
-                                     _mm_mul_pd(both(xz), c));
+        const __m128d x = _mm_sub_pd(_mm_sub_pd(points(ax, bx), product(both(xy), b)), product(both(xz), c));
         return {apart(_mm_div_pd(x, both(lx))), apart(b), apart(c)};
 #else
         const Three a = fractions(ax, ay, az);
@@ -171,7 +222,8 @@ struct LowerCell {
     }
     /// The vector with these coordinates along the edge vectors.
     RGSAFEMATH_ANYWHERE_MEMBER Three cartesian(double a, double b, double c) const noexcept {
-        return {lx * a + xy * b + xz * c, ly * b + yz * c, lz * c};
+        return {rounded(lx * a) + rounded(xy * b) + rounded(xz * c),
+                rounded(ly * b) + rounded(yz * c), rounded(lz * c)};
     }
     /// `fractions` in place.
     RGSAFEMATH_ANYWHERE_MEMBER void to_fractions(double *v) const noexcept {

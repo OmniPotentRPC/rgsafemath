@@ -46,19 +46,6 @@ namespace rgsafemath {
 
 namespace detail {
 
-#if defined(__SSE2__)
-/// Two numbers that no later operation fuses with.
-#if defined(__GNUC__)
-__attribute__((always_inline))
-#endif
-static inline __m128d round_barrier(__m128d x) noexcept {
-#if defined(__GNUC__)
-    __asm__("" : "+x"(x));
-#endif
-    return x;
-}
-#endif
-
 #if defined(__x86_64__) && defined(__GNUC__)
 /// `vaddsd` with `a` as the first source. A commuted add selects the other NaN.
 static inline double add_ord(double a, double b) noexcept {
@@ -139,23 +126,40 @@ struct EftPair {
     double lo;
 };
 
+namespace detail {
+/// Knuth's TwoSum of two numbers that are already rounded.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline EftPair two_sum_steps(double a, double b) noexcept {
+    RGSAFEMATH_KEEP_ORDER
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const double s = round_barrier(a + b);
+    const double v = round_barrier(s - a);
+    const double da = round_barrier(a - round_barrier(s - v));
+    const double db = round_barrier(b - v);
+    const double e = round_barrier(da + db);
+    return {s, e};
+}
+} // namespace detail
+
 /// Inline header-only Knuth TwoSum (FP-contraction guarded, inlining-safe).
+/// An argument can be a product of the caller. It rounds before the sum.
 /// For `b = ±DBL_MAX` the error can be NaN, because `s - a` can overflow. `Sum2` handles that.
 #if defined(__GNUC__)
 __attribute__((always_inline))
 #endif
 static inline EftPair two_sum_inline(double a, double b) noexcept {
-    RGSAFEMATH_KEEP_ORDER
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-    const double s = detail::round_barrier(a + b);
-    const double v = detail::round_barrier(s - a);
-    const double da = detail::round_barrier(a - detail::round_barrier(s - v));
-    const double db = detail::round_barrier(b - v);
-    const double e = detail::round_barrier(da + db);
-    return {s, e};
+    return detail::two_sum_steps(detail::round_barrier(a), detail::round_barrier(b));
 }
+
+// SSE4.1 and 64-bit Arm round to an integer in one instruction, which the compiler takes for the
+// functions of <cmath>. Loops over them can vectorize.
+#if defined(__SSE4_1__) || defined(__aarch64__)
+#define RGSAFEMATH_ROUND_INSTRUCTION 1
+#endif
 
 namespace detail {
 /// `x` rounded to an integer, ties to even, for `|x| < 2^51`. The sum with `3 * 2^51` has a
@@ -168,15 +172,38 @@ static inline double nearest_even_small(double x) noexcept {
 #pragma clang fp contract(off)
 #endif
     const double shift = 6755399441055744.0;
-    return round_barrier(round_barrier(x + shift) - shift);
+    return round_barrier(round_barrier(round_barrier(x) + shift) - shift);
 }
 
+#if !defined(RGSAFEMATH_ROUND_INSTRUCTION)
 /// Largest magnitude for `nearest_even_small`, exclusive. NaN and infinity fail the test.
 static inline bool rounds_small(double x) noexcept {
 #if defined(__GNUC__)
     return __builtin_isless(std::fabs(x), 2251799813685248.0); // no exception for NaN
 #else
     return std::fabs(x) < 2251799813685248.0;
+#endif
+}
+#endif
+
+/// `std::floor(x)`, where the sign of a zero from `x = -0` is open.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double floor_any_zero(double x) noexcept {
+#if defined(RGSAFEMATH_ROUND_INSTRUCTION)
+    return std::floor(x);
+#else
+    if (!rounds_small(x)) return std::floor(x);
+    const double near = nearest_even_small(x);
+    // The bits of near - x, read as an integer, are above zero where the rounding went up.
+    // Half of all inputs do, so this is a comparison and not a branch.
+    const auto gap = static_cast<std::int64_t>(f64_bits(round_barrier(near - x)));
+    const std::uint64_t up = std::uint64_t{0} - static_cast<std::uint64_t>(gap > 0);
+    double one = 0.0;
+    const std::uint64_t bits = 0x3ff0000000000000ULL & up;
+    std::memcpy(&one, &bits, sizeof(one));
+    return near - one;
 #endif
 }
 } // namespace detail
@@ -188,16 +215,11 @@ static inline bool rounds_small(double x) noexcept {
 __attribute__((always_inline))
 #endif
 static inline double floor_inline(double x) noexcept {
-    if (!detail::rounds_small(x)) return std::floor(x);
-    const double near = detail::nearest_even_small(x);
-    // The bits of near - x, read as an integer, are above zero where the rounding went up.
-    // Half of all inputs do, so this is a comparison and not a branch.
-    const auto gap = static_cast<std::int64_t>(detail::f64_bits(detail::round_barrier(near - x)));
-    const std::uint64_t up = std::uint64_t{0} - static_cast<std::uint64_t>(gap > 0);
-    double one = 0.0;
-    const std::uint64_t bits = 0x3ff0000000000000ULL & up;
-    std::memcpy(&one, &bits, sizeof(one));
-    return near - one;
+#if defined(RGSAFEMATH_ROUND_INSTRUCTION)
+    return detail::floor_any_zero(x) + 0.0;
+#else
+    return detail::floor_any_zero(x); // never -0
+#endif
 }
 
 /// `std::round(x)`: the nearest integer, halves away from zero, with the sign of `x`.
@@ -205,23 +227,41 @@ static inline double floor_inline(double x) noexcept {
 __attribute__((always_inline))
 #endif
 static inline double round_inline(double x) noexcept {
+#if defined(__aarch64__)
+    return std::round(x);
+#elif defined(RGSAFEMATH_ROUND_INSTRUCTION)
+    // The largest double below one half. With one half itself the sum could round up to one. From
+    // 2^52 on the sum is x again.
+    const double from = detail::unfused(x);
+    return std::trunc(from + std::copysign(0.49999999999999994, from));
+#else
     if (!detail::rounds_small(x)) return std::round(x);
     const double size = std::fabs(x);
     const double near = detail::nearest_even_small(size);
     const double gap = detail::round_barrier(size - near);
     return std::copysign(near + (gap == 0.5 ? 1.0 : 0.0), x);
+#endif
 }
 
-/// The nearest integer for `|x| < 2^52`, halves away from zero, through a conversion to an
-/// integer. It has the value of `round_inline` in fewer steps. A negative `x` that rounds to zero
-/// gives `+0`.
+/// The nearest integer for `|x| < 2^52`, halves away from zero. It has the value of
+/// `round_inline` in fewer steps, through a conversion to an integer where the target has no
+/// rounding instruction or converts whole vectors. A negative `x` that rounds to zero gives `+0`.
+/// A loop over it can vectorize, so it has no barrier: pass a product through `rounded_inline`.
 #if defined(__GNUC__)
 __attribute__((always_inline))
 #endif
 static inline double round_below_2p52_inline(double x) noexcept {
+#if defined(__aarch64__)
+    return std::round(x) + 0.0;
+#else
     // The largest double below one half. With one half itself the sum could round up to one.
     const double t = x + std::copysign(0.49999999999999994, x);
+#if defined(RGSAFEMATH_ROUND_INSTRUCTION) && !defined(__AVX512DQ__)
+    return std::trunc(t) + 0.0;
+#else
     return static_cast<double>(static_cast<long long>(t));
+#endif
+#endif
 }
 
 /// `std::ceil(x)` without a call, with the sign of `x`.
@@ -229,6 +269,9 @@ static inline double round_below_2p52_inline(double x) noexcept {
 __attribute__((always_inline))
 #endif
 static inline double ceil_inline(double x) noexcept {
+#if defined(RGSAFEMATH_ROUND_INSTRUCTION)
+    return std::ceil(x);
+#else
     if (!detail::rounds_small(x)) return std::ceil(x);
     const double near = detail::nearest_even_small(x);
 #if defined(__SSE2__)
@@ -239,6 +282,7 @@ static inline double ceil_inline(double x) noexcept {
 #else
     return std::copysign(near + (near < x ? 1.0 : 0.0), x);
 #endif
+#endif
 }
 
 /// `std::trunc(x)` without a call, with the sign of `x`.
@@ -246,8 +290,12 @@ static inline double ceil_inline(double x) noexcept {
 __attribute__((always_inline))
 #endif
 static inline double trunc_inline(double x) noexcept {
+#if defined(RGSAFEMATH_ROUND_INSTRUCTION)
+    return std::trunc(x);
+#else
     if (!detail::rounds_small(x)) return std::trunc(x);
     return std::copysign(static_cast<double>(static_cast<long long>(x)), x);
+#endif
 }
 
 /// `std::rint(x)` in the default rounding mode, which is also `std::nearbyint(x)`: the nearest
@@ -256,8 +304,12 @@ static inline double trunc_inline(double x) noexcept {
 __attribute__((always_inline))
 #endif
 static inline double rint_inline(double x) noexcept {
+#if defined(RGSAFEMATH_ROUND_INSTRUCTION)
+    return std::nearbyint(x);
+#else
     if (!detail::rounds_small(x)) return std::rint(x);
     return std::copysign(detail::nearest_even_small(x), x);
+#endif
 }
 
 namespace detail {
@@ -296,7 +348,7 @@ static inline double fmod_inline(double x, double y) noexcept {
     const double ratio = size / step;
     if (!detail::steps_inline(size, step, ratio)) return std::fmod(x, y);
     // The rounded quotient can reach the next integer, which leaves a negative rest.
-    double rest = detail::take_multiple(size, floor_inline(ratio), step);
+    double rest = detail::take_multiple(size, detail::floor_any_zero(ratio), step);
     if (rest < 0.0) rest += step;
     return std::copysign(rest, x);
 }
@@ -312,7 +364,7 @@ static inline double remainder_inline(double x, double y) noexcept {
     // The rounded quotient can lie on the other side of a half integer.
     const double half = 0.5 * step;
     const double off = std::fabs(rest);
-    if (off > half || (off == half && 2.0 * floor_inline(0.5 * whole) != whole)) {
+    if (off > half || (off == half && 2.0 * detail::floor_any_zero(0.5 * whole) != whole)) {
         rest -= std::copysign(step, rest);
     }
     if (rest == 0.0) return std::copysign(0.0, x);
@@ -326,7 +378,9 @@ namespace detail {
 __attribute__((always_inline))
 #endif
 static inline EftPair two_sum_wide(double a, double b) noexcept {
-    const EftPair r = two_sum_inline(a, b);
+    a = round_barrier(a);
+    b = round_barrier(b);
+    const EftPair r = two_sum_steps(a, b);
 #if defined(__GNUC__) && !defined(__clang__) && !__FINITE_MATH_ONLY__
     const bool holds = r.lo == r.lo;
 #else
@@ -338,7 +392,7 @@ static inline EftPair two_sum_wide(double a, double b) noexcept {
 #else
     if (holds) return r;
 #endif
-    return two_sum_inline(round_barrier(b), round_barrier(a));
+    return two_sum_steps(round_barrier(b), round_barrier(a));
 }
 } // namespace detail
 
@@ -430,13 +484,22 @@ static inline double sqrt_inline(double x) noexcept {
 }
 
 /// `d` less the multiple of `period` that brings it to `[-period / 2, period / 2)`, up to
-/// rounding.
+/// rounding. No product fuses, so the result has the bits of `rgsafemath::lanes::wrap`.
 #if defined(__GNUC__)
 __attribute__((always_inline))
 #endif
 static inline double nearest_period_inline(double d, double period) noexcept {
-    return d - period * floor_inline(d / period + 0.5);
+#if defined(RGSAFEMATH_ROUND_INSTRUCTION)
+    // A loop over this can vectorize where the target cannot fuse.
+    const double from = detail::unfused(d);
+    return from - detail::unfused(period * detail::floor_any_zero(from / period + 0.5));
+#else
+    const double from = detail::round_barrier(d);
+    return from - detail::round_barrier(period * detail::floor_any_zero(from / period + 0.5));
+#endif
 }
+
+#undef RGSAFEMATH_ROUND_INSTRUCTION
 
 /// The dot product of two short vectors of fixed length in binary64. The products add up in a
 /// balanced tree, so the longest chain of additions is about `log2(N)`.

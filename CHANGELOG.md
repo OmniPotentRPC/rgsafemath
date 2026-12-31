@@ -5,17 +5,53 @@ All notable changes to `rgsafemath` will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- The inline rounding functions of `rgsafemath.hpp` take the rounding
+  instruction of SSE4.1 and of 64-bit Arm.
+  These are `floor_inline`, `ceil_inline`, `trunc_inline`, `round_inline` and
+  `rint_inline`.
+  `round_below_2p52_inline` takes it too, except on AVX-512, where its conversion
+  to an integer is faster.
+  Every result keeps its bits.
+- `LowerCell::fraction_gap` uses one division for both points on processors with
+  FMA instructions as well.
+- `gemv_dot2` and `dot2_rows` with AVX-512 prefetch the rows of a large
+  matrix after a failed proof.
+  On two Xeon models with 2 MiB of second-level cache, `gemv_dot2` of
+  4096 by 1024 entries of both signs takes about `0.85` to `0.95` times as long.
+  The bits stay the same.
+
+### Fixed
+- `nearest_period_inline` gives the bits of `rgsafemath::lanes::wrap` when the
+  compiler fuses products into sums.
+- `two_sum_inline` rounds an argument that is a product of the caller before it
+  uses it.
+  With FMA instructions GCC could fuse that product into the first sum, and the
+  error term did not belong to the sum.
+  This also holds in a function with `target("fma")` in a file for plain x86-64.
+- Clang with the options of MSVC (`clang-cl`) gets the same guards as other Clang
+  builds.
+  It got none before.
+- `LowerCell`, `squared3` and `norm3` of `rgsafemath_geometry.hpp` give the bits
+  of `rgsafemath::lanes` when the compiler fuses products into sums.
+  A plain x86-64 build has no FMA instructions, and it does the same work as
+  before.
+  Files with `RGSAFEMATH_OFFLOAD` store each product in memory instead, on the
+  host and on every device.
+
+## [0.27.0] - 2026-12-31
+
+### Changed
+- The AVX-512 Integer Fused Multiply-Add (IFMA) `repro_dot` kernel runs a single-pass speculative accumulation with an `O(1)` exponent-span pre-probe, cutting `repro_dot` latency below `dot2` on uniform and staircase inputs while keeping bit-identical sums.
+- The `rgsafemath_ucx.h` header adds exponential idle yield backoff in `rgsm_ucx_wait_req` to reduce CPU spin during collective stalls.
 - `dot2` with AVX-512 stops a proof early when it cannot hold.
   A block of `2048` products that failed its proof was added twice before.
   On a Xeon, 512 to 4096 products of both signs take about `0.55` to `0.8`
   times as long.
   The bits stay the same.
   `gemv_dot2` and `dot2_rows` gain where the proof of a row fails.
-- `gemv_dot2` and `dot2_rows` with AVX-512 prefetch the rows of a large
-  matrix after a failed proof.
-  On two Xeon models with 2 MiB of second-level cache, `gemv_dot2` of
-  4096 by 1024 entries of both signs takes about `0.85` to `0.95` times as long.
-  The bits stay the same.
+
+### Fixed
+- The AVX-512 IFMA `repro_dot` path resolves exact-zero cancellation to `+0.0` before finalizing the superaccumulator.
 
 ## [0.26.0] - 2026-12-31
 

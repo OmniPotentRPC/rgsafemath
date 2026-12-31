@@ -8,7 +8,7 @@ repo = "OmniPotentRPC/rgsafemath"
 citations_file = "citations.toml"
 
 [registries]
-crates = ["rgsafemath-core", "rgsafemath-capi"]
+crates = ["rgsafemath-core", "rgsafemath-algo", "rgsafemath-capi"]
 pypi = ["rgsafemath"]
 
 [antics]
@@ -39,6 +39,6 @@ svg_doc_path = "/_static/adoption_summary.svg"
 page = "docs/orgmode/stats.org"
 title = "Usage & Adoption Statistics"
 author = "Rohit Goswami"
-privacy_note = "``rgsafemath``, ``rgsafemath-core``, and ``rgsafemath-capi`` contain **zero** runtime telemetry and never phone home. All figures below come exclusively from public package registries (crates.io, PyPI), GitHub, and cookieless Antics documentation aggregates."
+privacy_note = "``rgsafemath``, ``rgsafemath-core``, ``rgsafemath-algo``, and ``rgsafemath-capi`` contain **zero** runtime telemetry and never phone home. All figures below come exclusively from public package registries (crates.io, PyPI), GitHub, and cookieless Antics documentation aggregates."
 workflow_path = ".github/workflows/update_stats.yml"
 stats_json_url = "https://rgsafemath.rgoswami.me/_static/stats.json"

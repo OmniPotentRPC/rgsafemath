@@ -1,7 +1,7 @@
 project(
   'rgsafemath',
   'c', 'cpp',
-  version: '0.26.0',
+  version: '0.27.0',
   license: 'MIT',
   meson_version: '>=1.1.0',
   default_options: [
@@ -55,12 +55,15 @@ if get_option('build_tests')
     }
     if host_machine.cpu_family() == 'x86_64'
       # With this instruction the compiler can fuse a product into the sum after it.
-      header_tests += {'lanes_one_fma': ['-DRGSAFEMATH_LANES_SCALAR', '-mfma']}
+      header_tests += {
+        'geometry_fma': ['-mfma'],
+        'lanes_one_fma': ['-DRGSAFEMATH_LANES_SCALAR', '-mfma'],
+      }
     endif
     foreach name, args : header_tests
       header_test = executable(
         name + '_test',
-        files('tests/' + (name.startswith('lanes_one') ? 'lanes' : name) + '_test.cpp'),
+        files('tests/' + name.replace('_one', '').replace('_fma', '') + '_test.cpp'),
         cpp_args: ['-O3', '-ffp-contract=fast'] + args,
         include_directories: include_directories('tests'),
         dependencies: rgsafemath_scalar_dep,

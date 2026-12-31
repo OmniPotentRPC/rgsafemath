@@ -1116,6 +1116,26 @@ fn accumulated_dot(x: &[f64], y: &[f64]) -> f64 {
     round_signed(*sum, FULL_BASE)
 }
 
+/// One [`repro_dot`] per row. `x` and `y` are C-contiguous `rows × width`.
+///
+/// An empty width writes zeros. Each row is the scalar kernel, so the bits match.
+pub fn repro_dot_rows(x: &[f64], y: &[f64], width: usize, out: &mut [f64]) {
+    assert_eq!(x.len(), y.len(), "repro_dot_rows: slice lengths differ");
+    if width == 0 {
+        out.fill(0.0);
+        return;
+    }
+    assert_eq!(
+        x.len(),
+        out.len() * width,
+        "repro_dot_rows: length mismatch"
+    );
+    let rows = x.chunks_exact(width).zip(y.chunks_exact(width));
+    for (slot, (x, y)) in out.iter_mut().zip(rows) {
+        *slot = repro_dot(x, y);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::vectors::{OnLanes, SIGN};
@@ -1509,6 +1529,22 @@ mod tests {
             decided.iter().flatten().all(|&count| count > 300),
             "{decided:?}"
         );
+    }
+
+    #[test]
+    fn repro_dot_rows_matches_repro_dot() {
+        let x = [1e16, 1.0, -1e16, f64::MAX, f64::MAX];
+        let y = [1.0, 1.0, 1.0, 2.0, -2.0];
+        let mut one = [0.0];
+        repro_dot_rows(&x[..3], &y[..3], 3, &mut one);
+        assert_eq!(one[0].to_bits(), repro_dot(&x[..3], &y[..3]).to_bits());
+        assert_eq!(one[0], 1.0);
+        repro_dot_rows(&x[3..], &y[3..], 2, &mut one);
+        assert_eq!(one[0].to_bits(), repro_dot(&x[3..], &y[3..]).to_bits());
+        assert_eq!(one[0], 0.0);
+        let mut empty = [1.0, 1.0];
+        repro_dot_rows(&[], &[], 0, &mut empty);
+        assert_eq!(empty, [0.0, 0.0]);
     }
 
     #[test]

@@ -317,6 +317,8 @@ duplication formula of the gamma function.
 | =atan_certified= | 2^-54 to 1e18 | 0.5002 | 0.501 |
 | =half_minus_atan_over_pi= | -1e18 to the largest number | 0.5003 | 0.501 |
 | =log1mexp= | 2^-1022 to 708 | 0.5013 | 0.502 |
+| =log_sigmoid_certified= | -745 to 745 | 0.5006 | 0.502 |
+| =sigmoid_certified= | -745 to 745 | 0.5001 | 0.502 |
 | =log_sinh_positive= | every positive number outside 0.85 to 0.92 | 0.5001 | 0.501 |
 | =log_add_exp_certified= | -745 to 745 and 2^-6 | 0.5001 | 0.501 |
 | =erf_certified= | 2^-1022 to 6 | 0.5043 | 0.505 |
@@ -509,6 +511,9 @@ The functions of =frameops=, =batchgeom= and =binary128= are the exception.
   =gemm_dot2_colmajor=, and =csr_dot2_residual=.
   Loops over one number at a time: =sum_plain=, =dot_plain=,
   =sum2_seq=, =dot2_seq=, and =dot2_dekker=, which needs no fused multiply-add.
+  Means and rows: =mean2=, =mean2_by=, =mean2_rows=, and =sum2_rows=.
+  =sum2_acc= returns the pair of =sum2= before the last rounding.
+  A mean rounds the pair over the count once, so an empty mean is NaN.
   Runtime sentinel: =verify_no_fp_contraction=.
   =unit_roundoff= is 2^-53.
 - =rgsafemath_core::double_double=: slices of pairs =[f64; 2]=, each the
@@ -546,7 +551,11 @@ The functions of =frameops=, =batchgeom= and =binary128= are the exception.
   Cosine: =cospi_certified= and =cospi_certified_slice=.
   Paired trig: =sincospi_certified= and =sincospi_certified_slice=.
   Hyperbolic and log-space: =sinhc_pair_certified=, =log_add_exp_certified=.
-  Also =log_sum_exp_certified=.
+  Also =log_sum_exp_certified=, =log_sum_exp_rows=, and =log_softmax_rows=.
+- =rgsafemath_core::sigmoid=: the logistic function and its logarithm.
+  Scalars: =sigmoid_certified= and =log_sigmoid_certified=.
+  Slices: =sigmoid_certified_slice= and =log_sigmoid_certified_slice=.
+  For =f32=: =sigmoid_f32_slice= and =log_sigmoid_f32_slice=.
 - =rgsafemath_core::circular=: sine and cosine of an angle in radians.
   One of them: =sin_certified=, =cos_certified=, =sin_certified_slice=,
   =cos_certified_slice=.
@@ -657,6 +666,7 @@ The functions of =frameops=, =batchgeom= and =binary128= are the exception.
   It is invariant under permutation and partition.
   =repro_dot= rounds the exact dot once, to nearest even.
   It is not the 552-byte =repro_sum= partition.
+  =repro_dot_rows= is =repro_dot= on every row of a matrix.
   A compensated sum with a bound for its error decides most sums and dot
   products.
   The accumulators add up the others.
@@ -684,6 +694,7 @@ The functions of =frameops=, =batchgeom= and =binary128= are the exception.
   Unit tests take the hard inputs of the literature, such as needle triangles
   and nearly parallel vectors.
   Scalars: =solve_quadratic_real=, =kahan_triangle_area=, =log1mexp=.
+  =log1mexp_slice= returns the bits of =log1mexp= for a whole slice.
   Also =log_sinh_positive=, =robust_complex_div=, =ldexp_f64=.
   Inverse trig: =acos_certified=, =asin_certified=,
   =atan2_certified=, =asinc_certified=, =asinc_deriv_certified=.

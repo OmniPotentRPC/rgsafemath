@@ -2077,6 +2077,45 @@ pub fn log_sum_exp_certified(xs: &[f64]) -> f64 {
     max_val + ln1p_certified(acc.value())
 }
 
+/// One [`log_sum_exp_certified`] per row of a C-contiguous `rows × width` matrix.
+///
+/// An empty width writes negative infinity.
+pub fn log_sum_exp_rows(data: &[f64], width: usize, out: &mut [f64]) {
+    if width == 0 {
+        out.fill(f64::NEG_INFINITY);
+        return;
+    }
+    assert_eq!(
+        data.len(),
+        out.len() * width,
+        "log_sum_exp_rows: length mismatch"
+    );
+    for (slot, row) in out.iter_mut().zip(data.chunks_exact(width)) {
+        *slot = log_sum_exp_certified(row);
+    }
+}
+
+/// Log-softmax along the last axis, one row at a time inside this kernel.
+///
+/// `data` and `out` have the same length. `width` is the reduced axis.
+pub fn log_softmax_rows(data: &[f64], width: usize, out: &mut [f64]) {
+    assert_eq!(data.len(), out.len(), "log_softmax_rows: length mismatch");
+    if width == 0 {
+        return;
+    }
+    assert_eq!(
+        data.len() % width,
+        0,
+        "log_softmax_rows: width does not divide the buffer"
+    );
+    for (out, row) in out.chunks_exact_mut(width).zip(data.chunks_exact(width)) {
+        let total = log_sum_exp_certified(row);
+        for (out, x) in out.iter_mut().zip(row) {
+            *out = x - total;
+        }
+    }
+}
+
 // ============================================================================
 // 6. Slices
 // ============================================================================

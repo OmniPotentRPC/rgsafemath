@@ -69,12 +69,14 @@ mod _rgsafemath {
     use super::reductions::{
         acute_angle_rad, angle_rad, blue_norm2, blue_norm2_rows, blue_norm2_tuned,
         brier_score_certified, comp_clenshaw, comp_horner, dot_bf16, dot_f16, dot_k, dot2,
-        dot2_dekker, dot2_tuned, dot2_tuned_floor, entropy_bits_certified, exact_dot, exact_dot3,
-        exact_sum, exact_sum_sign, fab_sum, fast_acc_sum, flyvbjerg_petersen_certified_se,
-        l1_distance_certified, lag1_autocorr_certified, log_loss_certified, log_sum_exp_certified,
-        lp_distance_certified, lp_norm_certified, one_minus_sum, pebay_cov_stats, repro_dot,
-        repro_sum, repro_sum_bf16, repro_sum_f16, suffix_scatter_equilibration, sum_bf16, sum_f16,
-        sum_k, sum2, weighted_welford_stats, welford_stats,
+        dot2_dekker, dot2_rows, dot2_tuned, dot2_tuned_floor, entropy_bits_certified, exact_dot,
+        exact_dot3, exact_sum, exact_sum_sign, fab_sum, fast_acc_sum,
+        flyvbjerg_petersen_certified_se, l1_distance_certified, lag1_autocorr_certified,
+        log_loss_certified, log_softmax_rows, log_sum_exp_certified, log_sum_exp_rows,
+        lp_distance_certified, lp_norm_certified, mean2, mean2_by, mean2_rows, one_minus_sum,
+        pebay_cov_stats, repro_dot, repro_dot_rows, repro_dot_rows_broadcast, repro_sum,
+        repro_sum_bf16, repro_sum_f16, suffix_scatter_equilibration, sum_bf16, sum_f16, sum_k,
+        sum2, sum2_rows, weighted_welford_stats, welford_stats,
     };
     #[pymodule_export]
     use super::scalars::{
@@ -101,9 +103,9 @@ mod _rgsafemath {
         erf_certified_slice_parallel, erfc_certified_slice, erfc_certified_slice_parallel,
         erfcx_certified_slice, erfcx_deriv_certified_slice, erfcx_deriv_slice, exp_certified_slice,
         expm1_certified_slice, expm1_certified_slice_parallel, ln_certified_slice, ln_fast_slice,
-        ln1p_certified_slice, ln1p_certified_slice_parallel, phi1_certified_slice,
-        phi2_certified_slice, sin_certified_slice, sincos_certified_slice,
-        sincospi_certified_slice, sinh_certified_slice, sinhcosh_certified_slice,
-        sinpi_certified_slice, tanh_certified_slice,
+        ln1p_certified_slice, ln1p_certified_slice_parallel, log_sigmoid_slice, log1mexp_slice,
+        phi1_certified_slice, phi2_certified_slice, sigmoid_slice, sin_certified_slice,
+        sincos_certified_slice, sincospi_certified_slice, sinh_certified_slice,
+        sinhcosh_certified_slice, sinpi_certified_slice, tanh_certified_slice,
     };
 }

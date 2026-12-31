@@ -384,8 +384,11 @@ const SHAPES: [[usize; 3]; 12] = [
 fn slices() {
     type Slice = unsafe extern "C" fn(*const f64, *mut f64, usize) -> i32;
     type Pair = unsafe extern "C" fn(*const f64, *const f64, *mut f64, usize) -> i32;
-    let slices: [(&str, Slice); 23] = [
+    let slices: [(&str, Slice); 26] = [
         ("exp_slice", rgsafemath_exp_slice),
+        ("log1mexp_slice", rgsafemath_log1mexp_slice),
+        ("sigmoid_slice", rgsafemath_sigmoid_slice),
+        ("log_sigmoid_slice", rgsafemath_log_sigmoid_slice),
         ("expm1_slice", rgsafemath_expm1_slice),
         ("expm1_slice_parallel", rgsafemath_expm1_slice_parallel),
         ("ln_slice", rgsafemath_ln_slice),
@@ -445,8 +448,9 @@ fn values_of_vectors() {
     type Two = unsafe extern "C" fn(*const f64, *const f64, usize) -> f64;
     type OneHalf = unsafe extern "C" fn(*const u16, usize) -> f64;
     type TwoHalf = unsafe extern "C" fn(*const u16, *const u16, usize) -> f64;
-    let one: [(&str, One); 9] = [
+    let one: [(&str, One); 10] = [
         ("sum2", rgsafemath_sum2),
+        ("mean2", rgsafemath_mean2),
         ("sum2_seq", rgsafemath_sum2_seq),
         ("repro_sum", rgsafemath_repro_sum),
         ("one_minus_sum", rgsafemath_one_minus_sum),
@@ -484,6 +488,9 @@ fn values_of_vectors() {
         for (name, f) in one {
             check_value(name, &x, |p| unsafe { f(p[0].cast(), n) });
         }
+        check_value("mean2_by", &x, |p| unsafe {
+            rgsafemath_mean2_by(p[0].cast(), n, n as f64)
+        });
         for (name, f) in two {
             check_value(name, &xy, |p| unsafe { f(p[0].cast(), p[1].cast(), n) });
         }
@@ -767,9 +774,28 @@ fn dense_products() {
         check("blue_norm2_rows", &[x.clone(), out.clone()], |p| unsafe {
             rgsafemath_blue_norm2_rows(p[0].cast(), rows, cols, p[1].cast())
         });
-        check("dot2_rows", &[x, y, out], |p| unsafe {
-            rgsafemath_dot2_rows(p[0].cast(), p[1].cast(), rows, cols, p[2].cast())
+        check(
+            "dot2_rows",
+            &[x.clone(), y.clone(), out.clone()],
+            |p| unsafe { rgsafemath_dot2_rows(p[0].cast(), p[1].cast(), rows, cols, p[2].cast()) },
+        );
+        check("repro_dot_rows", &[x.clone(), y, out.clone()], |p| unsafe {
+            rgsafemath_repro_dot_rows(p[0].cast(), p[1].cast(), rows, cols, p[2].cast())
         });
+        check("sum2_rows", &[x.clone(), out.clone()], |p| unsafe {
+            rgsafemath_sum2_rows(p[0].cast(), rows, cols, p[1].cast())
+        });
+        check("mean2_rows", &[x.clone(), out.clone()], |p| unsafe {
+            rgsafemath_mean2_rows(p[0].cast(), rows, cols, p[1].cast())
+        });
+        check("log_sum_exp_rows", &[x.clone(), out], |p| unsafe {
+            rgsafemath_log_sum_exp_rows(p[0].cast(), rows, cols, p[1].cast())
+        });
+        check(
+            "log_softmax_rows",
+            &[x, output::<f64>(rows * cols)],
+            |p| unsafe { rgsafemath_log_softmax_rows(p[0].cast(), rows, cols, p[1].cast()) },
+        );
     }
 }
 
@@ -2076,6 +2102,11 @@ fn sizes_without_buffers() {
     let none = null();
     unsafe {
         check_sizes("exp_slice", |[n]| rgsafemath_exp_slice(x, out, n));
+        check_sizes("log1mexp_slice", |[n]| rgsafemath_log1mexp_slice(x, out, n));
+        check_sizes("sigmoid_slice", |[n]| rgsafemath_sigmoid_slice(x, out, n));
+        check_sizes("log_sigmoid_slice", |[n]| {
+            rgsafemath_log_sigmoid_slice(x, out, n)
+        });
         check_sizes("erf_slice_parallel", |[n]| {
             rgsafemath_erf_slice_parallel(x, out, n)
         });
@@ -2167,6 +2198,21 @@ fn sizes_without_buffers() {
         });
         check_sizes("dot2_rows", |[rows, cols]| {
             rgsafemath_dot2_rows(x, x, rows, cols, out)
+        });
+        check_sizes("repro_dot_rows", |[rows, cols]| {
+            rgsafemath_repro_dot_rows(x, x, rows, cols, out)
+        });
+        check_sizes("sum2_rows", |[rows, cols]| {
+            rgsafemath_sum2_rows(x, rows, cols, out)
+        });
+        check_sizes("mean2_rows", |[rows, cols]| {
+            rgsafemath_mean2_rows(x, rows, cols, out)
+        });
+        check_sizes("log_sum_exp_rows", |[rows, cols]| {
+            rgsafemath_log_sum_exp_rows(x, rows, cols, out)
+        });
+        check_sizes("log_softmax_rows", |[rows, cols]| {
+            rgsafemath_log_softmax_rows(x, rows, cols, out)
         });
         check_sizes("subspace_angles_rad", |[m, a, b]| {
             rgsafemath_subspace_angles_rad(x, x, m, a, b, out)

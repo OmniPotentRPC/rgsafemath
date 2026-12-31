@@ -338,6 +338,18 @@ def ln_certified_slice(
 def ln_fast_slice(xs: ArrayLike, *, out: NDArray[np.float64] | None = None) -> NDArray[np.float64]:
     """``ln_fast`` of each element of ``xs``."""
 
+def log1mexp_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``log1mexp`` of each element of ``xs``."""
+
+def log_sigmoid_slice(
+    xs: ArrayLike, *, out: NDArray[np.floating[Any]] | None = None
+) -> NDArray[np.floating[Any]]:
+    """``log(1 / (1 + exp(-x)))`` of each element of ``xs``, keeping relative precision in both
+    tails.
+    """
+
 def phi1_certified_slice(
     xs: ArrayLike, *, out: NDArray[np.float64] | None = None
 ) -> NDArray[np.float64]:
@@ -347,6 +359,11 @@ def phi2_certified_slice(
     xs: ArrayLike, *, out: NDArray[np.float64] | None = None
 ) -> NDArray[np.float64]:
     """``phi2_certified`` of each element of ``xs``."""
+
+def sigmoid_slice(
+    xs: ArrayLike, *, out: NDArray[np.floating[Any]] | None = None
+) -> NDArray[np.floating[Any]]:
+    """``1 / (1 + exp(-x))`` of each element of ``xs``, with the dtypes of ``log_sigmoid_slice``."""
 
 def sin_certified_slice(
     xs: ArrayLike, *, out: NDArray[np.float64] | None = None
@@ -429,6 +446,11 @@ def dot2(x: ArrayLike, y: ArrayLike) -> float:
 
 def dot2_dekker(x: ArrayLike, y: ArrayLike) -> float:
     """Compensated dot product of ``x`` and ``y`` without a fused multiply-add."""
+
+def dot2_rows(
+    x: ArrayLike, y: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Compensated ``dot2`` of each matching row of ``x`` and ``y``."""
 
 def dot2_tuned(
     x: ArrayLike,
@@ -514,11 +536,42 @@ def fast_acc_sum(xs: ArrayLike) -> float:
 def log_sum_exp_certified(xs: ArrayLike) -> float:
     """``ln(sum(exp(xs)))`` without overflow."""
 
+def log_softmax_rows(
+    values: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Certified log-softmax of each row of ``values`` along the last axis."""
+
+def log_sum_exp_rows(
+    values: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Certified ``log_sum_exp_certified`` of each row of ``values`` along the last axis."""
+
+def mean2(values: ArrayLike) -> float:
+    """Mean of ``values`` with one rounding of the ``sum2`` pair over the count."""
+
+def mean2_by(values: ArrayLike, count: float) -> float:
+    """Mean of ``values`` divided by an explicit ``count``. A zero count returns NaN."""
+
+def mean2_rows(
+    values: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Compensated ``mean2`` of each row of ``values`` along the last axis."""
+
 def one_minus_sum(probs: ArrayLike) -> float:
     """``1 - sum(probs)`` with a compensated sum, which keeps the digits of a small difference."""
 
 def repro_dot(x: ArrayLike, y: ArrayLike) -> float:
     """Exact dot product of ``x`` and ``y``, rounded once to the nearest number."""
+
+def repro_dot_rows(
+    x: ArrayLike, y: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Exact ``repro_dot`` of each matching row of ``x`` and ``y``."""
+
+def repro_dot_rows_broadcast(
+    rows: ArrayLike, partner: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Exact ``repro_dot`` of each row of ``rows`` with a 1-D vector ``partner``."""
 
 def repro_sum(xs: ArrayLike) -> float:
     """Exact sum of ``xs``, rounded once to the nearest number."""
@@ -531,6 +584,11 @@ def repro_sum_f16(arr: ArrayLike) -> float:
 
 def sum2(values: ArrayLike) -> float:
     """Compensated sum of ``values``: as accurate as in twice the precision, rounded at the end."""
+
+def sum2_rows(
+    values: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Compensated ``sum2`` of each row of ``values`` along the last axis."""
 
 def sum_bf16(bits: ArrayLike) -> float:
     """Compensated sum of bfloat16 numbers, given by their bits or as a bfloat16 array."""
@@ -1027,6 +1085,7 @@ __all__ = [
     "dlpack_sum2",
     "dot2",
     "dot2_dekker",
+    "dot2_rows",
     "dot2_tuned",
     "dot2_tuned_floor",
     "dot_bf16",
@@ -1096,13 +1155,20 @@ __all__ = [
     "ln_fast_slice",
     "log10_certified",
     "log1mexp",
+    "log1mexp_slice",
     "log2_certified",
     "log_add_exp_certified",
     "log_loss_certified",
+    "log_sigmoid_slice",
     "log_sinh_positive",
+    "log_softmax_rows",
     "log_sum_exp_certified",
+    "log_sum_exp_rows",
     "lp_distance_certified",
     "lp_norm_certified",
+    "mean2",
+    "mean2_by",
+    "mean2_rows",
     "mgs2_reorthogonalize",
     "ogita_aishima_sygev_refine",
     "one_minus_sum",
@@ -1118,6 +1184,8 @@ __all__ = [
     "plan_ozaki_fp8_slices",
     "pow_certified",
     "repro_dot",
+    "repro_dot_rows",
+    "repro_dot_rows_broadcast",
     "repro_sum",
     "repro_sum_bf16",
     "repro_sum_f16",
@@ -1125,6 +1193,7 @@ __all__ = [
     "ruiz_equilibrate",
     "safe_givens",
     "schur_rank1_residual_certified",
+    "sigmoid_slice",
     "sin_certified",
     "sin_certified_slice",
     "sin_deg_certified",
@@ -1146,6 +1215,7 @@ __all__ = [
     "subspace_angles_rad",
     "suffix_scatter_equilibration",
     "sum2",
+    "sum2_rows",
     "sum_bf16",
     "sum_f16",
     "sum_k",

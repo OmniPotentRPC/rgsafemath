@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use crate::arguments::value_error;
-use crate::arrays::{Array, Numbers, Output, addresses, reals, run};
+use crate::arrays::{Array, Numbers, Output, addresses, is_f32_array, reals, run, singles};
 
 /// The work for one element, in additions. The functions differ, but none is much cheaper.
 const WORK: usize = 16;
@@ -74,6 +74,7 @@ slices! {
     ln1p_certified_slice = ln1p_certified;
     ln_certified_slice = ln_certified;
     ln_fast_slice = ln_fast;
+    log1mexp_slice = log1mexp;
     phi1_certified_slice = phi1_certified;
     phi2_certified_slice = phi2_certified;
     sin_certified_slice = sin_certified;
@@ -219,6 +220,64 @@ pub fn sinhcosh_certified_slice<'py>(
     out: Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
 ) -> PyResult<(Array<'py>, Array<'py>)> {
     map_two(xs, out, rgsafemath_core::sinhcosh_certified_slice)
+}
+
+/// ``log(1 / (1 + exp(-x)))`` of each element of ``xs``, keeping relative precision in both tails.
+///
+/// A float32 array returns float32; all other real inputs return float64.
+///
+/// >>> float(rgsafemath.log_sigmoid_slice([0.0])[0]) == -rgsafemath.ln_certified(2.0)
+/// True
+#[pyfunction]
+#[pyo3(signature = (xs, *, out=None))]
+pub fn log_sigmoid_slice<'py>(
+    xs: &Bound<'py, PyAny>,
+    out: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Array<'py>> {
+    map_f64_or_f32(
+        xs,
+        out,
+        rgsafemath_core::log_sigmoid_certified_slice,
+        rgsafemath_core::log_sigmoid_f32_slice,
+    )
+}
+
+/// ``1 / (1 + exp(-x))`` of each element of ``xs``, with the dtypes of ``log_sigmoid_slice``.
+///
+/// A float32 array returns float32; all other real inputs return float64.
+///
+/// >>> rgsafemath.sigmoid_slice([0.0])
+/// array([0.5])
+#[pyfunction]
+#[pyo3(signature = (xs, *, out=None))]
+pub fn sigmoid_slice<'py>(
+    xs: &Bound<'py, PyAny>,
+    out: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Array<'py>> {
+    map_f64_or_f32(
+        xs,
+        out,
+        rgsafemath_core::sigmoid_certified_slice,
+        rgsafemath_core::sigmoid_f32_slice,
+    )
+}
+
+fn map_f64_or_f32<'py>(
+    xs: &Bound<'py, PyAny>,
+    out: Option<&Bound<'py, PyAny>>,
+    wide: fn(&[f64], &mut [f64]),
+    single: fn(&[f32], &mut [f32]),
+) -> PyResult<Array<'py>> {
+    if is_f32_array(xs) {
+        let py = xs.py();
+        let numbers = singles(xs, "xs")?;
+        let xs = &numbers[..];
+        let mut result = Output::<f32>::place(py, out, numbers.shape(), &[addresses(xs)])?;
+        let values = result.elements();
+        run(py, WORK.saturating_mul(xs.len()), || single(xs, values));
+        return result.finish();
+    }
+    map(xs, out, wide)
 }
 
 /// Two arrays of values of `kernel` at the elements of `xs`.

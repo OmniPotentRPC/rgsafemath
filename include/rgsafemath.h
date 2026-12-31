@@ -66,6 +66,9 @@ double rgsafemath_sum2_value(rgsafemath_sum2_t acc);
 /* Vector compensated sums and dot products (runtime AVX-512 / AVX2 / NEON) */
 double rgsafemath_sum2(const double *values, size_t n);
 double rgsafemath_sum2_seq(const double *values, size_t n);
+/* Mean, the sum2 pair divided once. mean2_by takes the divisor. An empty mean is NaN. */
+double rgsafemath_mean2(const double *values, size_t n);
+double rgsafemath_mean2_by(const double *values, size_t n, double count);
 double rgsafemath_sum_k(const double *values, size_t n, size_t k);
 
 double rgsafemath_dot2(const double *x, const double *y, size_t n);
@@ -600,6 +603,13 @@ int32_t rgsafemath_blue_norm2_rows(
  * `x` and `y` may alias. `out` must not overlap either input. */
 int32_t rgsafemath_dot2_rows(
     const double *x, const double *y, size_t rows, size_t cols, double *out);
+/* One result per row, or `rows * cols` for log_softmax. `out` must not overlap `data`. */
+int32_t rgsafemath_sum2_rows(const double *data, size_t rows, size_t cols, double *out);
+int32_t rgsafemath_mean2_rows(const double *data, size_t rows, size_t cols, double *out);
+int32_t rgsafemath_log_sum_exp_rows(const double *data, size_t rows, size_t cols, double *out);
+int32_t rgsafemath_log_softmax_rows(const double *data, size_t rows, size_t cols, double *out);
+int32_t rgsafemath_repro_dot_rows(
+    const double *x, const double *y, size_t rows, size_t cols, double *out);
 double rgsafemath_angle_rad(const double *x, const double *y, size_t n);
 /* Optional angle from plain norms. `rgsafemath_angle_rad` stays the certified default. */
 double rgsafemath_angle_rad_plain(const double *x, const double *y, size_t n);
@@ -616,6 +626,13 @@ int32_t rgsafemath_acute_angle_rad_with_norms(
 int32_t rgsafemath_subspace_angles_rad(
     const double *q_a, const double *q_b, size_t m, size_t pa, size_t pb, double *out_angles);
 double rgsafemath_log1mexp(double a);
+/* 1 / (1 + exp(-x)) and its logarithm, with their relative precision in both tails. */
+double rgsafemath_sigmoid_certified(double x);
+double rgsafemath_log_sigmoid_certified(double x);
+/* Slices with the bits of the scalar functions. `out` may be the input. */
+int32_t rgsafemath_log1mexp_slice(const double *a, double *out, size_t n);
+int32_t rgsafemath_sigmoid_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_log_sigmoid_slice(const double *xs, double *out, size_t n);
 double rgsafemath_log_sinh_positive(double x);
 double rgsafemath_asinc_certified(double x);
 double rgsafemath_asinc_deriv_certified(double x);

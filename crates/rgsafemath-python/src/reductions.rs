@@ -22,6 +22,204 @@ pub fn sum2(values: &Bound<'_, PyAny>) -> PyResult<f64> {
     Ok(reduce(reals(values, "values")?, 1, rgsafemath_core::sum2))
 }
 
+/// Mean of ``values`` with one rounding of the ``sum2`` pair over the count.
+///
+/// >>> rgsafemath.mean2([1e16, 2.0, -1e16, 2.0])
+/// 1.0
+#[pyfunction]
+pub fn mean2(values: &Bound<'_, PyAny>) -> PyResult<f64> {
+    Ok(reduce(reals(values, "values")?, 1, rgsafemath_core::mean2))
+}
+
+/// Mean of ``values`` divided by an explicit ``count``. A zero count returns NaN.
+///
+/// >>> rgsafemath.mean2_by([1e16, 4.0, -1e16], 2.0)
+/// 2.0
+#[pyfunction]
+pub fn mean2_by(values: &Bound<'_, PyAny>, count: f64) -> PyResult<f64> {
+    Ok(reduce(reals(values, "values")?, 1, |xs| {
+        rgsafemath_core::mean2_by(xs, count)
+    }))
+}
+
+fn rows_2d<'py>(
+    values: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<(Numbers<'py, f64>, usize, usize)> {
+    let numbers = reals(values, name)?;
+    match *numbers.shape() {
+        [width] => Ok((numbers, 1, width)),
+        [rows, width] => Ok((numbers, rows, width)),
+        ref shape => Err(value_error(format!(
+            "{name} must be a 1-D or 2-D array, got {}-D",
+            shape.len()
+        ))),
+    }
+}
+
+fn row_reduce<'py>(
+    values: &Bound<'py, PyAny>,
+    out: Option<&Bound<'py, PyAny>>,
+    cost: usize,
+    kernel: fn(&[f64], usize, &mut [f64]),
+) -> PyResult<Array<'py>> {
+    let py = values.py();
+    let (numbers, rows, width) = rows_2d(values, "values")?;
+    let xs = &numbers[..];
+    let mut result = Output::place(py, out, &[rows], &[addresses(xs)])?;
+    let dest = result.elements();
+    run(py, xs.len().saturating_mul(cost), || {
+        kernel(xs, width, dest)
+    });
+    result.finish()
+}
+
+/// Compensated ``sum2`` of each row of ``values`` along the last axis.
+///
+/// >>> rgsafemath.sum2_rows([[1e16, 1.0, -1e16], [2.0, 3.0, 4.0]])
+/// array([1., 9.])
+#[pyfunction]
+#[pyo3(signature = (values, *, out=None))]
+pub fn sum2_rows<'py>(
+    values: &Bound<'py, PyAny>,
+    out: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Array<'py>> {
+    row_reduce(values, out, 1, rgsafemath_core::sum2_rows)
+}
+
+/// Compensated ``mean2`` of each row of ``values`` along the last axis.
+///
+/// >>> rgsafemath.mean2_rows([[1e16, 3.0, -1e16], [2.0, 4.0, 6.0]])
+/// array([1., 4.])
+#[pyfunction]
+#[pyo3(signature = (values, *, out=None))]
+pub fn mean2_rows<'py>(
+    values: &Bound<'py, PyAny>,
+    out: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Array<'py>> {
+    row_reduce(values, out, 1, rgsafemath_core::mean2_rows)
+}
+
+/// Compensated ``dot2`` of each matching row of ``x`` and ``y``.
+///
+/// >>> rgsafemath.dot2_rows([[1e16, 1.0, -1e16], [1.0, 2.0, 3.0]], [[1.0, 2.0, 1.0], [4.0, 5.0, 6.0]])
+/// array([ 2., 32.])
+#[pyfunction]
+#[pyo3(signature = (x, y, *, out=None))]
+pub fn dot2_rows<'py>(
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    out: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Array<'py>> {
+    let py = x.py();
+    let (xs_arr, rows, width) = rows_2d(x, "x")?;
+    let (ys_arr, y_rows, y_width) = rows_2d(y, "y")?;
+    if (rows, width) != (y_rows, y_width) {
+        return Err(value_error("dot2_rows requires identical shapes"));
+    }
+    let (xs, ys) = (&xs_arr[..], &ys_arr[..]);
+    let mut result = Output::place(py, out, &[rows], &[addresses(xs), addresses(ys)])?;
+    let dest = result.elements();
+    run(py, xs.len().saturating_mul(2), || {
+        rgsafemath_core::dot2_rows(xs, ys, rows, width, dest);
+    });
+    result.finish()
+}
+
+/// Exact ``repro_dot`` of each matching row of ``x`` and ``y``.
+///
+/// >>> rgsafemath.repro_dot_rows([[1e200, 1.0, 1e200]], [[1e200, 2.0, -1e200]])
+/// array([2.])
+#[pyfunction]
+#[pyo3(signature = (x, y, *, out=None))]
+pub fn repro_dot_rows<'py>(
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    out: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Array<'py>> {
+    let py = x.py();
+    let (xs_arr, rows, width) = rows_2d(x, "x")?;
+    let (ys_arr, y_rows, y_width) = rows_2d(y, "y")?;
+    if (rows, width) != (y_rows, y_width) {
+        return Err(value_error("repro_dot_rows requires identical shapes"));
+    }
+    let (xs, ys) = (&xs_arr[..], &ys_arr[..]);
+    let mut result = Output::place(py, out, &[rows], &[addresses(xs), addresses(ys)])?;
+    let dest = result.elements();
+    run(py, xs.len().saturating_mul(4), || {
+        rgsafemath_core::repro_dot_rows(xs, ys, width, dest);
+    });
+    result.finish()
+}
+
+/// Exact ``repro_dot`` of each row of ``rows`` with a 1-D vector ``partner``.
+///
+/// >>> rgsafemath.repro_dot_rows_broadcast([[1e200, 1.0, 1e200]], [1e200, 3.0, -1e200])
+/// array([3.])
+#[pyfunction]
+#[pyo3(signature = (rows, partner, *, out=None))]
+pub fn repro_dot_rows_broadcast<'py>(
+    rows: &Bound<'py, PyAny>,
+    partner: &Bound<'py, PyAny>,
+    out: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Array<'py>> {
+    let py = rows.py();
+    let (xs_arr, count, width) = rows_2d(rows, "rows")?;
+    let ys_arr = reals(partner, "partner")?;
+    if ys_arr.shape() != [width] {
+        return Err(value_error(
+            "repro_dot rows require a partner of the row width",
+        ));
+    }
+    let (xs, ys) = (&xs_arr[..], &ys_arr[..]);
+    let mut result = Output::place(py, out, &[count], &[addresses(xs), addresses(ys)])?;
+    let dest = result.elements();
+    run(py, xs.len().saturating_mul(4), || {
+        if width == 0 {
+            dest.fill(0.0);
+            return;
+        }
+        for (slot, row) in dest.iter_mut().zip(xs.chunks_exact(width)) {
+            *slot = rgsafemath_core::repro_dot(row, ys);
+        }
+    });
+    result.finish()
+}
+
+/// Certified ``log_sum_exp_certified`` of each row of ``values`` along the last axis.
+///
+/// >>> rgsafemath.log_sum_exp_rows([[0.0, 0.0], [1000.0, 1000.0]])
+/// array([   0.69314718, 1000.69314718])
+#[pyfunction]
+#[pyo3(signature = (values, *, out=None))]
+pub fn log_sum_exp_rows<'py>(
+    values: &Bound<'py, PyAny>,
+    out: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Array<'py>> {
+    row_reduce(values, out, 32, rgsafemath_core::log_sum_exp_rows)
+}
+
+/// Certified log-softmax of each row of ``values`` along the last axis.
+///
+/// >>> np.allclose(rgsafemath.log_softmax_rows([[0.0, 0.0]]), [[-np.log(2.0), -np.log(2.0)]])
+/// True
+#[pyfunction]
+#[pyo3(signature = (values, *, out=None))]
+pub fn log_softmax_rows<'py>(
+    values: &Bound<'py, PyAny>,
+    out: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Array<'py>> {
+    let py = values.py();
+    let (numbers, rows, width) = rows_2d(values, "values")?;
+    let xs = &numbers[..];
+    let mut result = Output::place(py, out, &[rows, width], &[addresses(xs)])?;
+    let dest = result.elements();
+    run(py, xs.len().saturating_mul(32), || {
+        rgsafemath_core::log_softmax_rows(xs, width, dest);
+    });
+    result.finish()
+}
+
 /// Sum of ``values`` as accurate as in ``k`` times the precision, rounded at the end.
 ///
 /// >>> values = [1e48, 1e24, 1.0, -1e24, -1e48]

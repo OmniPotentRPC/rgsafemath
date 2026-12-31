@@ -116,8 +116,7 @@ def test_a_tensor_is_read_once_and_given_back(version, fields, total):
         ({"bits": 128}, "tensor must have the dtype"),
         ({"byte_offset": 4}, "the elements of tensor are not aligned"),
         ({"data": None}, "the elements of tensor are not aligned"),
-        ({"strides": (1, 2)}, "tensor must be in C order"),
-        ({"strides": (3, -1)}, "tensor must be in C order"),
+        ({"strides": (2**62, 1)}, "stride span overflow"),
         ({"shape": (2, -3)}, "tensor has a shape that is negative or too large"),
         ({"shape": (2**62, 2)}, "tensor has a shape that is negative or too large"),
         ({"shape": (2**40, 2**40)}, "tensor has a shape that is negative or too large"),
@@ -203,7 +202,7 @@ def test_no_array_stays_alive():
         lambda array: sm.dlpack_sum2(array),
         lambda array: sm.dlpack_repro_dot(array, array),
         lambda array: pytest.raises(ValueError, sm.dlpack_dot2, array, array[:-1]),
-        lambda array: pytest.raises(ValueError, sm.dlpack_sum2, array[::2]),
+        lambda array: sm.dlpack_sum2(array[::2]),
     ):
         array = NUMBERS.copy()
         call(array)

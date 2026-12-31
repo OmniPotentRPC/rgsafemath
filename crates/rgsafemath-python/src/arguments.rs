@@ -76,8 +76,9 @@ pub fn extract_named<'py, T: FromPyObjectOwned<'py>>(
     name: &str,
 ) -> PyResult<T> {
     value
-        .extract()
-        .map_err(|err| named(value.py(), name, err.into()))
+        .extract::<T>()
+        .map_err(Into::<PyErr>::into)
+        .map_err(|err| named(value.py(), name, err))
 }
 
 macro_rules! arg_extractors {

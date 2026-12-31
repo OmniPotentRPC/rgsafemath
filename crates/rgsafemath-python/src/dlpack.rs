@@ -130,6 +130,9 @@ struct Strided<'a> {
 // SAFETY: `Strided` only performs read-only access into memory borrowed from `Loan` for `'a`, and
 // `run` completes synchronously before `Loan` drops.
 unsafe impl Send for Strided<'_> {}
+// SAFETY: `Strided` exposes only immutable read-only access through `base` for `'a`, so sharing
+// `&Strided<'a>` across threads while `Loan` is alive cannot race.
+unsafe impl Sync for Strided<'_> {}
 
 impl Strided<'_> {
     fn logical_offset(&self, mut linear: usize) -> isize {

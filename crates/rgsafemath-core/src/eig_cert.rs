@@ -2641,18 +2641,31 @@ fn refine_spd_columns_from_residuals(
     nrhs: usize,
     dx: &mut [f64],
     y: &mut [f64],
-) -> Result<(), ExactGevError> {
+) -> Result<f64, ExactGevError> {
+    let mut max_rel_step = 0.0_f64;
     for col in 0..nrhs {
         let start = col * n;
         solve_spd(factor, &residuals_cm[start..start + n], dx, y)?;
+        let mut dx_inf = 0.0_f64;
+        let mut x_inf = 0.0_f64;
         for i in 0..n {
             x_cm[start + i] += dx[i];
+            dx_inf = dx_inf.max(dx[i].abs());
+            x_inf = x_inf.max(x_cm[start + i].abs());
         }
+        let col_rel = if dx_inf == 0.0 {
+            0.0
+        } else if x_inf > 0.0 {
+            dx_inf / x_inf
+        } else {
+            f64::INFINITY
+        };
+        max_rel_step = max_rel_step.max(col_rel);
     }
     if !all_finite(x_cm) {
         return Err(ExactGevError::NonFinite);
     }
-    Ok(())
+    Ok(max_rel_step)
 }
 
 /// Equilibrated Cholesky solve of `A X = B` plus exact-residual iterative refinement.
@@ -2704,8 +2717,13 @@ pub fn spd_solve_refine_colmajor(
         let mut backward =
             spd_residual_and_backward(a, a_t, b_cm, x_cm, n, nrhs, &mut residuals_cm)?;
         let mut iters = 0_usize;
-        while iters < max_iters && !(backward <= tol) {
-            refine_spd_columns_from_residuals(
+        let mut rel_step = f64::INFINITY;
+        // Cholesky is already normwise backward-stable (~u), so stopping on
+        // backward error alone skips forward-error refinement on ill-conditioned
+        // systems. Refine while the residual is non-zero and either the backward
+        // error or the relative correction step exceeds `tol`.
+        while iters < max_iters && (!(backward <= tol) || (backward > 0.0 && rel_step > tol)) {
+            rel_step = refine_spd_columns_from_residuals(
                 x_cm,
                 &residuals_cm,
                 &factor,
@@ -4363,6 +4381,41 @@ mod tests {
             spd_solve_refine_colmajor(&[], &[], &mut [], 0, 0, 1, 0.0).unwrap(),
             (0, 0.0)
         );
+
+        // Ill-conditioned SPD (kappa = 1e10) with default tol = 1e-14:
+        // Cholesky already has ~u backward error, so forward-step refinement
+        // must still run to recover full binary64 forward accuracy.
+        let q00 = 0.6_f64;
+        let q01 = 0.8_f64;
+        let q10 = -0.8_f64;
+        let q11 = 0.6_f64;
+        let l1 = 1.0_f64;
+        let l2 = 1.0e-10_f64;
+        let c00 = q00 * q00 * l1 + q01 * q01 * l2;
+        let c01 = q00 * q10 * l1 + q01 * q11 * l2;
+        let c11 = q10 * q10 * l1 + q11 * q11 * l2;
+        let ill = [c00, c01, c01, c11];
+        let b_ill = [-1.0e-3_f64, 2.0e-3_f64];
+        let mut x_ill = [0.0; 2];
+        let (ill_iters, ill_bwd) =
+            spd_solve_refine(&ill, &b_ill, &mut x_ill, 2, 1, 4, 1e-14).unwrap();
+        assert!(ill_iters >= 1, "expected forward refinement, got iters=0");
+        assert!(ill_bwd <= 1e-14, "ill_bwd={ill_bwd}");
+        // Exact solution in binary128 for the exact binary64 entries of `ill` and `b_ill`.
+        use crate::binary128::Binary128;
+        let det = Binary128::from_f64(c00) * Binary128::from_f64(c11)
+            - Binary128::from_f64(c01) * Binary128::from_f64(c01);
+        let x0_exact = ((Binary128::from_f64(c11) * Binary128::from_f64(b_ill[0])
+            - Binary128::from_f64(c01) * Binary128::from_f64(b_ill[1]))
+            / det)
+            .to_f64();
+        let x1_exact = ((Binary128::from_f64(c00) * Binary128::from_f64(b_ill[1])
+            - Binary128::from_f64(c01) * Binary128::from_f64(b_ill[0]))
+            / det)
+            .to_f64();
+        let rel_fwd = (x_ill[0] - x0_exact).abs().max((x_ill[1] - x1_exact).abs())
+            / x0_exact.abs().max(x1_exact.abs());
+        assert!(rel_fwd <= 1e-14, "rel_fwd={rel_fwd}");
     }
 
     fn to_col_major(mat: &[f64], n: usize) -> Vec<f64> {

@@ -1061,6 +1061,32 @@ double rgsafemath_brier_score_certified(const double *probs, const double *outco
 double rgsafemath_log_loss_certified(const double *probs, const double *outcomes, size_t n,
     double eps);
 
+typedef struct {
+    double signed_volume;
+    double volume;
+    double singular_values[3];
+    double condition_number;
+    uint32_t rank;
+    uint32_t reserved;
+} rgsafemath_cell_geometry_t;
+
+typedef struct {
+    double h[9];
+    double volume;
+    double singular_values[3];
+    double condition_number;
+    uint32_t rank;
+    uint32_t reserved;
+} rgsafemath_triclinic_cell_t;
+
+double rgsafemath_sin_deg_certified(double deg);
+double rgsafemath_cos_deg_certified(double deg);
+int32_t rgsafemath_sincos_deg_certified(double deg, double *s_out, double *c_out);
+int32_t rgsafemath_cell_geometry_certified(const double *h, double tol,
+    rgsafemath_cell_geometry_t *out);
+int32_t rgsafemath_triclinic_cell_certified(double a, double b, double c, double alpha_deg,
+    double beta_deg, double gamma_deg, rgsafemath_triclinic_cell_t *out);
+
 /* Subtraction-free dense GTH (I - L)(S - U), symmetric conductance LDL^T,
  * and compensated Dot2 column-major triangular solves.
  * Pass min_pivot = 0.0 for the default pivot floor (2^-960). */

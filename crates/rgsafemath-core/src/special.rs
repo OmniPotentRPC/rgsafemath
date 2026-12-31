@@ -1718,6 +1718,130 @@ fma_dispatch! {
     pub fn sincospi_certified(x: f64) -> (f64, f64) => sincospi_inline;
 }
 
+/// Exact `2^exp mod 360` for exact degree-angle reduction of huge binary64 integers (`|deg| >= 2^52`).
+#[inline]
+fn mod_pow2_360(mut exp: u32) -> u64 {
+    let mut base = 2_u64;
+    let mut acc = 1_u64;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            acc = (acc * base) % 360;
+        }
+        base = (base * base) % 360;
+        exp >>= 1;
+    }
+    acc
+}
+
+/// Reduce any finite degree angle to `(quadrant in 0..4, remainder in [-45, 45])` exactly.
+#[inline(always)]
+fn reduce_deg_exact(deg: f64) -> (u8, f64) {
+    const TWO52: f64 = 4_503_599_627_370_496.0;
+    if abs_f64(deg) < TWO52 {
+        let q = floor_f64(deg / 90.0 + 0.5);
+        let r = fma_f64(-q, 90.0, deg);
+        let quad = (q as i64).rem_euclid(4) as u8;
+        (quad, r)
+    } else {
+        let (neg, ma, ea) = crate::cert::decode_f64(deg);
+        let mut rem = ((ma % 360) * mod_pow2_360(ea as u32)) % 360;
+        if neg && rem != 0 {
+            rem = 360 - rem;
+        }
+        let q = (rem + 45) / 90;
+        let quad = (q & 3) as u8;
+        let r = (rem as i64 - (q as i64) * 90) as f64;
+        (quad, r)
+    }
+}
+
+/// Double-double `(sin(deg * pi / 180), cos(deg * pi / 180))` with exact quadrant symmetry
+/// and exact `{0, +-0.5, +-1}` at every multiple of `30` and `90` degrees.
+#[inline(always)]
+pub(crate) fn sincos_deg_dd(deg: f64) -> ((f64, f64), (f64, f64)) {
+    if !deg.is_finite() {
+        let nan = if deg.is_nan() {
+            quiet_nan(deg)
+        } else {
+            f64::NAN
+        };
+        return ((nan, 0.0), (nan, 0.0));
+    }
+    if deg == 0.0 {
+        return ((deg, 0.0), (1.0, 0.0));
+    }
+    let (quad, r) = reduce_deg_exact(deg);
+    let (sin_r, cos_r) = if r == 0.0 {
+        ((0.0, 0.0), (1.0, 0.0))
+    } else if r == 30.0 {
+        ((0.5, 0.0), dd_sqrt((0.75, 0.0)))
+    } else if r == -30.0 {
+        ((-0.5, 0.0), dd_sqrt((0.75, 0.0)))
+    } else if abs_f64(r) < 1e-100 {
+        let pi_dd = (f64::from_bits(TRIG_D1_HI[0]), f64::from_bits(TRIG_D1_LO[0]));
+        let (q_hi, q_lo) = dd_div(pi_dd, (180.0, 0.0));
+        let s = copysign_f64(mul_tiny(q_hi, q_lo, abs_f64(r)), r);
+        ((s, 0.0), (1.0, 0.0))
+    } else {
+        let x0 = r / 180.0;
+        let x1 = fma_f64(-x0, 180.0, r) / 180.0;
+        let x = fast_two_sum(x0, x1);
+        let (w, w_lo) = dd_mul(x, x);
+        let (s_hi, s_lo) = trig_sum_dd(0.0, x, trig_series(w, w_lo, f64::from_bits(0)));
+        let (c_hi, c_lo) = trig_sum_dd(1.0, (w, w_lo), trig_series(w, w_lo, f64::from_bits(1)));
+        (fast_two_sum(s_hi, s_lo), fast_two_sum(c_hi, c_lo))
+    };
+
+    let neg = |(h, l): (f64, f64)| -> (f64, f64) {
+        if h == 0.0 && l == 0.0 {
+            (0.0, 0.0)
+        } else {
+            (-h, -l)
+        }
+    };
+    match quad {
+        0 => (sin_r, cos_r),
+        1 => (cos_r, neg(sin_r)),
+        2 => (neg(sin_r), neg(cos_r)),
+        _ => (neg(cos_r), sin_r),
+    }
+}
+
+#[inline(always)]
+fn sin_deg_inline(deg: f64) -> f64 {
+    let ((s_hi, s_lo), _) = sincos_deg_dd(deg);
+    s_hi + s_lo
+}
+
+#[inline(always)]
+fn cos_deg_inline(deg: f64) -> f64 {
+    let (_, (c_hi, c_lo)) = sincos_deg_dd(deg);
+    c_hi + c_lo
+}
+
+#[inline(always)]
+fn sincos_deg_inline(deg: f64) -> (f64, f64) {
+    let ((s_hi, s_lo), (c_hi, c_lo)) = sincos_deg_dd(deg);
+    (s_hi + s_lo, c_hi + c_lo)
+}
+
+fma_dispatch! {
+    /// Certified sine of an angle in degrees with exact quadrant reduction and exact
+    /// `{0, +-0.5, +-1}` at every multiple of `30` and `90` degrees.
+    pub fn sin_deg_certified(deg: f64) -> f64 => sin_deg_inline;
+}
+
+fma_dispatch! {
+    /// Certified cosine of an angle in degrees with exact quadrant reduction and exact
+    /// `{0, +-0.5, +-1}` at every multiple of `30` and `90` degrees.
+    pub fn cos_deg_certified(deg: f64) -> f64 => cos_deg_inline;
+}
+
+fma_dispatch! {
+    /// Certified `(sin_deg, cos_deg)` from a single exact quadrant reduction.
+    pub fn sincos_deg_certified(deg: f64) -> (f64, f64) => sincos_deg_inline;
+}
+
 // ============================================================================
 // 4b. sinhc_pair: (sinh(x)/x, (x*cosh(x) - sinh(x))/x^3)
 // ============================================================================

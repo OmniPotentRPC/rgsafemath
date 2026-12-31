@@ -12,14 +12,15 @@
 use core::cmp::Ordering;
 
 use rgsafemath_core::{
-    BlockingLevel, ERFCX_MOMENTS_MAX_ORDER, EquilibrationResult, PebayCovState, ResidualBoundError,
-    ResidualDims, WeightedWelfordState, affine_norm_sq_cmp, brier_score_certified,
-    division_cutoff_ge, entropy_bits_certified, erfcx_gap_certified, erfcx_moments_certified,
-    exact_weighted_dot, flyvbjerg_petersen_blocking, flyvbjerg_petersen_certified_se,
-    fma_residual_bound_colmajor, inverse_residual_bound, l1_distance_certified,
-    lag1_autocorr_certified, log_loss_certified, logdet_moment_bounds, lp_distance_certified,
-    lp_norm_certified, pebay_cov_stats, row_abs_upper_colmajor, suffix_scatter_equilibration,
-    weighted_chan_merge, weighted_welford_stats,
+    BlockingLevel, CellGeometry, ERFCX_MOMENTS_MAX_ORDER, EquilibrationResult, PebayCovState,
+    ResidualBoundError, ResidualDims, TriclinicCell, WeightedWelfordState, affine_norm_sq_cmp,
+    brier_score_certified, cell_geometry_certified, cos_deg_certified, division_cutoff_ge,
+    entropy_bits_certified, erfcx_gap_certified, erfcx_moments_certified, exact_weighted_dot,
+    flyvbjerg_petersen_blocking, flyvbjerg_petersen_certified_se, fma_residual_bound_colmajor,
+    inverse_residual_bound, l1_distance_certified, lag1_autocorr_certified, log_loss_certified,
+    logdet_moment_bounds, lp_distance_certified, lp_norm_certified, pebay_cov_stats,
+    row_abs_upper_colmajor, sin_deg_certified, sincos_deg_certified, suffix_scatter_equilibration,
+    triclinic_cell_certified, weighted_chan_merge, weighted_welford_stats,
 };
 
 use crate::buffers::{
@@ -591,6 +592,78 @@ pub unsafe extern "C" fn rgsafemath_log_loss_certified(
     value(|| unsafe { Ok(log_loss_certified(view(probs, n)?, view(outcomes, n)?, eps)) })
 }
 
+/// Certified sine of `deg` in degrees with exact quadrant and 30-degree reduction.
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_sin_deg_certified(deg: f64) -> f64 {
+    sin_deg_certified(deg)
+}
+
+/// Certified cosine of `deg` in degrees with exact quadrant and 30-degree reduction.
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_cos_deg_certified(deg: f64) -> f64 {
+    cos_deg_certified(deg)
+}
+
+/// Certified `(sin_deg, cos_deg)` from a single exact quadrant reduction.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sincos_deg_certified(
+    deg: f64,
+    s_out: *mut f64,
+    c_out: *mut f64,
+) -> i32 {
+    status(|| {
+        separate(&[elem_span(s_out, 1)?, elem_span(c_out, 1)?], &[])?;
+        let (s, c) = sincos_deg_certified(deg);
+        unsafe {
+            store(s_out, &[s])?;
+            store(c_out, &[c])
+        }
+    })
+}
+
+/// Certified 3x3 cell geometry from row-major `h[0..9]` (`[ax, ay, az, bx, by, bz, cx, cy, cz]`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_cell_geometry_certified(
+    h: *const f64,
+    tol: f64,
+    out: *mut CellGeometry,
+) -> i32 {
+    status(|| {
+        separate(&[elem_span(out, 1)?], &[elem_span(h, 9)?])?;
+        let sh = unsafe { view(h, 9) }?;
+        let rows = [
+            [sh[0], sh[1], sh[2]],
+            [sh[3], sh[4], sh[5]],
+            [sh[6], sh[7], sh[8]],
+        ];
+        unsafe { store(out, &[cell_geometry_certified(&rows, tol)]) }
+    })
+}
+
+/// Certified crystallographic triclinic 3x3 cell matrix and geometry from lengths and degree angles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_triclinic_cell_certified(
+    a: f64,
+    b: f64,
+    c: f64,
+    alpha_deg: f64,
+    beta_deg: f64,
+    gamma_deg: f64,
+    out: *mut TriclinicCell,
+) -> i32 {
+    status(|| {
+        separate(&[elem_span(out, 1)?], &[])?;
+        unsafe {
+            store(
+                out,
+                &[triclinic_cell_certified(
+                    a, b, c, alpha_deg, beta_deg, gamma_deg,
+                )],
+            )
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,6 +915,44 @@ mod tests {
                 rgsafemath_log_loss_certified(pr.as_ptr(), oc.as_ptr(), 2, 0.0),
                 0.0
             );
+
+            assert_eq!(rgsafemath_sin_deg_certified(30.0), 0.5);
+            assert_eq!(rgsafemath_cos_deg_certified(120.0), -0.5);
+            let mut sd = 0.0;
+            let mut cd = 0.0;
+            assert_eq!(
+                rgsafemath_sincos_deg_certified(90.0, &mut sd, &mut cd),
+                RGSAFEMATH_OK
+            );
+            assert_eq!((sd, cd), (1.0, 0.0));
+            let mut tc = TriclinicCell {
+                h: [0.0; 9],
+                volume: 0.0,
+                singular_values: [0.0; 3],
+                condition_number: 0.0,
+                rank: 0,
+                reserved: 0,
+            };
+            assert_eq!(
+                rgsafemath_triclinic_cell_certified(3.0, 4.0, 5.0, 90.0, 90.0, 90.0, &mut tc),
+                RGSAFEMATH_OK
+            );
+            assert_eq!(tc.volume, 60.0);
+            assert_eq!(tc.rank, 3);
+            let mut cg = CellGeometry {
+                signed_volume: 0.0,
+                volume: 0.0,
+                singular_values: [0.0; 3],
+                condition_number: 0.0,
+                rank: 0,
+                reserved: 0,
+            };
+            assert_eq!(
+                rgsafemath_cell_geometry_certified(tc.h.as_ptr(), 0.0, &mut cg),
+                RGSAFEMATH_OK
+            );
+            assert_eq!(cg.signed_volume, 60.0);
+            assert_eq!(cg.rank, 3);
         }
     }
 }

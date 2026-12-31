@@ -44,6 +44,66 @@ pub fn subspace_angles_rad<'py>(
     Ok(angles.into_pyarray(py))
 }
 
+/// Certified 3x3 lattice cell determinant, volume, singular values, condition, and rank.
+///
+/// Returns ``(signed_volume, volume, singular_values, condition_number, rank)`` for a ``(3, 3)``
+/// row-major lattice matrix ``h``. Pass ``tol <= 0.0`` for the default singular-value threshold.
+///
+/// >>> sv, v, s, cond, r = rgsafemath.cell_geometry_certified(
+/// ...     [[3.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 5.0]]
+/// ... )
+/// >>> (sv, v, r)
+/// (60.0, 60.0, 3)
+#[pyfunction]
+#[pyo3(signature = (h, tol=0.0))]
+#[allow(clippy::type_complexity)]
+pub fn cell_geometry_certified<'py>(
+    h: &Bound<'py, PyAny>,
+    tol: f64,
+) -> PyResult<(f64, f64, Vector<'py>, f64, u32)> {
+    let py = h.py();
+    let arr = reals(h, "h")?;
+    arr.check_shape("h", &[3, 3])?;
+    let s = &arr[..];
+    let rows = [[s[0], s[1], s[2]], [s[3], s[4], s[5]], [s[6], s[7], s[8]]];
+    let g = rgsafemath_core::cell_geometry_certified(&rows, tol);
+    Ok((
+        g.signed_volume,
+        g.volume,
+        g.singular_values.to_vec().into_pyarray(py),
+        g.condition_number,
+        g.rank,
+    ))
+}
+
+/// Certified 3x3 triclinic cell matrix and geometry from lengths and angles in degrees.
+///
+/// Returns ``(h, volume, singular_values, condition_number, rank)`` where ``h`` is ``(3, 3)``.
+///
+/// >>> h, v, s, cond, r = rgsafemath.triclinic_cell_certified(3.0, 4.0, 5.0, 90.0, 90.0, 90.0)
+/// >>> (v, r)
+/// (60.0, 3)
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn triclinic_cell_certified<'py>(
+    py: Python<'py>,
+    a: f64,
+    b: f64,
+    c: f64,
+    alpha_deg: f64,
+    beta_deg: f64,
+    gamma_deg: f64,
+) -> PyResult<(Array<'py>, f64, Vector<'py>, f64, u32)> {
+    let cell = rgsafemath_core::triclinic_cell_certified(a, b, c, alpha_deg, beta_deg, gamma_deg);
+    Ok((
+        new_array(py, &[3, 3], cell.h.to_vec())?,
+        cell.volume,
+        cell.singular_values.to_vec().into_pyarray(py),
+        cell.condition_number,
+        cell.rank,
+    ))
+}
+
 /// Scales the rows and the columns of ``a`` until the largest magnitude in each is near 1.
 ///
 /// Returns ``(scaled, rows, columns, iterations)``. Up to rounding, ``scaled`` is

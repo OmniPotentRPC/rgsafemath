@@ -472,3 +472,30 @@ pub fn weighted_chan_merge(
         merged.m2,
     ))
 }
+
+/// Certified sine of ``deg`` in degrees with exact quadrant and 30-degree reduction.
+///
+/// >>> rgsafemath.sin_deg_certified(30.0)
+/// 0.5
+#[pyfunction]
+pub fn sin_deg_certified(deg: f64) -> f64 {
+    rgsafemath_core::sin_deg_certified(deg)
+}
+
+/// Certified cosine of ``deg`` in degrees with exact quadrant and 30-degree reduction.
+///
+/// >>> rgsafemath.cos_deg_certified(120.0)
+/// -0.5
+#[pyfunction]
+pub fn cos_deg_certified(deg: f64) -> f64 {
+    rgsafemath_core::cos_deg_certified(deg)
+}
+
+/// Certified ``(sin_deg, cos_deg)`` of ``deg`` in degrees from one exact reduction.
+///
+/// >>> rgsafemath.sincos_deg_certified(90.0)
+/// (1.0, 0.0)
+#[pyfunction]
+pub fn sincos_deg_certified(deg: f64) -> (f64, f64) {
+    rgsafemath_core::sincos_deg_certified(deg)
+}

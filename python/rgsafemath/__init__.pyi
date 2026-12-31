@@ -76,6 +76,15 @@ def cosh_certified(x: float) -> float:
 def cospi_certified(x: float) -> float:
     """``cos(pi * x)``, exactly zero for ``x`` halfway between two integers."""
 
+def sin_deg_certified(deg: float) -> float:
+    """Certified sine of ``deg`` in degrees with exact quadrant and 30-degree reduction."""
+
+def cos_deg_certified(deg: float) -> float:
+    """Certified cosine of ``deg`` in degrees with exact quadrant and 30-degree reduction."""
+
+def sincos_deg_certified(deg: float) -> tuple[float, float]:
+    """Certified ``(sin_deg, cos_deg)`` of ``deg`` in degrees from one exact reduction."""
+
 def erf_certified(x: float) -> float:
     """Error function ``erf(x)``."""
 
@@ -726,6 +735,16 @@ def spd_solve_refine(
 def subspace_angles_rad(q_a: ArrayLike, q_b: ArrayLike) -> NDArray[np.float64]:
     """Angles in radians between the spaces that the columns of ``q_a`` and of ``q_b`` span."""
 
+def cell_geometry_certified(
+    h: ArrayLike, tol: float = 0.0
+) -> tuple[float, float, NDArray[np.float64], float, int]:
+    """Certified 3x3 lattice cell determinant, volume, singular values, condition, and rank."""
+
+def triclinic_cell_certified(
+    a: float, b: float, c: float, alpha_deg: float, beta_deg: float, gamma_deg: float
+) -> tuple[NDArray[np.float64], float, NDArray[np.float64], float, int]:
+    """Certified 3x3 triclinic cell matrix and geometry from lengths and angles in degrees."""
+
 def sym_gev_b_orthonormalize(b: ArrayLike, x: ArrayLike) -> tuple[NDArray[np.float64], float]:
     """Makes the columns of ``x`` orthonormal in the inner product ``v @ b @ w``."""
 
@@ -876,12 +895,14 @@ __all__ = [
     "blue_norm2_tuned",
     "brier_score_certified",
     "cbrt_certified",
+    "cell_geometry_certified",
     "centered_crt_gemm_i64",
     "chan_merge",
     "comp_clenshaw",
     "comp_horner",
     "cos_certified",
     "cos_certified_slice",
+    "cos_deg_certified",
     "cosh_certified",
     "cosh_certified_slice",
     "cospi_certified",
@@ -983,8 +1004,10 @@ __all__ = [
     "safe_givens",
     "sin_certified",
     "sin_certified_slice",
+    "sin_deg_certified",
     "sincos_certified",
     "sincos_certified_slice",
+    "sincos_deg_certified",
     "sincospi_certified",
     "sincospi_certified_slice",
     "sinh_certified",
@@ -1010,6 +1033,7 @@ __all__ = [
     "tan_certified",
     "tanh_certified",
     "tanh_certified_slice",
+    "triclinic_cell_certified",
     "unit_roundoff",
     "verify_no_fp_contraction",
     "weighted_chan_merge",

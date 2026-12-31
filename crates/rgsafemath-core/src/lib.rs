@@ -141,6 +141,9 @@ pub use erfcx_moments::{
     erfcx_moments_certified,
 };
 pub use exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_colmajor};
+pub use frameops::{
+    CellGeometry, TriclinicCell, cell_geometry_certified, triclinic_cell_certified,
+};
 pub use goal_cert::{
     GoalCertError, GoalCertGpBounds, GoalCertRefineResult, GoalCertResult, goal_cert_gp_posterior,
     goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine, goal_cert_pcg_refine_colmajor,
@@ -233,13 +236,14 @@ pub use spd::{
     proves_noise_floor_packed, proves_positive_definite, proves_positive_definite_packed,
 };
 pub use special::{
-    ERFCX_MOBIUS_REL_BOUND, cospi_certified, cospi_certified_slice, erf_certified,
-    erf_certified_slice, erf_certified_slice_parallel, erfc_certified, erfc_certified_slice,
-    erfc_certified_slice_parallel, erfcx_certified, erfcx_certified_slice, erfcx_deriv,
-    erfcx_deriv_certified, erfcx_deriv_certified_slice, erfcx_deriv_slice, lambert_w0_certified,
-    lambert_wm1_certified, log_add_exp_certified, log_sum_exp_certified, phi1_certified,
-    phi1_certified_slice, phi2_certified, phi2_certified_slice, sincospi_certified,
-    sincospi_certified_slice, sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
+    ERFCX_MOBIUS_REL_BOUND, cos_deg_certified, cospi_certified, cospi_certified_slice,
+    erf_certified, erf_certified_slice, erf_certified_slice_parallel, erfc_certified,
+    erfc_certified_slice, erfc_certified_slice_parallel, erfcx_certified, erfcx_certified_slice,
+    erfcx_deriv, erfcx_deriv_certified, erfcx_deriv_certified_slice, erfcx_deriv_slice,
+    lambert_w0_certified, lambert_wm1_certified, log_add_exp_certified, log_sum_exp_certified,
+    phi1_certified, phi1_certified_slice, phi2_certified, phi2_certified_slice, sin_deg_certified,
+    sincos_deg_certified, sincospi_certified, sincospi_certified_slice, sinhc_pair_certified,
+    sinpi_certified, sinpi_certified_slice,
 };
 pub use statistics::{
     PebayCovState, beta_inc_certified, beta_quantile_certified, brier_score_certified,

@@ -46,9 +46,10 @@ mod _rgsafemath {
     use super::dlpack::{dlpack_dot2, dlpack_repro_dot, dlpack_repro_sum, dlpack_sum2};
     #[pymodule_export]
     use super::linalg::{
-        mgs2_reorthogonalize, ogita_aishima_sygev_refine, ruiz_equilibrate, spd_solve_refine,
-        subspace_angles_rad, sym_gev_b_orthonormalize, sym_gev_exact_rayleigh,
-        sym_gev_exact_residual, sym_gev_subset_refine, sym_gev_subset_refine_block2,
+        cell_geometry_certified, mgs2_reorthogonalize, ogita_aishima_sygev_refine,
+        ruiz_equilibrate, spd_solve_refine, subspace_angles_rad, sym_gev_b_orthonormalize,
+        sym_gev_exact_rayleigh, sym_gev_exact_residual, sym_gev_subset_refine,
+        sym_gev_subset_refine_block2, triclinic_cell_certified,
     };
     #[pymodule_export]
     use super::ordered::OrderedF64;
@@ -73,13 +74,14 @@ mod _rgsafemath {
     use super::scalars::{
         acos_certified, acosh_certified, asin_certified, asinc_certified, asinc_deriv_certified,
         asinh_certified, atan_certified, atan2_certified, atanh_certified, cbrt_certified,
-        chan_merge, cos_certified, cosh_certified, cospi_certified, erf_certified, erfc_certified,
-        erfcx_certified, erfcx_deriv_certified, exact_fma, exp_certified, expm1_certified,
-        half_minus_atan_over_pi, hypot_certified, kahan_triangle_area, lambert_w0_certified,
-        lambert_wm1_certified, ldexp_f64, ln_certified, ln_fast, ln1p_certified,
-        log_add_exp_certified, log_sinh_positive, log1mexp, log2_certified, log10_certified,
-        phi1_certified, phi2_certified, pow_certified, robust_complex_div, safe_givens,
-        sin_certified, sincos_certified, sincospi_certified, sinh_certified, sinhc_pair_certified,
+        chan_merge, cos_certified, cos_deg_certified, cosh_certified, cospi_certified,
+        erf_certified, erfc_certified, erfcx_certified, erfcx_deriv_certified, exact_fma,
+        exp_certified, expm1_certified, half_minus_atan_over_pi, hypot_certified,
+        kahan_triangle_area, lambert_w0_certified, lambert_wm1_certified, ldexp_f64, ln_certified,
+        ln_fast, ln1p_certified, log_add_exp_certified, log_sinh_positive, log1mexp,
+        log2_certified, log10_certified, phi1_certified, phi2_certified, pow_certified,
+        robust_complex_div, safe_givens, sin_certified, sin_deg_certified, sincos_certified,
+        sincos_deg_certified, sincospi_certified, sinh_certified, sinhc_pair_certified,
         sinhcosh_certified, sinpi_certified, solve_quadratic_real, tan_certified, tanh_certified,
         unit_roundoff, verify_no_fp_contraction, weighted_chan_merge,
     };

@@ -256,8 +256,24 @@ pub(crate) fn frexp_exp(x: f64) -> i32 {
     }
 }
 
+/// Body of [`atan2_certified`]. `FUSED` says that a fused operation is an instruction. Elsewhere
+/// it is a function call, and the expansion has more of them than the path that divides twice.
 #[inline(always)]
-fn atan2_inline(y: f64, x: f64) -> f64 {
+fn atan2_inline<const FUSED: bool>(y: f64, x: f64) -> f64 {
+    if FUSED {
+        // The expansion refuses axes and operands that are not finite.
+        if let Some(angle) = crate::elem::atan2_expanded(y, x) {
+            return angle;
+        }
+    } else if x != 0.0 && x.is_finite() && y.is_finite() {
+        return crate::elem::atan2_careful(y, x);
+    }
+    atan2_general(y, x)
+}
+
+#[cold]
+#[inline(never)]
+fn atan2_general(y: f64, x: f64) -> f64 {
     if y.is_nan() || x.is_nan() {
         return f64::NAN;
     }
@@ -279,7 +295,7 @@ fn atan2_inline(y: f64, x: f64) -> f64 {
         };
     }
     if x != 0.0 {
-        crate::elem::atan2_finite(y, x)
+        crate::elem::atan2_careful(y, x)
     } else if y > 0.0 {
         FRAC_PI_2
     } else if y < 0.0 {
@@ -294,7 +310,10 @@ fn atan2_inline(y: f64, x: f64) -> f64 {
 fma_dispatch! {
     /// Four-quadrant arctangent. The reduction retains the division
     /// residual and adds the split quadrant offset before rounding.
-    pub fn atan2_certified(y: f64, x: f64) -> f64 => atan2_inline;
+    pub fn atan2_certified(y: f64, x: f64) -> f64 {
+        fused => atan2_inline::<true>(y, x),
+        other => atan2_inline::<false>(y, x),
+    }
 }
 
 /// `no_std` `asin(x)` for `|x| <= 1` via `atan(x / sqrt((1-x)*(1+x)))`,

@@ -1,57 +1,58 @@
 // MIT License
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
-use core::slice;
+//! C ABI for the ordered binary64 reductions.
+//!
+//! Status codes are those of [`OrderedError`], and 0 for success.
+
+use super::buffers::{Span, elem_span, overlap, store, view, view_mut};
 use rgsafemath_core::{OrderedError, OrderedF64, OrderedOp};
-use std::boxed::Box;
 
-fn code<T>(r: Result<T, OrderedError>) -> i32 {
-    r.map_or_else(|e| e as i32, |_| 0)
+fn code(run: impl FnOnce() -> Result<(), OrderedError>) -> i32 {
+    run().err().map_or(0, |e| e as i32)
 }
 
-fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
-    a.0 < b.1 && b.0 < a.1
+/// [`elem_span`] with the error of this interface.
+fn span<T>(ptr: *const T, len: usize) -> Result<Span, OrderedError> {
+    elem_span(ptr, len).map_err(|_| OrderedError::Invalid)
 }
 
-fn object_span<T>(ptr: *const T) -> Option<(usize, usize)> {
-    if ptr.is_null() || !ptr.is_aligned() {
-        return None;
-    }
-    let start = ptr as usize;
-    start
-        .checked_add(core::mem::size_of::<T>())
-        .map(|end| (start, end))
+/// Moves a state to the heap and hands it to the caller. An error gives a null pointer.
+fn handle(state: Result<OrderedF64, OrderedError>) -> *mut OrderedF64 {
+    state.map_or(core::ptr::null_mut(), |s| Box::into_raw(Box::new(s)))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rgsafemath_ordered_new(stream: u64, len: u64, operation: u8) -> *mut OrderedF64 {
-    OrderedOp::try_from(operation)
-        .and_then(|op| OrderedF64::new(stream, len, op))
-        .ok()
-        .map_or(core::ptr::null_mut(), |s| Box::into_raw(Box::new(s)))
+    handle(OrderedOp::try_from(operation).and_then(|op| OrderedF64::new(stream, len, op)))
 }
 
+/// # Safety
+/// `state` is null or a live handle, which this call ends.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_ordered_free(state: *mut OrderedF64) {
-    if state.is_null() || !state.is_aligned() {
-        return;
+    if span(state, 1).is_ok() {
+        drop(unsafe { Box::from_raw(state) });
     }
-    drop(unsafe { Box::from_raw(state) });
 }
 
+/// # Safety
+/// `state` is null or a live handle that no other thread uses.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_ordered_push_bits(
     state: *mut OrderedF64,
     index: u64,
     value_bits: u64,
 ) -> i32 {
-    if state.is_null() || !state.is_aligned() {
-        return OrderedError::Invalid as i32;
-    }
-    let state = unsafe { &mut *state };
-    code(state.push_bits(index, value_bits))
+    code(|| {
+        span(state, 1)?;
+        unsafe { &mut *state }.push_bits(index, value_bits)
+    })
 }
 
+/// # Safety
+/// `state` is null or a live handle that no other thread uses. `data` addresses `n` readable
+/// values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_ordered_push_span_bits(
     state: *mut OrderedF64,
@@ -59,119 +60,85 @@ pub unsafe extern "C" fn rgsafemath_ordered_push_span_bits(
     data: *const u64,
     n: usize,
 ) -> i32 {
-    let Some(state_span) = object_span(state.cast_const()) else {
-        return OrderedError::Invalid as i32;
-    };
-    let elem = core::mem::size_of::<u64>();
-    let Some(bytes) = n.checked_mul(elem) else {
-        return OrderedError::Invalid as i32;
-    };
-    if bytes > isize::MAX as usize || (n != 0 && (data.is_null() || !data.is_aligned())) {
-        return OrderedError::Invalid as i32;
-    }
-    if n != 0 {
-        let data_start = data as usize;
-        let Some(data_end) = data_start.checked_add(bytes) else {
-            return OrderedError::Invalid as i32;
-        };
-        if ranges_overlap(state_span, (data_start, data_end)) {
-            return OrderedError::Overlap as i32;
+    code(|| {
+        if overlap(span(state, 1)?, span(data, n)?) {
+            return Err(OrderedError::Overlap);
         }
-    }
-    let state = unsafe { &mut *state };
-    let data = if n == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(data, n) }
-    };
-    code(state.push_span_bits(start, data))
+        let data = unsafe { view(data, n) }.map_err(|_| OrderedError::Invalid)?;
+        unsafe { &mut *state }.push_span_bits(start, data)
+    })
 }
 
+/// # Safety
+/// `state` is null or a live handle that no other thread uses, and `other` is null or a live
+/// handle that no other thread changes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_ordered_merge(
     state: *mut OrderedF64,
     other: *const OrderedF64,
 ) -> i32 {
-    if core::ptr::eq(state.cast_const(), other) {
-        return OrderedError::Overlap as i32;
-    }
-    let (Some(state_span), Some(other_span)) =
-        (object_span(state.cast_const()), object_span(other))
-    else {
-        return OrderedError::Invalid as i32;
-    };
-    if ranges_overlap(state_span, other_span) {
-        return OrderedError::Overlap as i32;
-    }
-    let state = unsafe { &mut *state };
-    let other = unsafe { &*other };
-    code(state.merge(other))
+    code(|| {
+        if core::ptr::eq(state, other) || overlap(span(state, 1)?, span(other, 1)?) {
+            return Err(OrderedError::Overlap);
+        }
+        unsafe { (*state).merge(&*other) }
+    })
 }
 
+/// # Safety
+/// `state` is null or a live handle that no other thread changes. `out` is null or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_ordered_finish_bits(
     state: *const OrderedF64,
     out: *mut u64,
 ) -> i32 {
-    if out.is_null() || !out.is_aligned() {
-        return OrderedError::Invalid as i32;
-    }
-    if state.is_null() || !state.is_aligned() {
-        return OrderedError::Invalid as i32;
-    }
-    match unsafe { &*state }.finish_bits() {
-        Ok(bits) => {
-            unsafe { out.write(bits) };
-            0
-        }
-        Err(e) => e as i32,
-    }
+    code(|| {
+        span(state, 1)?;
+        span(out, 1)?;
+        let bits = unsafe { &*state }.finish_bits()?;
+        unsafe { store(out, &[bits]) }.map_err(|_| OrderedError::Invalid)
+    })
 }
 
+/// # Safety
+/// `state` is null, which gives 0, or a live handle that no other thread changes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_ordered_wire_size(state: *const OrderedF64) -> usize {
-    if state.is_null() || !state.is_aligned() {
+    if span(state, 1).is_err() {
         return 0;
     }
     unsafe { &*state }.wire_size().unwrap_or(0)
 }
 
+/// # Safety
+/// `state` is null or a live handle that no other thread changes. `out` addresses `n` writable
+/// bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_ordered_write_wire(
     state: *const OrderedF64,
     out: *mut u8,
     n: usize,
 ) -> i32 {
-    if out.is_null() || n > isize::MAX as usize {
-        return OrderedError::Buffer as i32;
-    }
-    let out_start = out as usize;
-    let Some(out_end) = out_start.checked_add(n) else {
-        return OrderedError::Buffer as i32;
-    };
-    let Some(state_span) = object_span(state) else {
-        return OrderedError::Invalid as i32;
-    };
-    if n != 0 && ranges_overlap(state_span, (out_start, out_end)) {
-        return OrderedError::Overlap as i32;
-    }
-    let out_buf = if n == 0 {
-        &mut []
-    } else {
-        unsafe { slice::from_raw_parts_mut(out, n) }
-    };
-    code(unsafe { &*state }.write_wire(out_buf))
+    code(|| {
+        if out.is_null() {
+            return Err(OrderedError::Buffer);
+        }
+        let out_span = elem_span(out, n).map_err(|_| OrderedError::Buffer)?;
+        if overlap(span(state, 1)?, out_span) {
+            return Err(OrderedError::Overlap);
+        }
+        let out = unsafe { view_mut(out, n) }.map_err(|_| OrderedError::Buffer)?;
+        unsafe { &*state }.write_wire(out).map(|_| ())
+    })
 }
 
+/// # Safety
+/// `data` addresses `n` readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_ordered_from_wire(
     data: *const u8,
     n: usize,
 ) -> *mut OrderedF64 {
-    if data.is_null() || n > isize::MAX as usize || (data as usize).checked_add(n).is_none() {
-        return core::ptr::null_mut();
-    }
-    OrderedF64::from_wire(unsafe { slice::from_raw_parts(data, n) })
-        .ok()
-        .map_or(core::ptr::null_mut(), |s| Box::into_raw(Box::new(s)))
+    let bytes = unsafe { view(data, n) }.map_err(|_| OrderedError::Invalid);
+    handle(bytes.and_then(OrderedF64::from_wire))
 }

@@ -25,8 +25,45 @@ pub mod sum;
 pub use packed::{Eight, Four, Job, Job4, dispatch, dispatch4, fused};
 
 mod sealed {
-    pub trait Sealed {}
+    /// Thirty-two double-double values, once as pairs and once as two rows.
+    #[repr(C, align(64))]
+    pub struct Table32 {
+        pub(crate) pairs: [[f64; 2]; 32],
+        pub(crate) rows: [[f64; 32]; 2],
+    }
+
+    impl Table32 {
+        pub(crate) const fn new(bits: &[(u64, u64); 32]) -> Self {
+            let (mut pairs, mut rows) = ([[0.0; 2]; 32], [[0.0; 32]; 2]);
+            let mut j = 0;
+            while j < 32 {
+                pairs[j] = [f64::from_bits(bits[j].0), f64::from_bits(bits[j].1)];
+                [rows[0][j], rows[1][j]] = pairs[j];
+                j += 1;
+            }
+            Self { pairs, rows }
+        }
+    }
+
+    /// One hundred twenty-eight values, stored as three rows for a gather.
+    ///
+    /// A 32-entry table fits in a permute. This one does not, so each lane gathers its entry.
+    #[repr(C, align(64))]
+    pub struct Table128 {
+        pub(crate) inv: [f64; 128],
+        pub(crate) hi: [f64; 128],
+        pub(crate) lo: [f64; 128],
+    }
+
+    pub trait Sealed: Sized {
+        /// The `table` entry, high and low part, whose index is in bits 0 to 4 of `bits`.
+        fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self);
+        /// The `table` entry, three parts, whose index is in bits 0 to 6 of `bits`.
+        fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self);
+    }
 }
+
+pub(crate) use sealed::{Sealed as TableLanes, Table32, Table128};
 
 /// One binary64 or a vector of them. Arithmetic acts on each lane.
 ///
@@ -113,44 +150,6 @@ pub trait Lanes:
     fn all_positive_finite(self) -> bool;
 }
 
-/// Internal table-lookup extension used by elementary-function kernels.
-pub(crate) trait TableLanes: Lanes {
-    /// The `table` entry, high and low part, whose index is in bits 0 to 4 of `bits`.
-    fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self);
-    /// The `table` entry, three parts, whose index is in bits 0 to 6 of `bits`.
-    fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self);
-}
-
-/// Thirty-two double-double values, once as pairs and once as two rows.
-#[repr(C, align(64))]
-pub(crate) struct Table32 {
-    pub(crate) pairs: [[f64; 2]; 32],
-    rows: [[f64; 32]; 2],
-}
-
-impl Table32 {
-    pub(crate) const fn new(bits: &[(u64, u64); 32]) -> Self {
-        let (mut pairs, mut rows) = ([[0.0; 2]; 32], [[0.0; 32]; 2]);
-        let mut j = 0;
-        while j < 32 {
-            pairs[j] = [f64::from_bits(bits[j].0), f64::from_bits(bits[j].1)];
-            [rows[0][j], rows[1][j]] = pairs[j];
-            j += 1;
-        }
-        Self { pairs, rows }
-    }
-}
-
-/// One hundred twenty-eight values, stored as three rows for a gather.
-///
-/// A 32-entry table fits in a permute. This one does not, so each lane gathers its entry.
-#[repr(C, align(64))]
-pub(crate) struct Table128 {
-    pub(crate) inv: [f64; 128],
-    pub(crate) hi: [f64; 128],
-    pub(crate) lo: [f64; 128],
-}
-
 /// `a + b` as an exact sum of the rounded sum and its error (Knuth).
 #[inline(always)]
 pub fn two_sum<V: Copy + Add<Output = V> + Sub<Output = V>>(a: V, b: V) -> (V, V) {
@@ -178,7 +177,18 @@ pub(crate) fn sign_or<L: Lanes>(a: L, b: L) -> L {
     a.sar_bits::<63>().add_bits(b.sar_bits::<63>())
 }
 
-impl sealed::Sealed for f64 {}
+impl sealed::Sealed for f64 {
+    #[inline(always)]
+    fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
+        let [hi, lo] = table.pairs[(bits.to_bits() & 31) as usize];
+        (hi, lo)
+    }
+    #[inline(always)]
+    fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
+        let i = (bits.to_bits() & 127) as usize;
+        (table.inv[i], table.hi[i], table.lo[i])
+    }
+}
 
 impl Lanes for f64 {
     #[inline(always)]
@@ -277,25 +287,25 @@ impl Lanes for f64 {
     }
 }
 
-impl TableLanes for f64 {
-    #[inline(always)]
-    fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
-        let [hi, lo] = table.pairs[(bits.to_bits() & 31) as usize];
-        (hi, lo)
-    }
-    #[inline(always)]
-    fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
-        let i = (bits.to_bits() & 127) as usize;
-        (table.inv[i], table.hi[i], table.lo[i])
-    }
-}
-
 /// Two vectors side by side, or two numbers. The operations of one half mostly wait for each
 /// other, and those of the other one fill the gaps.
 #[derive(Clone, Copy)]
 pub(crate) struct Pair<V>(pub(crate) V, pub(crate) V);
 
-impl<V: Lanes> sealed::Sealed for Pair<V> {}
+impl<V: sealed::Sealed> sealed::Sealed for Pair<V> {
+    #[inline(always)]
+    fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
+        let (a_hi, a_lo) = V::lookup32(bits.0, table);
+        let (b_hi, b_lo) = V::lookup32(bits.1, table);
+        (Self(a_hi, b_hi), Self(a_lo, b_lo))
+    }
+    #[inline(always)]
+    fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
+        let (a_inv, a_hi, a_lo) = V::lookup128(bits.0, table);
+        let (b_inv, b_hi, b_lo) = V::lookup128(bits.1, table);
+        (Self(a_inv, b_inv), Self(a_hi, b_hi), Self(a_lo, b_lo))
+    }
+}
 
 macro_rules! pair_operators {
     ($($op:ident $f:ident),*) => {
@@ -415,21 +425,6 @@ impl<V: Lanes> Lanes for Pair<V> {
     #[inline(always)]
     fn all_positive_finite(self) -> bool {
         self.0.all_positive_finite() && self.1.all_positive_finite()
-    }
-}
-
-impl<V: TableLanes> TableLanes for Pair<V> {
-    #[inline(always)]
-    fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
-        let (a_hi, a_lo) = V::lookup32(bits.0, table);
-        let (b_hi, b_lo) = V::lookup32(bits.1, table);
-        (Self(a_hi, b_hi), Self(a_lo, b_lo))
-    }
-    #[inline(always)]
-    fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
-        let (a_inv, a_hi, a_lo) = V::lookup128(bits.0, table);
-        let (b_inv, b_hi, b_lo) = V::lookup128(bits.1, table);
-        (Self(a_inv, b_inv), Self(a_hi, b_hi), Self(a_lo, b_lo))
     }
 }
 
@@ -696,8 +691,7 @@ pub(crate) fn assert_isas_match_scalar<F: Kernel<OUT>, const OUT: usize>(xs: &[f
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 pub(crate) mod x86 {
     use super::{
-        Add, Div, Kernel, Lanes, Mul, Neg, Pair, Sub, Table32, Table128, TableLanes, map_scalar,
-        sealed,
+        Add, Div, Kernel, Lanes, Mul, Neg, Pair, Sub, Table32, Table128, map_scalar, sealed,
     };
     use core::arch::x86_64::*;
 
@@ -718,9 +712,6 @@ pub(crate) mod x86 {
     /// Four lanes. Needs AVX2 and FMA.
     #[derive(Clone, Copy)]
     pub(super) struct Ymm(pub(super) __m256d);
-
-    impl sealed::Sealed for Zmm {}
-    impl sealed::Sealed for Ymm {}
 
     macro_rules! operators {
         ($V:ident, $($op:ident $f:ident $intrinsic:ident),*) => {
@@ -901,7 +892,7 @@ pub(crate) mod x86 {
         }
     }
 
-    impl TableLanes for Zmm {
+    impl sealed::Sealed for Zmm {
         #[inline(always)]
         fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
             unsafe {
@@ -1098,7 +1089,7 @@ pub(crate) mod x86 {
         }
     }
 
-    impl TableLanes for Ymm {
+    impl sealed::Sealed for Ymm {
         #[inline(always)]
         fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
             unsafe {
@@ -1131,7 +1122,7 @@ pub(crate) mod x86 {
         unsafe { _mm_loadu_pd(table.pairs[(j & 31) as usize].as_ptr()) }
     }
 
-    trait Vector: TableLanes {
+    trait Vector: Lanes {
         const WIDTH: usize;
         /// Reads `n` numbers, `1 <= n <= WIDTH`. The other lanes repeat the first one.
         unsafe fn load(p: *const f64, n: usize) -> Self;
@@ -1539,15 +1530,12 @@ pub(crate) mod x86 {
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) mod wasm {
     use super::{
-        Add, Div, Kernel, Lanes, Mul, Neg, Sub, Table32, Table128, TableLanes, fma_f64, map_scalar,
-        sealed,
+        Add, Div, Kernel, Lanes, Mul, Neg, Sub, Table32, Table128, fma_f64, map_scalar, sealed,
     };
     use core::arch::wasm32::*;
 
     #[derive(Clone, Copy)]
     struct V64x2(v128);
-
-    impl sealed::Sealed for V64x2 {}
 
     impl Add for V64x2 {
         type Output = Self;
@@ -1773,7 +1761,7 @@ pub(crate) mod wasm {
         }
     }
 
-    impl TableLanes for V64x2 {
+    impl sealed::Sealed for V64x2 {
         #[inline(always)]
         fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
             let j0 = (i64x2_extract_lane::<0>(bits.0) as u64) & 31;
@@ -1850,14 +1838,12 @@ pub(crate) mod wasm {
 /// Two binary64 lanes on AArch64 NEON.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod neon {
-    use super::{Add, Div, Lanes, Mul, Neg, Sub, Table32, Table128, TableLanes, sealed};
+    use super::{Add, Div, Lanes, Mul, Neg, Sub, Table32, Table128, sealed};
     use core::arch::aarch64::*;
 
     /// Two binary64 lanes in one NEON 128-bit register.
     #[derive(Clone, Copy)]
     pub(super) struct V64x2(pub(super) float64x2_t);
-
-    impl sealed::Sealed for V64x2 {}
 
     impl Add for V64x2 {
         type Output = Self;
@@ -2049,7 +2035,7 @@ pub(crate) mod neon {
         }
     }
 
-    impl TableLanes for V64x2 {
+    impl sealed::Sealed for V64x2 {
         #[inline(always)]
         fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
             unsafe {

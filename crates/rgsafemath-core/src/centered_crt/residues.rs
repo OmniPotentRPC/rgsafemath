@@ -17,6 +17,7 @@ use super::{
     limbs8_shl1, limbs8_sub_in_place, mod_inv_u32, pow2_signed_mod,
 };
 use crate::cert::round_dyadic_limbs;
+use crate::environment::in_default;
 use crate::shared::{for_rows, threads};
 use alloc::{vec, vec::Vec};
 use core::ops::Range;
@@ -489,7 +490,7 @@ impl<'a> Moduli<'a> {
             }
             product = limbs8_mul_u64(&product, u64::from(p));
         }
-        Some(Self::new(moduli))
+        Some(in_default(|| Self::new(moduli)))
     }
 
     fn on(isa: Isa, moduli: &'a [u16]) -> Self {

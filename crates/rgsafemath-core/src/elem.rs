@@ -342,6 +342,23 @@ fn ln_argument<L: Lanes>(z: L, inv: L) -> L {
     (zh * inv - L::splat(1.0)) + (z - zh) * inv
 }
 
+/// `(t, t_lo, r, q)` with `ln(2^k x) = t + t_lo + ln(1 + r)` and `1 + r = q x`, for a normal
+/// `x > 0` and `k` as an integer in the bits of the lanes. The operations are those of
+/// [`ln_reduce`].
+#[inline(always)]
+fn ln_reduce_lanes<L: Lanes + TableLanes>(x: L, k: L) -> (L, L, L, L) {
+    let tmp = x.sub_bits(0x3fe6_0000_0000_0000);
+    let k = k.add_bits(tmp.sar_bits::<52>());
+    let exponent = tmp.and_mask(0xfff0_0000_0000_0000);
+    let z = x.sub_bits_lanes(exponent);
+    let (inv, l_hi, l_lo) = TableLanes::lookup128(tmp.shr_bits::<45>(), &LN_LANES);
+    let kf = k.i64_bits_to_f64();
+    let t_hi = kf * L::splat(LN2_42_HI) + l_hi;
+    let t_lo = kf * L::splat(LN2_42_LO) + l_lo;
+    let scale = L::splat(1.0).sub_bits_lanes(exponent);
+    (t_hi, t_lo, ln_argument(z, inv), inv * scale)
+}
+
 /// `ln(x)` for finite `x > 0`, as the unevaluated sum from [`ln_dd`]. The operations are the
 /// same, one lane at a time.
 #[inline(always)]
@@ -351,14 +368,24 @@ fn ln_dd_lanes<L: Lanes + TableLanes>(x: L) -> (L, L) {
     let sub = x.ult_bit(0x0010_0000_0000_0000);
     let ix = L::blend(sub, x, x * L::splat(TWO54));
     let k0 = L::blend(sub, L::splat_bits(0), L::splat_bits(SUB_BIAS));
-    let tmp = ix.sub_bits(0x3fe6_0000_0000_0000);
-    let k = k0.add_bits(tmp.sar_bits::<52>());
-    let z = ix.sub_bits_lanes(tmp.and_mask(0xfff0_0000_0000_0000));
-    let (inv, l_hi, l_lo) = L::lookup128(tmp.shr_bits::<45>(), &LN_LANES);
-    let kf = k.i64_bits_to_f64();
-    let t_hi = kf * L::splat(LN2_42_HI) + l_hi;
-    let t_lo = kf * L::splat(LN2_42_LO) + l_lo;
-    ln_tail(t_hi, t_lo, ln_argument(z, inv))
+    let (t_hi, t_lo, r, _) = ln_reduce_lanes(ix, k0);
+    ln_tail(t_hi, t_lo, r)
+}
+
+/// `ln(1 + t + t_lo)` as an unevaluated sum, for `t > -1 + 2^-40` and `|t_lo| <= 2^-44 |t|`. The
+/// absolute error is about `2^-75`, and next to 0 the relative error is as small.
+#[inline(always)]
+pub(crate) fn ln1p_dd_lanes<L: Lanes>(t: L, t_lo: L) -> (L, L) {
+    const TWO_M8: f64 = 1.0 / 256.0;
+    let (x, x_err) = two_sum(L::splat(1.0), t);
+    let (l, l_lo, r, q) = ln_reduce_lanes(x, L::splat_bits(0));
+    // The table has ln(1) = 0 next to 1, where `t` itself keeps the digits that `x` loses.
+    let near = t.abs_within(TWO_M8).shr_bits::<63>();
+    let r = L::blend(near, r, t);
+    let r_lo = L::blend(near, (x_err + t_lo) * q, t_lo);
+    let (hi, lo) = ln_tail(l, l_lo, r);
+    // r_lo / (1 + r)
+    (hi, lo + (r_lo - r_lo * (r - r * r)))
 }
 
 /// `(k, l, l_lo, r)` with `x = 2^k z`, `ln(z) = l + l_lo + ln(1 + r)` and `|r| <= 2^-7`, for
@@ -1495,6 +1522,35 @@ fn expm1_lanes<L: Lanes + TableLanes>(x: L) -> L {
     let close = expm1_assemble(table.0, table.1, m, m_lo).0;
     // Adjacent encodings differ by one in either direction for signed results.
     L::blend(right.sub_bits_lanes(left), hi, close)
+}
+
+/// `exp(-x - x_lo)` as an unevaluated sum for `0 <= x <= 700` and `|x_lo| <= 2^-36`, with a
+/// relative error of about `2^-66`. The low part reaches `2^-13` of the high one.
+///
+/// The reduction is that of [`exp_dd_unscaled`], with a rounded product with `LN2_32_LO`. The
+/// error of that product is below `2^-76`.
+#[inline(always)]
+pub(crate) fn exp_neg_lanes<L: Lanes + TableLanes>(x: L, x_lo: L) -> (L, L) {
+    let shift = L::splat(6_755_399_441_055_744.0);
+    let t = shift - x * L::splat(INV_LN2_32);
+    let kf = t - shift;
+    let r_hi = -x - kf * L::splat(LN2_32_HI);
+    let (r, r_err) = two_sum(r_hi, -(kf * L::splat(LN2_32_LO)));
+    // exp(r + d) = 1 + r + rest
+    let d = r_err - x_lo;
+    let q = L::splat_bits(EXPM1_POLY7[4])
+        .fma(r, L::splat_bits(EXPM1_POLY7[3]))
+        .fma(r, L::splat_bits(EXPM1_POLY7[2]))
+        .fma(r, L::splat_bits(EXPM1_POLY7[1]))
+        .fma(r, L::splat_bits(EXPM1_POLY7[0]))
+        .fma(r, L::splat(0.5));
+    let rest = (r * r).fma(q, d.fma(r, d));
+    let (th, tl) = TableLanes::lookup32(t, &EXP2);
+    let (p, p_err) = th.two_prod(r);
+    let (s, s_err) = fast_two_sum(th, p);
+    let lo = (s_err + p_err) + th.fma(rest, tl.fma(r, tl));
+    let scale = L::splat(1.0).scale_by_bits5(t);
+    (s * scale, lo * scale)
 }
 
 struct Expm1;

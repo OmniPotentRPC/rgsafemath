@@ -4,6 +4,20 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-30
+
+### Added
+- Reproducible summation adds windowed and exponent-bucketed paths (`repro.rs`) alongside exact tie-neighborhood summation checks.
+- Statistical distributions vectorize incomplete gamma and beta tail quadrature, lower-tail power series, and 8-step gamma recurrences, with recorded quadrature certification rules (`scripts/certify/`).
+- Public header suites verify standalone C and C++ compilation across language standards (`scripts/headers_alone_test.sh`), cross-compiler double-double digest parity (`scripts/header_bits_test.sh`), direct Multiple Precision Floating-Point Reliable (MPFR) subnormal `exp` and `expm1` boundary tests, and floating-point environment invariance across all rounding modes.
+- The C application binary interface (ABI) centralizes buffer validation with guard-page and header-export checks.
+
+### Fixed
+- Exact kernels, `Binary128` arithmetic, interval enclosures, and brain floating-point 16-bit (`bf16`) conversions enter the default IEEE-754 environment without altering caller rounding modes or exception flags.
+- `Binary128` arithmetic vectorizes 64-bit word slices, rounds single results from exact integers, and handles subnormal addends cleanly.
+- Incomplete beta evaluation avoids reciprocal overflow on subnormal inputs (`ln_beta`), and vectorized exponential and logarithm helpers preserve small intermediate products.
+- Header definitions add a dedicated tag for `Sum2`, compile-time accumulator size assertions for Message Passing Interface (MPI) helpers, matching Enzyme vector-rule signatures, and C++11, no-exceptions, and fast-math bit parity.
+
 ## [0.22.0] - 2026-12-30
 
 ### Added

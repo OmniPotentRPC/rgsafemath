@@ -67,6 +67,27 @@ impl U256 {
         Self { lo, hi }
     }
 
+    pub(super) fn wrapping_add(self, rhs: Self) -> Self {
+        self.overflowing_add(rhs).0
+    }
+
+    /// `self >> n`, with bit 0 set if a set bit is lost. `self` is below `2^255`.
+    #[inline(always)]
+    pub(super) fn shr_sticky(self, n: u32) -> Self {
+        let n = n.min(255);
+        let (hi, lo, lost) = if n >= 128 {
+            (0, self.hi, self.lo)
+        } else {
+            (self.hi, self.lo, 0)
+        };
+        let n = n & 127;
+        let lost = lost | ((lo << 1) << (127 - n));
+        Self {
+            hi: hi >> n,
+            lo: (lo >> n) | ((hi << 1) << (127 - n)) | u128::from(lost != 0),
+        }
+    }
+
     pub(super) fn shl(self, n: u32) -> Self {
         if n == 0 {
             return self;

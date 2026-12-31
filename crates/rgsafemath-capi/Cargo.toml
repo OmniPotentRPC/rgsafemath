@@ -12,6 +12,8 @@ documentation = "https://docs.rs/rgsafemath-capi"
 description = "Stable C11 ABI, C++20 headers, Fortran iso_c_binding target, and pkg-config/cargo-c packaging for rgsafemath."
 keywords.workspace = true
 categories.workspace = true
+# The test compares the library with the C headers, which are not a part of the package.
+exclude = ["tests/header.rs"]
 
 [lib]
 name = "rgsafemath"

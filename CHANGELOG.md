@@ -31,6 +31,8 @@ All notable changes to `rgsafemath` will be documented in this file.
   The eigenvalue of a mirror image was off by up to 1 percent.
   Most fits take less time than before, also those of mirror images.
   The last bits of the rotation change.
+- A strided DLPack tensor that is too large to copy raises `MemoryError`.
+  The failed allocation ended the process before.
 
 ### Changed
 - `sincospi_certified_slice` takes vector instructions from two numbers on.
@@ -45,6 +47,12 @@ All notable changes to `rgsafemath` will be documented in this file.
   The last bits of a product change on such a processor.
 - The dense matrix product packs operands above half of the second-level cache.
   The limit was nine eighths of it.
+- The DLPack reductions copy a strided tensor row by row and loop over slices.
+  The bits stay the same.
+  These times are for a thousand and a million elements, against v0.25.0.
+  A strided tensor takes about `0.2` to `0.7` times as long.
+  A contiguous `float32` tensor takes about `0.2` to `0.85` times as long.
+  The exact dot of contiguous 16-bit ones takes `0.7` to `0.9` times as long.
 
 ## [0.25.0] - 2026-12-30
 

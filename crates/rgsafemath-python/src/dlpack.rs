@@ -6,11 +6,12 @@
 //! The structures are those of the header `dlpack.h`, version 1.
 
 use std::borrow::Cow;
+use std::collections::TryReserveError;
 use std::ffi::{CStr, c_void};
 use std::marker::PhantomData;
 use std::{ptr, slice};
 
-use pyo3::exceptions::{PyAttributeError, PyTypeError};
+use pyo3::exceptions::{PyAttributeError, PyMemoryError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyCapsule};
 use rgsafemath_core::{ReproAcc, Sum2, bf16_to_f64, f16_to_f64};
@@ -22,7 +23,8 @@ use crate::arrays::run;
 ///
 /// ``tensor`` is an array or a tensor of any package with the method ``__dlpack__``, for example
 /// NumPy, PyTorch or JAX. It is in the memory of the CPU, with contiguous or strided layout. Its
-/// dtype is float64, float32, float16 or bfloat16. The sum has the bits of ``sum2``.
+/// dtype is float64, float32, float16 or bfloat16. A tensor with a strided layout is copied first.
+/// The sum has the bits of ``sum2``.
 ///
 /// >>> rgsafemath.dlpack_sum2(np.array([1e16, 1.0, -1e16]))
 /// 1.0
@@ -71,7 +73,7 @@ fn reduce(tensor: &Bound<'_, PyAny>, repro: bool) -> PyResult<f64> {
     let loan = Loan::of(tensor, "tensor")?;
     let view = loan.view("tensor")?;
     let work = view.count().saturating_mul(2);
-    Ok(run(tensor.py(), work, || reduce_view(&view, repro)))
+    run(tensor.py(), work, move || reduce_view(&view, repro)).map_err(no_memory)
 }
 
 fn reduce_pairs(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>, repro: bool) -> PyResult<f64> {
@@ -88,7 +90,11 @@ fn reduce_pairs(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>, repro: bool) -> PyRe
         return Err(value_error("x and y must have the same dtype"));
     }
     let work = vx.count().saturating_mul(4);
-    Ok(run(x.py(), work, || reduce_view_pair(&vx, &vy, repro)))
+    run(x.py(), work, move || reduce_view_pair(&vx, &vy, repro)).map_err(no_memory)
+}
+
+fn no_memory(_: TryReserveError) -> PyErr {
+    PyMemoryError::new_err("no memory for a copy of a strided tensor")
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -135,49 +141,32 @@ unsafe impl Send for Strided<'_> {}
 unsafe impl Sync for Strided<'_> {}
 
 impl Strided<'_> {
-    fn logical_offset(&self, mut linear: usize) -> isize {
-        let mut offset = 0isize;
-        for (&dim, &stride) in self.shape.iter().zip(&self.strides).rev() {
-            let idx = linear % dim;
-            linear /= dim;
-            offset += (idx as isize) * stride;
-        }
-        offset
-    }
-
-    fn gather_f64(&self) -> Vec<f64> {
-        let mut values = Vec::with_capacity(self.count);
-        for i in 0..self.count {
-            let off = self.logical_offset(i);
-            // SAFETY: `inspect` verified alignment and bounds of every logical element.
-            let v = unsafe { self.base.cast::<f64>().wrapping_offset(off).read() };
-            values.push(v);
-        }
-        values
-    }
-
-    fn gather_u16(&self) -> Vec<u16> {
-        let mut values = Vec::with_capacity(self.count);
-        for i in 0..self.count {
-            let off = self.logical_offset(i);
-            // SAFETY: `inspect` verified alignment and bounds of every logical element.
-            let v = unsafe { self.base.cast::<u16>().wrapping_offset(off).read() };
-            values.push(v);
-        }
-        values
-    }
-
-    fn load_as_f64(&self, index: usize) -> f64 {
-        let off = self.logical_offset(index);
-        // SAFETY: `inspect` verified alignment and bounds of every logical element.
-        unsafe {
-            match self.dtype {
-                DType::F64 => self.base.cast::<f64>().wrapping_offset(off).read(),
-                DType::F32 => f64::from(self.base.cast::<f32>().wrapping_offset(off).read()),
-                DType::F16 => f16_to_f64(self.base.cast::<u16>().wrapping_offset(off).read()),
-                DType::Bf16 => bf16_to_f64(self.base.cast::<u16>().wrapping_offset(off).read()),
+    /// Copies the elements in C order, one row of the last axis at a time.
+    fn gather<T: Copy>(&self) -> Result<Vec<T>, TryReserveError> {
+        let mut values = Vec::new();
+        values.try_reserve_exact(self.count)?;
+        let first = self.base.cast::<T>();
+        let last = self.shape.len() - 1;
+        let (length, stride) = (self.shape[last] as isize, self.strides[last]);
+        let mut index = vec![0; last];
+        let mut row = 0_isize;
+        while values.len() < self.count {
+            values.extend((0..length).map(|column| {
+                // SAFETY: `inspect` verified alignment and bounds of every logical element.
+                unsafe { first.wrapping_offset(row + column * stride).read() }
+            }));
+            for axis in (0..last).rev() {
+                index[axis] += 1;
+                // An axis of length one can have any stride.
+                row = row.wrapping_add(self.strides[axis]);
+                if index[axis] < self.shape[axis] {
+                    break;
+                }
+                row = row.wrapping_sub(self.strides[axis].wrapping_mul(self.shape[axis] as isize));
+                index[axis] = 0;
             }
         }
+        Ok(values)
     }
 }
 
@@ -206,90 +195,113 @@ impl<'a> View<'a> {
         }
     }
 
-    fn as_f64_slice(&self) -> Cow<'a, [f64]> {
-        match self {
+    fn as_f64_slice(&self) -> Result<Cow<'a, [f64]>, TryReserveError> {
+        Ok(match self {
             Self::Contiguous(Elements::F64(xs)) => Cow::Borrowed(xs),
-            Self::Strided(s) => Cow::Owned(s.gather_f64()),
+            Self::Strided(s) => Cow::Owned(s.gather()?),
             _ => unreachable!("dtype already matched"),
-        }
+        })
     }
 
-    fn as_u16_slice(&self) -> Cow<'a, [u16]> {
-        match self {
+    fn as_f32_slice(&self) -> Result<Cow<'a, [f32]>, TryReserveError> {
+        Ok(match self {
+            Self::Contiguous(Elements::F32(xs)) => Cow::Borrowed(xs),
+            Self::Strided(s) => Cow::Owned(s.gather()?),
+            _ => unreachable!("dtype already matched"),
+        })
+    }
+
+    fn as_u16_slice(&self) -> Result<Cow<'a, [u16]>, TryReserveError> {
+        Ok(match self {
             Self::Contiguous(Elements::F16(xs) | Elements::Bf16(xs)) => Cow::Borrowed(xs),
-            Self::Strided(s) => Cow::Owned(s.gather_u16()),
+            Self::Strided(s) => Cow::Owned(s.gather()?),
             _ => unreachable!("dtype already matched"),
-        }
-    }
-
-    fn load_as_f64(&self, index: usize) -> f64 {
-        match self {
-            Self::Contiguous(Elements::F64(xs)) => xs[index],
-            Self::Contiguous(Elements::F32(xs)) => f64::from(xs[index]),
-            Self::Contiguous(Elements::F16(xs)) => f16_to_f64(xs[index]),
-            Self::Contiguous(Elements::Bf16(xs)) => bf16_to_f64(xs[index]),
-            Self::Strided(s) => s.load_as_f64(index),
-        }
+        })
     }
 }
 
-fn reduce_view(view: &View<'_>, repro: bool) -> f64 {
+fn reduce_view(view: &View<'_>, repro: bool) -> Result<f64, TryReserveError> {
     if view.count() == 0 {
-        return 0.0;
+        return Ok(0.0);
     }
-    match (view.dtype(), repro) {
-        (DType::F64, false) => rgsafemath_core::sum2(&view.as_f64_slice()),
-        (DType::F64, true) => rgsafemath_core::repro_sum(&view.as_f64_slice()),
-        (DType::F16, false) => rgsafemath_core::sum_f16_certified(&view.as_u16_slice()),
-        (DType::F16, true) => rgsafemath_core::repro_sum_f16(&view.as_u16_slice()),
-        (DType::Bf16, false) => rgsafemath_core::sum_bf16_certified(&view.as_u16_slice()),
-        (DType::Bf16, true) => rgsafemath_core::repro_sum_bf16(&view.as_u16_slice()),
-        (DType::F32, false) => {
-            let mut sum = Sum2::new();
-            for i in 0..view.count() {
-                sum.add(view.load_as_f64(i));
-            }
-            sum.value()
-        }
+    Ok(match (view.dtype(), repro) {
+        (DType::F64, false) => rgsafemath_core::sum2(&view.as_f64_slice()?),
+        (DType::F64, true) => rgsafemath_core::repro_sum(&view.as_f64_slice()?),
+        (DType::F16, false) => rgsafemath_core::sum_f16_certified(&view.as_u16_slice()?),
+        (DType::F16, true) => rgsafemath_core::repro_sum_f16(&view.as_u16_slice()?),
+        (DType::Bf16, false) => rgsafemath_core::sum_bf16_certified(&view.as_u16_slice()?),
+        (DType::Bf16, true) => rgsafemath_core::repro_sum_bf16(&view.as_u16_slice()?),
+        (DType::F32, false) => sum2_f32(&view.as_f32_slice()?),
         (DType::F32, true) => {
             let mut sum = ReproAcc::new();
-            for i in 0..view.count() {
-                sum.add(view.load_as_f64(i));
+            for &x in view.as_f32_slice()?.iter() {
+                sum.add(f64::from(x));
             }
             sum.finalize()
         }
-    }
+    })
 }
 
-fn reduce_view_pair(x: &View<'_>, y: &View<'_>, repro: bool) -> f64 {
-    let n = x.count();
-    if n == 0 {
-        return 0.0;
+fn reduce_view_pair(x: &View<'_>, y: &View<'_>, repro: bool) -> Result<f64, TryReserveError> {
+    fn exact<T: Copy>(xs: &[T], ys: &[T], value: impl Fn(T) -> f64) -> f64 {
+        let mut sum = ReproAcc::new();
+        for (&x, &y) in xs.iter().zip(ys) {
+            sum.add_prod(value(x), value(y));
+        }
+        sum.finalize()
     }
-    match (x.dtype(), repro) {
-        (DType::F64, false) => rgsafemath_core::dot2(&x.as_f64_slice(), &y.as_f64_slice()),
-        (DType::F64, true) => rgsafemath_core::repro_dot(&x.as_f64_slice(), &y.as_f64_slice()),
+    if x.count() == 0 {
+        return Ok(0.0);
+    }
+    Ok(match (x.dtype(), repro) {
+        (DType::F64, false) => rgsafemath_core::dot2(&x.as_f64_slice()?, &y.as_f64_slice()?),
+        (DType::F64, true) => rgsafemath_core::repro_dot(&x.as_f64_slice()?, &y.as_f64_slice()?),
         (DType::F16, false) => {
-            rgsafemath_core::dot_f16_certified(&x.as_u16_slice(), &y.as_u16_slice())
+            rgsafemath_core::dot_f16_certified(&x.as_u16_slice()?, &y.as_u16_slice()?)
         }
         (DType::Bf16, false) => {
-            rgsafemath_core::dot_bf16_certified(&x.as_u16_slice(), &y.as_u16_slice())
+            rgsafemath_core::dot_bf16_certified(&x.as_u16_slice()?, &y.as_u16_slice()?)
         }
-        (DType::F32, false) => {
-            let mut sum = Sum2::new();
-            for i in 0..n {
-                sum.add_prod(x.load_as_f64(i), y.load_as_f64(i));
-            }
-            sum.value()
-        }
-        (DType::F32 | DType::F16 | DType::Bf16, true) => {
-            let mut sum = ReproAcc::new();
-            for i in 0..n {
-                sum.add_prod(x.load_as_f64(i), y.load_as_f64(i));
-            }
-            sum.finalize()
-        }
+        (DType::F32, false) => dot2_f32(&x.as_f32_slice()?, &y.as_f32_slice()?),
+        (DType::F32, true) => exact(&x.as_f32_slice()?, &y.as_f32_slice()?, f64::from),
+        (DType::F16, true) => exact(&x.as_u16_slice()?, &y.as_u16_slice()?, f16_to_f64),
+        (DType::Bf16, true) => exact(&x.as_u16_slice()?, &y.as_u16_slice()?, bf16_to_f64),
+    })
+}
+
+// As part of `reduce_view`, Rust 1.89 makes the address of each element wait for the comparison
+// that ends the loop, and that chain takes longer than the one of the sum.
+#[inline(never)]
+fn sum2_f32(xs: &[f32]) -> f64 {
+    let mut sum = Sum2::new();
+    for &x in xs {
+        sum.add(f64::from(x));
     }
+    sum.value()
+}
+
+fn dot2_f32(xs: &[f32], ys: &[f32]) -> f64 {
+    #[inline(always)]
+    fn sum(xs: &[f32], ys: &[f32]) -> f64 {
+        let mut sum = Sum2::new();
+        for (&x, &y) in xs.iter().zip(ys) {
+            sum.add_prod(f64::from(x), f64::from(y));
+        }
+        sum.value()
+    }
+    // Without the feature each product calls a function for its `fma` instruction, and the sum
+    // goes through the stack.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "fma")]
+    fn sum_fma(xs: &[f32], ys: &[f32]) -> f64 {
+        sum(xs, ys)
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("fma") {
+        // SAFETY: the CPU has the instructions.
+        return unsafe { sum_fma(xs, ys) };
+    }
+    sum(xs, ys)
 }
 
 #[repr(C)]

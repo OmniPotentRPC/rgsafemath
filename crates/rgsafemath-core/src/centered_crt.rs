@@ -562,11 +562,17 @@ fn compute_center_and_radius(
                 c[idx] = i256_add(c[idx], i256_from_i128(cr[idx]));
             }
             let denom = p_two - n_ops;
-            r = n_ops
-                .checked_mul(r)
+            let q = r / denom;
+            let rem = r % denom;
+            let frac_ceil = n_ops
+                .checked_mul(rem)
                 .ok_or(CenteredCrtError::RadiusExceedsBasis)?
-                .div_ceil(denom)
-                + 1;
+                .div_ceil(denom);
+            r = n_ops
+                .checked_mul(q)
+                .and_then(|v| v.checked_add(frac_ceil))
+                .and_then(|v| v.checked_add(1))
+                .ok_or(CenteredCrtError::RadiusExceedsBasis)?;
         }
     }
 

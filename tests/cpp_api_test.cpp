@@ -466,6 +466,18 @@ int main() {
 
     const std::vector<double> nrm = {3.0, 4.0};
     CHECK(std::fabs(rgsafemath::blue_norm2(nrm) - 5.0) < 1e-15);
+    CHECK(rgsafemath::blue_norm2_tuned(nrm) == rgsafemath::blue_norm2(nrm));
+    rgsafemath::ReduceTune tune;
+    tune.twosum_prefix = 2048;
+    tune.norm_tail = 0;
+    tune.proof = 2;
+    CHECK(rgsafemath::blue_norm2_tuned(nrm, tune) == rgsafemath::blue_norm2(nrm));
+    CHECK(rgsafemath::dot2_tuned(xs, ys) == rgsafemath::dot2(xs, ys));
+    CHECK(rgsafemath::dot2_tuned(xs, ys, tune) == rgsafemath::dot2(xs, ys));
+    CHECK(rgsafemath::dot2_tuned_floor(xs, ys) == rgsafemath::dot2_tuned(xs, ys));
+    for (std::uint32_t code = 0; code < 7; ++code) {
+        CHECK(rgsafemath::dot2_tuned_floor(xs, ys, tune, code) == rgsafemath::dot2(xs, ys));
+    }
     const std::vector<double> axis_x = {1.0, 0.0};
     const std::vector<double> axis_y = {0.0, 1.0};
     CHECK(std::fabs(rgsafemath::angle_rad(axis_x, axis_y) - std::acos(-1.0) * 0.5) < 1e-14);

@@ -549,12 +549,19 @@ def localize_static_archive(
             capture_output=True,
             text=True,
         ).stdout
+        # DW.ref.rust_eh_personality is a weak symbol. A shared library
+        # cannot use a hidden PC32 reference to it. The strong
+        # rust_eh_personality stays local so it does not collide.
+        shared_link = {"DW.ref.rust_eh_personality"}
         exported = sorted(
             {
                 line.split()[-1]
                 for line in listing.splitlines()
                 if line.strip()
-                and any(line.split()[-1].startswith(prefix) for prefix in prefixes)
+                and (
+                    any(line.split()[-1].startswith(prefix) for prefix in prefixes)
+                    or line.split()[-1] in shared_link
+                )
             }
         )
         if exported:

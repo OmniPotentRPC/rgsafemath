@@ -330,6 +330,10 @@ pub(crate) const NORM_SAFE_MAX: f64 = f64::from_bits(((480 + 1023) as u64) << 52
 /// The inner loop stays a straight product-and-magnitude pass.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 const NORM_PROOF_CHUNK: usize = 2048;
+/// Aligned entries that stay on Knuth's two-sum before that proved tail.
+/// A shorter prefix still returns to two-sum when a later chunk fails.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+pub(crate) const NORM_TWOSUM_PREFIX: usize = 256;
 
 /// Squares of a 1..7 element tail, computed in vector lanes.
 ///
@@ -450,23 +454,30 @@ fn dominant_limit(min_p: f64) -> f64 {
 
 /// Same 16-lane topology as [`blue_norm2_avx512_twosum`].
 ///
-/// The first 2048 aligned entries use Knuth's two-sum.
-/// The tail uses one product step when every tail entry is finite and at
-/// least `2^-420`, and every lane sum already dominates twice the largest
-/// tail square.
+/// The first `prefix` aligned entries use Knuth's two-sum.
+/// The default prefix is 256.
+/// The tail uses a proved product step when every tail entry is finite
+/// and every lane sum already dominates twice the largest tail square.
 /// That step matches the two-sum pair, so the certified bits stay.
-/// The product step shares its pass with the magnitude read.
-/// A chunk that already fails the proof stops that product step.
-/// The tail is then added once with Knuth's two-sum.
+/// The product step shares its pass with the magnitude maximum.
+/// An exact zero stays on that step, because its square and its residual are zero.
+/// A dominated nonzero value below `2^-420` stays on that step as well.
+/// A chunk that passes the proof keeps its product pair.
+/// A chunk that fails stops that product step.
+/// The rest of the tail is then added once with Knuth's two-sum.
 /// A non-finite accumulator or maximum returns `None`.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
-unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
+unsafe fn blue_norm2_avx512_dominating<const ON: bool, const TWO: bool>(
+    x: &[f64],
+    ahead: usize,
+    hint: u32,
+    twosum_prefix: usize,
+) -> Option<(f64, Sum2)> {
     use core::arch::x86_64::{
         __m512d, __m512i, _mm512_add_pd, _mm512_and_si512, _mm512_castpd_si512,
-        _mm512_cmpgt_epu64_mask, _mm512_cmplt_epu64_mask, _mm512_fmsub_pd, _mm512_loadu_pd,
-        _mm512_max_epu64, _mm512_min_epu64, _mm512_mul_pd, _mm512_set1_epi64, _mm512_storeu_pd,
-        _mm512_storeu_si512, _mm512_sub_pd,
+        _mm512_cmpgt_epu64_mask, _mm512_fmsub_pd, _mm512_loadu_pd, _mm512_max_epu64, _mm512_mul_pd,
+        _mm512_set1_epi64, _mm512_storeu_pd, _mm512_storeu_si512, _mm512_sub_pd,
     };
 
     #[inline(always)]
@@ -495,25 +506,10 @@ unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
         m
     }
 
-    #[inline(always)]
-    unsafe fn hmin_u64(v: __m512i) -> u64 {
-        let mut a = [0_u64; 8];
-        unsafe { _mm512_storeu_si512(a.as_mut_ptr().cast(), v) };
-        let mut m = a[0];
-        for &w in &a[1..] {
-            if w < m {
-                m = w;
-            }
-        }
-        m
-    }
-
     let n = x.len();
     debug_assert!(n >= 16);
     let ptr = x.as_ptr();
     let abs_mask = _mm512_set1_epi64(0x7fff_ffff_ffff_ffff_u64 as i64);
-    let min_init = _mm512_set1_epi64(-1);
-
     let a0 = unsafe { _mm512_loadu_pd(ptr) };
     let a1 = unsafe { _mm512_loadu_pd(ptr.add(8)) };
     let mut bits = _mm512_max_epu64(
@@ -528,9 +524,13 @@ unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
 
     let aligned = n - (n % 16);
     // The prefix stays on Knuth's two-sum. The tail is proved on its own.
-    let prefix = aligned.min(2048);
+    let prefix = crate::eft::aligned_prefix(aligned, twosum_prefix);
     let mut i = 16usize;
     while i + 16 <= prefix {
+        unsafe {
+            crate::eft::serial_prefetch::<ON>(ptr, i, ahead, n, hint);
+            crate::eft::serial_prefetch::<ON>(ptr, i + 8, ahead, n, hint);
+        }
         let a0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
         let a1 = unsafe { _mm512_loadu_pd(ptr.add(i + 8)) };
         bits = _mm512_max_epu64(bits, _mm512_and_si512(_mm512_castpd_si512(a0), abs_mask));
@@ -557,32 +557,71 @@ unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
         }
         // A tail magnitude above `limit` already fails the dominance proof.
         let limit = dominant_limit(min_p);
-        let (sp0, sc0, sp1, sc1, mx, mn, stopped) = unsafe {
+        let (sp0, sc0, sp1, sc1, mx, stopped) = unsafe {
             let mut mx0 = _mm512_set1_epi64(0);
             let mut mx1 = mx0;
-            let mut mn0 = min_init;
-            let mut mn1 = min_init;
             let mut sp0 = p0;
             let mut sc0 = c0;
             let mut sp1 = p1;
             let mut sc1 = c1;
             let mut j = i;
             let mut stopped = false;
-            let safe_min = _mm512_set1_epi64(NORM_SAFE_MIN.to_bits() as i64);
             let limit_bits = _mm512_set1_epi64(limit.to_bits() as i64);
+            let mut kept_j = i;
+            let mut kp0 = p0;
+            let mut kc0 = c0;
+            let mut kp1 = p1;
+            let mut kc1 = c1;
             while j + 16 <= aligned {
                 // One chunk, then the proof. The inner loop has no exit test,
                 // so a proved tail keeps the fused product step.
                 let end = aligned.min(j + NORM_PROOF_CHUNK);
+                // Two 16-element steps per turn load four vectors ahead of the
+                // lane sums. Each lane still adds its own squares in order.
+                // `TWO` is false for the one-step tail, which falls through
+                // to the 16-element loop below.
+                while TWO && j + 32 <= end {
+                    crate::eft::serial_prefetch::<ON>(ptr, j, ahead, n, hint);
+                    crate::eft::serial_prefetch::<ON>(ptr, j + 8, ahead, n, hint);
+                    crate::eft::serial_prefetch::<ON>(ptr, j + 16, ahead, n, hint);
+                    crate::eft::serial_prefetch::<ON>(ptr, j + 24, ahead, n, hint);
+                    let a0 = _mm512_loadu_pd(ptr.add(j));
+                    let a1 = _mm512_loadu_pd(ptr.add(j + 8));
+                    let a2 = _mm512_loadu_pd(ptr.add(j + 16));
+                    let a3 = _mm512_loadu_pd(ptr.add(j + 24));
+                    let b0 = _mm512_and_si512(_mm512_castpd_si512(a0), abs_mask);
+                    let b1 = _mm512_and_si512(_mm512_castpd_si512(a1), abs_mask);
+                    let b2 = _mm512_and_si512(_mm512_castpd_si512(a2), abs_mask);
+                    let b3 = _mm512_and_si512(_mm512_castpd_si512(a3), abs_mask);
+                    mx0 = _mm512_max_epu64(mx0, _mm512_max_epu64(b0, b2));
+                    mx1 = _mm512_max_epu64(mx1, _mm512_max_epu64(b1, b3));
+                    let h0 = _mm512_mul_pd(a0, a0);
+                    let h1 = _mm512_mul_pd(a1, a1);
+                    let h2 = _mm512_mul_pd(a2, a2);
+                    let h3 = _mm512_mul_pd(a3, a3);
+                    let t0 = _mm512_add_pd(sp0, h0);
+                    sc0 = _mm512_add_pd(sc0, _mm512_fmsub_pd(a0, a0, _mm512_sub_pd(t0, sp0)));
+                    sp0 = t0;
+                    let t1 = _mm512_add_pd(sp1, h1);
+                    sc1 = _mm512_add_pd(sc1, _mm512_fmsub_pd(a1, a1, _mm512_sub_pd(t1, sp1)));
+                    sp1 = t1;
+                    let u0 = _mm512_add_pd(sp0, h2);
+                    sc0 = _mm512_add_pd(sc0, _mm512_fmsub_pd(a2, a2, _mm512_sub_pd(u0, sp0)));
+                    sp0 = u0;
+                    let u1 = _mm512_add_pd(sp1, h3);
+                    sc1 = _mm512_add_pd(sc1, _mm512_fmsub_pd(a3, a3, _mm512_sub_pd(u1, sp1)));
+                    sp1 = u1;
+                    j += 32;
+                }
                 while j + 16 <= end {
+                    crate::eft::serial_prefetch::<ON>(ptr, j, ahead, n, hint);
+                    crate::eft::serial_prefetch::<ON>(ptr, j + 8, ahead, n, hint);
                     let a0 = _mm512_loadu_pd(ptr.add(j));
                     let a1 = _mm512_loadu_pd(ptr.add(j + 8));
                     let b0 = _mm512_and_si512(_mm512_castpd_si512(a0), abs_mask);
                     let b1 = _mm512_and_si512(_mm512_castpd_si512(a1), abs_mask);
                     mx0 = _mm512_max_epu64(mx0, b0);
                     mx1 = _mm512_max_epu64(mx1, b1);
-                    mn0 = _mm512_min_epu64(mn0, b0);
-                    mn1 = _mm512_min_epu64(mn1, b1);
                     let h0 = _mm512_mul_pd(a0, a0);
                     let t0 = _mm512_add_pd(sp0, h0);
                     sc0 = _mm512_add_pd(sc0, _mm512_fmsub_pd(a0, a0, _mm512_sub_pd(t0, sp0)));
@@ -593,35 +632,50 @@ unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
                     sp1 = t1;
                     j += 16;
                 }
-                let low =
-                    _mm512_cmplt_epu64_mask(mn0, safe_min) | _mm512_cmplt_epu64_mask(mn1, safe_min);
+                // A zero square is an exact zero residual, so it stays on this step.
+                // A tiny nonzero square stays when the prefix lane sum dominates it.
+                // There is no separate per-entry floor.
                 let high = _mm512_cmpgt_epu64_mask(mx0, limit_bits)
                     | _mm512_cmpgt_epu64_mask(mx1, limit_bits);
-                if low != 0 || high != 0 {
+                if high != 0 {
                     stopped = true;
                     break;
                 }
+                kept_j = j;
+                kp0 = sp0;
+                kc0 = sc0;
+                kp1 = sp1;
+                kc1 = sc1;
             }
             let mx = hmax_u64(_mm512_max_epu64(mx0, mx1));
-            let mn = hmin_u64(_mm512_min_epu64(mn0, mn1));
-            (sp0, sc0, sp1, sc1, mx, mn, stopped)
+            if stopped {
+                sp0 = kp0;
+                sc0 = kc0;
+                sp1 = kp1;
+                sc1 = kc1;
+                j = kept_j;
+            }
+            (sp0, sc0, sp1, sc1, mx, if stopped { Some(j) } else { None })
         };
         bits = _mm512_max_epu64(bits, _mm512_set1_epi64(mx as i64));
         let maxa = f64::from_bits(mx);
         let mut bound = maxa * maxa;
         bound += bound;
-        let proved = !stopped
-            && mn >= NORM_SAFE_MIN.to_bits()
-            && mx < 0x7ff0_0000_0000_0000
-            && bound.is_finite()
-            && min_p >= bound;
+        let proved =
+            stopped.is_none() && mx < 0x7ff0_0000_0000_0000 && bound.is_finite() && min_p >= bound;
         if proved {
             p0 = sp0;
             c0 = sc0;
             p1 = sp1;
             c1 = sc1;
             i = aligned;
-        } else if stopped {
+        } else if let Some(kept) = stopped {
+            // The kept chunks match the two-sum pair.
+            p0 = sp0;
+            c0 = sc0;
+            p1 = sp1;
+            c1 = sc1;
+            i = kept;
             while i + 16 <= aligned {
                 let a0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
                 let a1 = unsafe { _mm512_loadu_pd(ptr.add(i + 8)) };
@@ -698,8 +752,19 @@ unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
 unsafe fn blue_norm2_pass_avx512(x: &[f64]) -> (f64, Sum2) {
+    unsafe { blue_norm2_pass_avx512_tuned::<true>(x, NORM_TWOSUM_PREFIX) }
+}
+
+/// AVX-512 norm pass with a chosen two-sum prefix and tail.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn blue_norm2_pass_avx512_tuned<const TWO: bool>(
+    x: &[f64],
+    twosum_prefix: usize,
+) -> (f64, Sum2) {
     if x.len() >= 16
-        && let Some(got) = unsafe { blue_norm2_avx512_dominating(x) }
+        && let Some(got) =
+            unsafe { blue_norm2_avx512_dominating::<false, TWO>(x, 0, 0, twosum_prefix) }
     {
         return got;
     }
@@ -812,7 +877,11 @@ unsafe fn blue_norm2_avx512_twosum(x: &[f64]) -> (f64, Sum2) {
 /// A non-finite accumulator or maximum returns `None`.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn blue_norm2_avx2_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
+unsafe fn blue_norm2_avx2_dominating<const ON: bool>(
+    x: &[f64],
+    ahead: usize,
+    hint: u32,
+) -> Option<(f64, Sum2)> {
     use core::arch::x86_64::{
         __m256d, _CMP_GT_OQ, _mm256_add_pd, _mm256_andnot_pd, _mm256_cmp_pd, _mm256_fmsub_pd,
         _mm256_loadu_pd, _mm256_max_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_set1_pd,
@@ -878,6 +947,10 @@ unsafe fn blue_norm2_avx2_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
 
     let mut i = 16usize;
     while i + 16 <= n {
+        unsafe {
+            crate::eft::serial_prefetch::<ON>(ptr, i, ahead, n, hint);
+            crate::eft::serial_prefetch::<ON>(ptr, i + 8, ahead, n, hint);
+        }
         let a0 = unsafe { _mm256_loadu_pd(ptr.add(i)) };
         let a1 = unsafe { _mm256_loadu_pd(ptr.add(i + 4)) };
         let a2 = unsafe { _mm256_loadu_pd(ptr.add(i + 8)) };
@@ -951,7 +1024,7 @@ unsafe fn blue_norm2_avx2_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn blue_norm2_pass_avx2_fma(x: &[f64]) -> (f64, Sum2) {
     if x.len() >= 16
-        && let Some(got) = unsafe { blue_norm2_avx2_dominating(x) }
+        && let Some(got) = unsafe { blue_norm2_avx2_dominating::<false>(x, 0, 0) }
     {
         return got;
     }
@@ -1616,6 +1689,106 @@ pub fn blue_norm2(x: &[f64]) -> f64 {
         }
     }
     blue_norm2_scaled(x)
+}
+
+/// The calling thread's norm with a software prefetch `ahead` elements on,
+/// a chosen two-sum prefix, and a chosen AVX-512 tail.
+/// The AVX-512 and AVX2 passes prefetch, and the other passes stay as they are.
+/// The result keeps the bits of [`blue_norm2`].
+pub(crate) fn blue_norm2_tuned(
+    x: &[f64],
+    ahead: usize,
+    hint: u32,
+    twosum_prefix: usize,
+    two_step: bool,
+) -> f64 {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        let isa = isa_flags();
+        if x.len() >= 16 && isa.avx512f {
+            // Safety: the cached check confirmed AVX-512F.
+            let got = unsafe {
+                match (ahead != 0, two_step) {
+                    (true, true) => {
+                        blue_norm2_avx512_dominating::<true, true>(x, ahead, hint, twosum_prefix)
+                    }
+                    (true, false) => {
+                        blue_norm2_avx512_dominating::<true, false>(x, ahead, hint, twosum_prefix)
+                    }
+                    (false, true) => {
+                        blue_norm2_avx512_dominating::<false, true>(x, 0, hint, twosum_prefix)
+                    }
+                    (false, false) => {
+                        blue_norm2_avx512_dominating::<false, false>(x, 0, hint, twosum_prefix)
+                    }
+                }
+            };
+            if let Some((maxv, acc)) = got {
+                return norm_finish(x, maxv, acc);
+            }
+            // Safety: the cached check confirmed AVX-512F.
+            let (maxv, acc) = unsafe { blue_norm2_avx512_twosum(x) };
+            return norm_finish(x, maxv, acc);
+        } else if x.len() >= 16 && ahead != 0 && isa.avx2 && isa.fma {
+            // Safety: the cached check confirmed AVX2 + FMA.
+            if let Some((maxv, acc)) = unsafe { blue_norm2_avx2_dominating::<true>(x, ahead, hint) }
+            {
+                return norm_finish(x, maxv, acc);
+            }
+        }
+    }
+    let _ = (ahead, hint, twosum_prefix, two_step);
+    blue_norm2(x)
+}
+
+/// Compensated sum of squares and the largest magnitude of one block.
+///
+/// `knuth` selects the scalar 16-lane two-sum.
+/// Otherwise the block uses the pass that [`blue_norm2`] selects.
+pub(crate) fn norm_block(
+    x: &[f64],
+    knuth: bool,
+    twosum_prefix: usize,
+    two_step: bool,
+) -> (f64, Sum2) {
+    if knuth {
+        return blue_norm2_pass_scalar(x);
+    }
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        let isa = isa_flags();
+        if x.len() >= 8 && isa.avx512f {
+            // Safety: the cached check confirmed AVX-512F.
+            return unsafe {
+                if two_step {
+                    blue_norm2_pass_avx512_tuned::<true>(x, twosum_prefix)
+                } else {
+                    blue_norm2_pass_avx512_tuned::<false>(x, twosum_prefix)
+                }
+            };
+        }
+        if x.len() >= 8 && isa.avx2 && isa.fma {
+            // Safety: the cached check confirmed AVX2 + FMA.
+            return unsafe { blue_norm2_pass_avx2_fma(x) };
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if x.len() >= 8 {
+            // Safety: NEON is enabled for this target.
+            return unsafe { blue_norm2_pass_neon(x) };
+        }
+    }
+    let _ = (twosum_prefix, two_step);
+    blue_norm2_pass_scalar(x)
+}
+
+/// Finish a norm from its largest magnitude and its compensated sum.
+pub(crate) fn norm_finish(x: &[f64], maxv: f64, acc: Sum2) -> f64 {
+    match finish_fast(maxv, acc) {
+        Some(v) => v,
+        None => blue_norm2_scaled(x),
+    }
 }
 
 /// Square root of an in-band compensated sum. `None` sends that row through the scaled kernel.
@@ -5473,7 +5646,14 @@ mod tests {
                             "comp {n} {case}"
                         );
                         if finite && case <= 4 {
-                            let fast = unsafe { blue_norm2_avx512_dominating(x) };
+                            let fast = unsafe {
+                                blue_norm2_avx512_dominating::<false, true>(
+                                    x,
+                                    0,
+                                    0,
+                                    NORM_TWOSUM_PREFIX,
+                                )
+                            };
                             let (fast_max, fast_acc) = fast.expect("in-range vector");
                             assert_eq!(fast_max.to_bits(), scalar_max.to_bits(), "fast max {n}");
                             assert_eq!(fast_acc.raw_sum().to_bits(), scalar.raw_sum().to_bits());
@@ -5496,7 +5676,7 @@ mod tests {
                             "avx2 comp {n} {case}"
                         );
                         if finite && case <= 4 {
-                            let fast = unsafe { blue_norm2_avx2_dominating(x) };
+                            let fast = unsafe { blue_norm2_avx2_dominating::<false>(x, 0, 0) };
                             let (fast_max, fast_acc) = fast.expect("in-range avx2 vector");
                             assert_eq!(fast_max.to_bits(), scalar_max.to_bits(), "avx2 fast {n}");
                             assert_eq!(fast_acc.raw_sum().to_bits(), scalar.raw_sum().to_bits());

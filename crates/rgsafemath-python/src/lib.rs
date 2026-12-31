@@ -60,10 +60,11 @@ mod _rgsafemath {
     };
     #[pymodule_export]
     use super::reductions::{
-        acute_angle_rad, angle_rad, blue_norm2, blue_norm2_rows, comp_clenshaw, comp_horner,
-        dot_bf16, dot_f16, dot_k, dot2, dot2_dekker, exact_dot, exact_sum, exact_sum_sign, fab_sum,
-        fast_acc_sum, log_sum_exp_certified, one_minus_sum, repro_dot, repro_sum, repro_sum_bf16,
-        repro_sum_f16, sum_bf16, sum_f16, sum_k, sum2, welford_stats,
+        acute_angle_rad, angle_rad, blue_norm2, blue_norm2_rows, blue_norm2_tuned, comp_clenshaw,
+        comp_horner, dot_bf16, dot_f16, dot_k, dot2, dot2_dekker, dot2_tuned, dot2_tuned_floor,
+        exact_dot, exact_sum, exact_sum_sign, fab_sum, fast_acc_sum, log_sum_exp_certified,
+        one_minus_sum, repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16, sum_bf16, sum_f16,
+        sum_k, sum2, welford_stats,
     };
     #[pymodule_export]
     use super::scalars::{

@@ -1896,6 +1896,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_wide_prefetch_names_every_cache_line() {
+        let lines = |count: usize, ahead: usize| {
+            let mut out = Vec::new();
+            super::stencil::for_each_prefetch_line(count, ahead, |index| out.push(index));
+            out
+        };
+        assert_eq!(lines(55, 32), vec![32, 40, 48, 56, 64, 72, 80]);
+        assert_eq!(lines(8, 32), vec![32]);
+        assert!(lines(8, 0).is_empty());
+    }
+
     #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     fn parallel_bits_match_decode(g: GridLayout, input: &[f64], opts: StencilOptions) {
         let n = input.len();

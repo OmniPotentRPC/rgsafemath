@@ -255,6 +255,34 @@ program test_rgsafemath
   if (abs(blue_norm2([3.0e305_wp, 4.0e305_wp]) / 5.0e305_wp - 1.0_wp) > 1.0e-15_wp) then
     error stop "blue_norm2 failed"
   end if
+  if (transfer(blue_norm2_tuned([3.0e305_wp, 4.0e305_wp]), 0_int64) /= &
+      transfer(blue_norm2([3.0e305_wp, 4.0e305_wp]), 0_int64)) then
+    error stop "blue_norm2_tuned failed"
+  end if
+  if (transfer(blue_norm2_tuned([3.0_wp, 4.0_wp], 2048, 0), 0_int64) /= &
+      transfer(blue_norm2([3.0_wp, 4.0_wp]), 0_int64)) then
+    error stop "blue_norm2_tuned options failed"
+  end if
+  if (transfer(dot2_tuned([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp], 2048, 0), 0_int64) /= &
+      transfer(dot2([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp]), 0_int64)) then
+    error stop "dot2_tuned failed"
+  end if
+  if (transfer(dot2_tuned([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp], proof=2), 0_int64) /= &
+      transfer(dot2([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp]), 0_int64)) then
+    error stop "dot2_tuned proof failed"
+  end if
+  if (transfer(dot2_tuned_floor([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp]), 0_int64) /= &
+      transfer(dot2_tuned([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp]), 0_int64)) then
+    error stop "dot2_tuned_floor failed"
+  end if
+  if (transfer(dot2_tuned_floor([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp], product_floor=5), 0_int64) /= &
+      transfer(dot2([3.0_wp, 4.0_wp], [3.0_wp, 4.0_wp]), 0_int64)) then
+    error stop "dot2_tuned_floor bits failed"
+  end if
+  if (transfer(blue_norm2_tuned([3.0_wp, 4.0_wp], share=1, proof=1), 0_int64) /= &
+      transfer(blue_norm2([3.0_wp, 4.0_wp]), 0_int64)) then
+    error stop "blue_norm2_tuned schedule failed"
+  end if
 
   call safe_givens(3.0e305_wp, 4.0e305_wp, gc, gs, gr)
   if (abs(gc - 0.6_wp) > 1.0e-15_wp .or. abs(gs - 0.8_wp) > 1.0e-15_wp .or. &

@@ -390,6 +390,23 @@ def blue_norm2(x: ArrayLike) -> float:
 def blue_norm2_rows(x: ArrayLike, *, out: NDArray[np.float64] | None = None) -> NDArray[np.float64]:
     """Euclidean length of each row of ``x``, that is along its last axis."""
 
+def blue_norm2_tuned(
+    x: ArrayLike,
+    twosum_prefix: int = 256,
+    norm_tail: int = 1,
+    *,
+    share: int = 0,
+    proof: int = 0,
+    merge: int = 0,
+    workers: int = 0,
+    parallel_from: int = 16384,
+    block_elems: int = 0,
+    prefetch_bytes: int = 0,
+    prefetch: int = 0,
+    lane_split: int = 0,
+) -> float:
+    """Certified Euclidean length of ``x`` with a selectable schedule and tail."""
+
 def comp_clenshaw(coeffs: ArrayLike, x: float) -> tuple[float, float]:
     """Value at ``x`` of the Chebyshev series with the coefficients ``coeffs``, that of ``T_0``
     first.
@@ -403,6 +420,43 @@ def dot2(x: ArrayLike, y: ArrayLike) -> float:
 
 def dot2_dekker(x: ArrayLike, y: ArrayLike) -> float:
     """Compensated dot product of ``x`` and ``y`` without a fused multiply-add."""
+
+def dot2_tuned(
+    x: ArrayLike,
+    y: ArrayLike,
+    twosum_prefix: int = 256,
+    norm_tail: int = 1,
+    *,
+    share: int = 0,
+    proof: int = 0,
+    merge: int = 0,
+    workers: int = 0,
+    parallel_from: int = 16384,
+    block_elems: int = 0,
+    prefetch_bytes: int = 0,
+    prefetch: int = 0,
+    lane_split: int = 0,
+) -> float:
+    """Certified dot product of ``x`` and ``y`` with a selectable schedule and tail."""
+
+def dot2_tuned_floor(
+    x: ArrayLike,
+    y: ArrayLike,
+    twosum_prefix: int = 256,
+    norm_tail: int = 1,
+    *,
+    share: int = 0,
+    proof: int = 0,
+    merge: int = 0,
+    workers: int = 0,
+    parallel_from: int = 16384,
+    block_elems: int = 0,
+    prefetch_bytes: int = 0,
+    prefetch: int = 0,
+    lane_split: int = 0,
+    product_floor: int = 3,
+) -> float:
+    """Certified dot product of ``x`` and ``y`` with a selectable schedule and product floor."""
 
 def dot_bf16(a: ArrayLike, b: ArrayLike) -> float:
     """Compensated dot product of bfloat16 numbers, given by their bits or as bfloat16 arrays."""
@@ -761,6 +815,7 @@ __all__ = [
     "binary128_sum",
     "blue_norm2",
     "blue_norm2_rows",
+    "blue_norm2_tuned",
     "cbrt_certified",
     "centered_crt_gemm_i64",
     "chan_merge",
@@ -782,6 +837,8 @@ __all__ = [
     "dlpack_sum2",
     "dot2",
     "dot2_dekker",
+    "dot2_tuned",
+    "dot2_tuned_floor",
     "dot_bf16",
     "dot_f16",
     "dot_k",

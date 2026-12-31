@@ -5,6 +5,10 @@
 //! C order.
 
 use pyo3::prelude::*;
+use rgsafemath_core::{
+    ProductFloor, ReduceLaneSplit, ReduceMerge, ReduceNormTail, ReduceOptions, ReducePrefetch,
+    ReduceProof, ReduceShare,
+};
 
 use crate::arguments::{count, value_error};
 use crate::arrays::{Array, Numbers, Output, addresses, bfloat16s, halves, reals, run};
@@ -118,6 +122,114 @@ pub fn blue_norm2(x: &Bound<'_, PyAny>) -> PyResult<f64> {
     Ok(reduce(reals(x, "x")?, 1, rgsafemath_core::blue_norm2))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn tuned_options(
+    twosum_prefix: usize,
+    norm_tail: u32,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+    lane_split: u32,
+) -> ReduceOptions {
+    ReduceOptions {
+        share: match share {
+            1 => ReduceShare::Lanes,
+            2 => ReduceShare::Blocks,
+            _ => ReduceShare::Serial,
+        },
+        proof: match proof {
+            1 => ReduceProof::Knuth,
+            2 => ReduceProof::Dominating,
+            _ => ReduceProof::Proved,
+        },
+        lane_split: if lane_split == 1 {
+            ReduceLaneSplit::Requested
+        } else {
+            ReduceLaneSplit::Auto
+        },
+        merge: if merge == 1 {
+            ReduceMerge::Pairwise
+        } else {
+            ReduceMerge::Index
+        },
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch: match prefetch {
+            1 => ReducePrefetch::T1,
+            2 => ReducePrefetch::T2,
+            3 => ReducePrefetch::Nta,
+            _ => ReducePrefetch::T0,
+        },
+        twosum_prefix,
+        norm_tail: if norm_tail == 0 {
+            ReduceNormTail::OneStep
+        } else {
+            ReduceNormTail::TwoStep
+        },
+        product_floor: ProductFloor::DEFAULT,
+    }
+}
+
+/// Certified Euclidean length of ``x`` with a selectable schedule and tail.
+///
+/// >>> rgsafemath.blue_norm2_tuned([3.0, 4.0])
+/// 5.0
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    x,
+    twosum_prefix=256,
+    norm_tail=1,
+    *,
+    share=0,
+    proof=0,
+    merge=0,
+    workers=0,
+    parallel_from=16384,
+    block_elems=0,
+    prefetch_bytes=0,
+    prefetch=0,
+    lane_split=0
+))]
+pub fn blue_norm2_tuned(
+    x: &Bound<'_, PyAny>,
+    twosum_prefix: usize,
+    norm_tail: u32,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+    lane_split: u32,
+) -> PyResult<f64> {
+    let opts = tuned_options(
+        twosum_prefix,
+        norm_tail,
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+        lane_split,
+    );
+    Ok(reduce(reals(x, "x")?, 1, move |xs| {
+        rgsafemath_core::blue_norm2_with(xs, opts)
+    }))
+}
+
 /// Euclidean length of each row of ``x``, that is along its last axis.
 ///
 /// For ``x`` of the shape ``(..., d)`` the result is a float64 array of the shape ``(...,)``, with
@@ -199,6 +311,126 @@ pub fn comp_clenshaw(coeffs: &Bound<'_, PyAny>, x: f64) -> PyResult<(f64, f64)> 
 #[pyfunction]
 pub fn dot2(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
     reduce_reals(x, y, 2, rgsafemath_core::dot2)
+}
+
+/// Certified dot product of ``x`` and ``y`` with a selectable schedule and tail.
+///
+/// >>> rgsafemath.dot2_tuned([3.0, 4.0], [3.0, 4.0])
+/// 25.0
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    x,
+    y,
+    twosum_prefix=256,
+    norm_tail=1,
+    *,
+    share=0,
+    proof=0,
+    merge=0,
+    workers=0,
+    parallel_from=16384,
+    block_elems=0,
+    prefetch_bytes=0,
+    prefetch=0,
+    lane_split=0
+))]
+pub fn dot2_tuned(
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    twosum_prefix: usize,
+    norm_tail: u32,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+    lane_split: u32,
+) -> PyResult<f64> {
+    let opts = tuned_options(
+        twosum_prefix,
+        norm_tail,
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+        lane_split,
+    );
+    reduce_reals(x, y, 2, move |xs, ys| {
+        rgsafemath_core::dot2_with(xs, ys, opts)
+    })
+}
+
+/// Certified dot product of ``x`` and ``y`` with a selectable schedule and product floor.
+///
+/// >>> rgsafemath.dot2_tuned_floor([3.0, 4.0], [3.0, 4.0])
+/// 25.0
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    x,
+    y,
+    twosum_prefix=256,
+    norm_tail=1,
+    *,
+    share=0,
+    proof=0,
+    merge=0,
+    workers=0,
+    parallel_from=16384,
+    block_elems=0,
+    prefetch_bytes=0,
+    prefetch=0,
+    lane_split=0,
+    product_floor=3
+))]
+pub fn dot2_tuned_floor(
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    twosum_prefix: usize,
+    norm_tail: u32,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+    lane_split: u32,
+    product_floor: u32,
+) -> PyResult<f64> {
+    let mut opts = tuned_options(
+        twosum_prefix,
+        norm_tail,
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+        lane_split,
+    );
+    opts.product_floor = match product_floor {
+        0 => ProductFloor::Magnitude,
+        1 => ProductFloor::Mask,
+        2 => ProductFloor::Rescan,
+        4 => ProductFloor::Dropped,
+        5 => ProductFloor::Bits,
+        _ => ProductFloor::Repair,
+    };
+    reduce_reals(x, y, 2, move |xs, ys| {
+        rgsafemath_core::dot2_with(xs, ys, opts)
+    })
 }
 
 /// Compensated dot product of ``x`` and ``y`` without a fused multiply-add.

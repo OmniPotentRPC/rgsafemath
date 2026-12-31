@@ -104,7 +104,10 @@ cargo_cmd = [
 if not get_option('with_par')
   cargo_cmd += ['--no-default-features']
 endif
-if host_machine.system() == 'linux'
+# eOn links this archive beside libeon_rust_abi.a. Both carry a Rust
+# runtime, so the Linux static build keeps only the C ABI global.
+# localize_static=false leaves the Rust runtime symbols global.
+if host_machine.system() == 'linux' and get_option('localize_static')
   _objcopy = find_program('objcopy', 'llvm-objcopy', required: true)
   _nm = find_program('nm', 'llvm-nm', required: true)
   cargo_cmd += [
@@ -213,18 +216,13 @@ if hwy_dep.found()
 endif
 
 if get_option('build_tests')
-  if host_machine.system() == 'linux'
+  if host_machine.system() == 'linux' and get_option('localize_static')
     _archive_nm = find_program('nm', 'llvm-nm', required: true)
     test(
       'static_archive_symbols',
       py,
       args: [
-        '-c',
-        'import subprocess, sys; '
-        + 'out = subprocess.check_output([sys.argv[1], "-g", "--defined-only", sys.argv[2]], text=True); '
-        + 'names = [line.split()[-1] for line in out.splitlines() if len(line.split()) >= 2 and not line.endswith(":")]; '
-        + 'extra = sorted({name for name in names if not name.startswith("rgsafemath_")}); '
-        + 'sys.exit("global symbols outside rgsafemath_: " + ", ".join(extra[:8]) if extra else 0)',
+        files('scripts/check_archive_symbols.py'),
         _archive_nm.full_path(),
         rgsafemath_lib.full_path(),
       ],

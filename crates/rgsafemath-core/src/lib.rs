@@ -182,13 +182,15 @@ pub use lanes::batched::{
 pub use logdet_moment::{logdet_moment_bounds, logdet_moment_from_spectrum};
 pub use opt::{
     Boundary, DEFAULT_CHUNK_ELEMS, DEFAULT_PARALLEL_THRESHOLD, DEFAULT_STENCIL_CHUNK_CELLS,
-    GridLayout, GridNeighbors, GridOrder, MAX_STENCIL_STEPS, MemoryWalk, PrefetchDistance,
-    StencilBody, StencilMemory, StencilOptions, StencilTable, StencilThreads, VectorLayout,
-    WalkOptions, angle_rad_plain, dot_plain_masked, dot_plain_par, dot_plain_simd,
-    dot_plain_unguarded3, dot_plain_walk, hilbert2, hilbert2_cell, hilbert3, hilbert3_cell,
-    l1_stream_elems, l1d_bytes, morton2, morton2_cell, morton3, morton3_cell, norm2_plain,
-    norm2_plain_masked, norm2_plain_par, norm2_plain_unguarded3, norm2_plain_walk, peano2,
-    peano2_cell, peano3, peano3_cell, place_local,
+    DEFAULT_TWOSUM_PREFIX, GridLayout, GridNeighbors, GridOrder, LONG_TWOSUM_PREFIX,
+    MAX_STENCIL_STEPS, MemoryWalk, PrefetchDistance, ProductFloor, ReduceLaneSplit, ReduceMerge,
+    ReduceNormTail, ReduceOptions, ReducePrefetch, ReduceProof, ReduceShare, StencilBody,
+    StencilMemory, StencilOptions, StencilTable, StencilThreads, VectorLayout, WalkOptions,
+    angle_rad_plain, blue_norm2_with, dot_plain_masked, dot_plain_par, dot_plain_simd,
+    dot_plain_unguarded3, dot_plain_walk, dot2_with, hilbert2, hilbert2_cell, hilbert3,
+    hilbert3_cell, l1_stream_elems, l1d_bytes, morton2, morton2_cell, morton3, morton3_cell,
+    norm2_plain, norm2_plain_masked, norm2_plain_par, norm2_plain_unguarded3, norm2_plain_walk,
+    peano2, peano2_cell, peano3, peano3_cell, place_local,
 };
 pub use ordered::{OrderedError, OrderedF64, OrderedOp};
 pub use ozaki::{

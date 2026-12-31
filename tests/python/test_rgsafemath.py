@@ -365,6 +365,16 @@ def test_kahan_siam_arrays():
     norm = sm.blue_norm2([1e305, 1e305, 1e305, 1e305])
     assert abs((norm - 2e305) / 2e305) < 1e-12
     assert abs(sm.blue_norm2([3.0, 4.0]) - 5.0) < 1e-15
+    assert sm.blue_norm2_tuned([3.0, 4.0]) == sm.blue_norm2([3.0, 4.0])
+    assert sm.blue_norm2_tuned([3.0, 4.0], 2048, 0) == sm.blue_norm2([3.0, 4.0])
+    assert sm.dot2_tuned([3.0, 4.0], [3.0, 4.0], 2048, 0) == sm.dot2([3.0, 4.0], [3.0, 4.0])
+    assert sm.dot2_tuned([3.0, 4.0], [3.0, 4.0], proof=2) == sm.dot2([3.0, 4.0], [3.0, 4.0])
+    assert sm.dot2_tuned_floor([3.0, 4.0], [3.0, 4.0]) == sm.dot2_tuned([3.0, 4.0], [3.0, 4.0])
+    for code in range(7):
+        assert sm.dot2_tuned_floor([3.0, 4.0], [3.0, 4.0], product_floor=code) == sm.dot2(
+            [3.0, 4.0], [3.0, 4.0]
+        )
+    assert sm.blue_norm2_tuned([3.0, 4.0], share=1, proof=1) == sm.blue_norm2([3.0, 4.0])
 
     theta = 1e-10
     ang = sm.angle_rad([1.0, 0.0, 0.0], [1.0, theta, 0.0])

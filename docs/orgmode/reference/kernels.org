@@ -1255,3 +1255,51 @@ The results do not depend on the platform, on the vectors, or on the number of
 threads.
 See @@rst::doc:`../howto/binary128`@@ for its options and kernels, and for what
 it does with a NaN.
+
+* Certified reduction options
+
+=blue_norm2_with= and =dot2_with= take =ReduceOptions=.
+=share= 0 runs the serial kernel, which is the default.
+=share= 1 gives each worker lanes of the 16-lane topology and keeps those bits.
+=share= 2 gives each worker a contiguous block.
+Merging blocks can change the low bits.
+=proof= 1 uses Knuth's two-sum inside a block and on the serial dot.
+=proof= 2 runs the dominating dot on the calling thread.
+=merge= 1 merges blocks in a pairwise tree.
+=workers= 0 uses the pool.
+A tile list stays inside that worker count, in index order.
+=parallel_from= defaults to 16384.
+A shorter vector stays on the caller.
+=block_elems= 0 splits the vector evenly.
+A nonzero block length still uses only the requested workers.
+=lane_split= 0 keeps lane workers on SIMD groups.
+An 8-lane span stays one group when AVX-512F is present.
+Without AVX-512F that span is two AVX2 groups.
+=lane_split= 1 runs the requested count, up to 16.
+=prefetch= 0 to 3 is T0, T1, T2, and non-temporal.
+=prefetch_bytes= starts at zero.
+=twosum_prefix= is the aligned entries on Knuth's two-sum before a proved tail.
+The default is 256, and 2048 remains selectable.
+A later chunk that fails the proof returns to Knuth's two-sum.
+=ReduceNormTail::TwoStep= loads two 16-element AVX-512 norm steps in one turn.
+=ReduceNormTail::OneStep= loads one step.
+The two-step tail is the default.
+On AVX-512, =dot2= uses one product step on a proved tail.
+The sign test is one or of the product sign bits.
+A negative lane or a negative product uses the mixed-sign bound.
+A chunk that fails that proof returns to Knuth's two-sum.
+=ReduceProof::Knuth= still selects that two-sum tail.
+The default proof uses the proved tail and honors a non-default prefix.
+The dominating dot uses that proved tail and honors the prefix.
+Knuth's two-sum tail does not use the prefix.
+Fortran =blue_norm2_tuned= and =dot2_tuned= take these choices.
+Python =blue_norm2_tuned= and =dot2_tuned= take the same choices.
+C++ =ReduceTune= carries them into =blue_norm2_tuned= and =dot2_tuned=.
+An omitted argument keeps the default of =blue_norm2= or =dot2=.
+The default AVX-512 dominating dot uses the repaired product step.
+That step keeps the fused residual and the dropped part of the product.
+=dot2_tuned_floor= takes a product-floor code in each language binding.
+Code 0 is the magnitude minimum, 1 the mask, and 2 the rescan.
+Code 3 is the repaired step, 4 the dropped-product mask, and 5 the xored bits.
+Any other code, and an omitted code, selects the repaired step.
+Lane and block shares stay on Knuth's two-sum and do not read that code.

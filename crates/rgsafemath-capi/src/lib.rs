@@ -2370,6 +2370,390 @@ pub unsafe extern "C" fn rgsafemath_blue_norm2(x: *const f64, n: usize) -> f64 {
     value(|| Ok(rgsafemath_core::blue_norm2(unsafe { view(x, n) }?)))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reduce_options(
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+) -> rgsafemath_core::ReduceOptions {
+    use rgsafemath_core::{
+        ReduceLaneSplit, ReduceMerge, ReduceOptions, ReducePrefetch, ReduceProof, ReduceShare,
+    };
+    ReduceOptions {
+        share: match share {
+            1 => ReduceShare::Lanes,
+            2 => ReduceShare::Blocks,
+            _ => ReduceShare::Serial,
+        },
+        proof: match proof {
+            1 => ReduceProof::Knuth,
+            2 => ReduceProof::Dominating,
+            _ => ReduceProof::Proved,
+        },
+        lane_split: ReduceLaneSplit::Auto,
+        merge: if merge == 1 {
+            ReduceMerge::Pairwise
+        } else {
+            ReduceMerge::Index
+        },
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch: match prefetch {
+            1 => ReducePrefetch::T1,
+            2 => ReducePrefetch::T2,
+            3 => ReducePrefetch::Nta,
+            _ => ReducePrefetch::T0,
+        },
+        ..ReduceOptions::default()
+    }
+}
+
+/// Apply the lane split, the two-sum prefix, and the norm tail.
+fn tune_options(
+    opts: &mut rgsafemath_core::ReduceOptions,
+    lane_split: u32,
+    twosum_prefix: usize,
+    norm_tail: u32,
+) {
+    if lane_split == 1 {
+        opts.lane_split = rgsafemath_core::ReduceLaneSplit::Requested;
+    }
+    opts.twosum_prefix = twosum_prefix;
+    opts.norm_tail = if norm_tail == 0 {
+        rgsafemath_core::ReduceNormTail::OneStep
+    } else {
+        rgsafemath_core::ReduceNormTail::TwoStep
+    };
+}
+
+/// Certified norm under a chosen schedule.
+///
+/// `share` 0 is serial, 1 is lanes, and 2 is blocks.
+/// Lane workers stay on 8-lane groups for one or two workers, and on
+/// 4-lane groups after that. At most four lane workers run.
+/// `rgsafemath_blue_norm2_split` can run up to 16 lane workers.
+/// `proof` 1 is Knuth's two-sum inside a block.
+/// On the serial dot, `proof` 1 keeps the previous two-sum tail.
+/// `proof` 2 runs the dominating dot on the calling thread.
+/// That dot uses the proved tail.
+/// `merge` 1 is a pairwise block merge.
+/// `prefetch` 0 to 3 is T0, T1, T2, and non-temporal.
+/// A block prefetch warms each cache line of the L1 lead-in.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgsafemath_blue_norm2_with(
+    x: *const f64,
+    n: usize,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let Ok(slice) = (unsafe { view_f64(x, n) }) else {
+        return f64::NAN;
+    };
+    let opts = reduce_options(
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+    );
+    rgsafemath_core::blue_norm2_with(slice, opts)
+}
+
+/// Certified dot under a chosen schedule.
+///
+/// The codes are those of `rgsafemath_blue_norm2_with`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgsafemath_dot2_with(
+    x: *const f64,
+    y: *const f64,
+    n: usize,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let Ok(xs) = (unsafe { view_f64(x, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(ys) = (unsafe { view_f64(y, n) }) else {
+        return f64::NAN;
+    };
+    let opts = reduce_options(
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+    );
+    rgsafemath_core::dot2_with(xs, ys, opts)
+}
+
+/// Certified norm under a chosen schedule and lane split.
+///
+/// The codes are those of `rgsafemath_blue_norm2_with`.
+/// `lane_split` 0 keeps the SIMD groups.
+/// `lane_split` 1 runs the requested lane workers, up to 16.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgsafemath_blue_norm2_split(
+    x: *const f64,
+    n: usize,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+    lane_split: u32,
+) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let Ok(slice) = (unsafe { view_f64(x, n) }) else {
+        return f64::NAN;
+    };
+    let mut opts = reduce_options(
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+    );
+    if lane_split == 1 {
+        opts.lane_split = rgsafemath_core::ReduceLaneSplit::Requested;
+    }
+    rgsafemath_core::blue_norm2_with(slice, opts)
+}
+
+/// Certified dot under a chosen schedule and lane split.
+///
+/// The codes are those of `rgsafemath_blue_norm2_split`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgsafemath_dot2_split(
+    x: *const f64,
+    y: *const f64,
+    n: usize,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+    lane_split: u32,
+) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let Ok(xs) = (unsafe { view_f64(x, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(ys) = (unsafe { view_f64(y, n) }) else {
+        return f64::NAN;
+    };
+    let mut opts = reduce_options(
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+    );
+    if lane_split == 1 {
+        opts.lane_split = rgsafemath_core::ReduceLaneSplit::Requested;
+    }
+    rgsafemath_core::dot2_with(xs, ys, opts)
+}
+
+/// Certified norm under a chosen schedule, lane split, two-sum prefix, and tail.
+///
+/// The codes are those of `rgsafemath_blue_norm2_split`.
+/// `twosum_prefix` is the aligned entries on Knuth's two-sum before a proved tail.
+/// `norm_tail` 0 is one 16-element step per turn, and any other value is two.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgsafemath_blue_norm2_tuned(
+    x: *const f64,
+    n: usize,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+    lane_split: u32,
+    twosum_prefix: usize,
+    norm_tail: u32,
+) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let Ok(slice) = (unsafe { view_f64(x, n) }) else {
+        return f64::NAN;
+    };
+    let mut opts = reduce_options(
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+    );
+    tune_options(&mut opts, lane_split, twosum_prefix, norm_tail);
+    rgsafemath_core::blue_norm2_with(slice, opts)
+}
+
+/// Certified dot under the codes of `rgsafemath_blue_norm2_tuned`.
+/// The default proof uses the proved tail.
+/// A non-default `twosum_prefix` on that proof is honored.
+/// `proof` 1 keeps the previous two-sum tail on the serial dot.
+/// `proof` 2 runs the dominating dot on the calling thread.
+/// That dot uses the proved tail and honors `twosum_prefix`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgsafemath_dot2_tuned(
+    x: *const f64,
+    y: *const f64,
+    n: usize,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+    lane_split: u32,
+    twosum_prefix: usize,
+    norm_tail: u32,
+) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let Ok(xs) = (unsafe { view_f64(x, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(ys) = (unsafe { view_f64(y, n) }) else {
+        return f64::NAN;
+    };
+    let mut opts = reduce_options(
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+    );
+    tune_options(&mut opts, lane_split, twosum_prefix, norm_tail);
+    rgsafemath_core::dot2_with(xs, ys, opts)
+}
+
+/// Certified dot under the codes of `rgsafemath_dot2_tuned` and a product floor.
+/// `product_floor` 0 is the decremented-magnitude minimum.
+/// `1` compares the product and the two factors.
+/// `2` keeps a raw minimum and scans when that minimum is zero.
+/// `3` is the repaired product step.
+/// `4` records a lane whose sum did not keep the product.
+/// `5` xors the magnitude bits of the lane step and the product.
+/// Any other code selects the repaired step.
+/// `rgsafemath_dot2_tuned` is unchanged.
+/// Lane and block shares stay on Knuth's two-sum.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rgsafemath_dot2_tuned_floor(
+    x: *const f64,
+    y: *const f64,
+    n: usize,
+    share: u32,
+    proof: u32,
+    merge: u32,
+    workers: u32,
+    parallel_from: usize,
+    block_elems: usize,
+    prefetch_bytes: u32,
+    prefetch: u32,
+    lane_split: u32,
+    twosum_prefix: usize,
+    norm_tail: u32,
+    product_floor: u32,
+) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let Ok(xs) = (unsafe { view_f64(x, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(ys) = (unsafe { view_f64(y, n) }) else {
+        return f64::NAN;
+    };
+    let mut opts = reduce_options(
+        share,
+        proof,
+        merge,
+        workers,
+        parallel_from,
+        block_elems,
+        prefetch_bytes,
+        prefetch,
+    );
+    tune_options(&mut opts, lane_split, twosum_prefix, norm_tail);
+    opts.product_floor = match product_floor {
+        0 => rgsafemath_core::ProductFloor::Magnitude,
+        1 => rgsafemath_core::ProductFloor::Mask,
+        2 => rgsafemath_core::ProductFloor::Rescan,
+        4 => rgsafemath_core::ProductFloor::Dropped,
+        5 => rgsafemath_core::ProductFloor::Bits,
+        _ => rgsafemath_core::ProductFloor::Repair,
+    };
+    rgsafemath_core::dot2_with(xs, ys, opts)
+}
+
 /// One pass of the certified norm of `x`, the certified norm of `y`, and `dot2`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_fused_norm_dot(

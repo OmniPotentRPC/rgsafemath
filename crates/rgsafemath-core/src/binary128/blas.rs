@@ -418,6 +418,33 @@ fn repro_rows(
 
 /// Exact outputs for columns `from..to` of a column-major `B`.
 #[allow(clippy::too_many_arguments)]
+fn max_exp(values: &[Binary128]) -> i32 {
+    let mut max_e = 0i32;
+    for v in values {
+        let e = ((v.hi >> 48) & 0x7fff) as i32;
+        if e > max_e {
+            max_e = e;
+        }
+    }
+    max_e
+}
+
+/// True when some pair of entries can reach the binary128 overflow threshold.
+/// Two normals overflow only when their biased exponents sum to at least 49150.
+fn exponents_may_overflow(a: &[Binary128], b: &[Binary128]) -> bool {
+    max_exp(a).saturating_add(max_exp(b)) >= 49_150
+}
+
+fn column_maxes(columns: &[Binary128], n: usize, k: usize) -> alloc::vec::Vec<i32> {
+    let mut out = alloc::vec::Vec::with_capacity(n);
+    for j in 0..n {
+        let start = j.saturating_mul(k);
+        out.push(max_exp(&columns[start..start + k]));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn repro_exact_columns(
     a: &[Binary128],
     columns: &[Binary128],
@@ -429,14 +456,48 @@ fn repro_exact_columns(
     to: usize,
     opts: Binary128Opts,
 ) {
+    let may = exponents_may_overflow(a, columns);
+    let col_max = if may {
+        column_maxes(columns, n, k)
+    } else {
+        alloc::vec::Vec::new()
+    };
     let mut panel = from;
     while panel < to {
         let panel_end = (panel + 16).min(to);
         for i in 0..rows {
             let row = &a[i * k..(i + 1) * k];
+            let row_max = if may { max_exp(row) } else { 0 };
             let mut j = panel;
             while j + 4 <= panel_end {
                 prefetch_columns(columns, j + 4, n, k, opts);
+                if may {
+                    let mut overs = [None; 4];
+                    let mut any = false;
+                    for jj in 0..4 {
+                        if row_max.saturating_add(col_max[j + jj]) < 49_150 {
+                            continue;
+                        }
+                        let col = &columns[(j + jj) * k..(j + jj + 1) * k];
+                        if let Some(value) = super::reduce::nonnegative_overflow(row, col, opts) {
+                            overs[jj] = Some(value);
+                            any = true;
+                        }
+                    }
+                    if any {
+                        for jj in 0..4 {
+                            let value = if let Some(value) = overs[jj] {
+                                value
+                            } else {
+                                let col = &columns[(j + jj) * k..(j + jj + 1) * k];
+                                super::reduce::dot_one(row, col, 1, k, opts)
+                            };
+                            store(&mut c[i * n + j + jj], value, opts.streaming != 0);
+                        }
+                        j += 4;
+                        continue;
+                    }
+                }
                 let cols = [
                     &columns[j * k..(j + 1) * k],
                     &columns[(j + 1) * k..(j + 2) * k],
@@ -452,7 +513,12 @@ fn repro_exact_columns(
             while j < panel_end {
                 prefetch_columns(columns, j + 1, n, k, opts);
                 let column = &columns[j * k..(j + 1) * k];
-                let value = super::reduce::dot_one(row, column, 1, k, opts);
+                let value = if may && row_max.saturating_add(col_max[j]) >= 49_150 {
+                    super::reduce::nonnegative_overflow(row, column, opts)
+                        .unwrap_or_else(|| super::reduce::dot_one(row, column, 1, k, opts))
+                } else {
+                    super::reduce::dot_one(row, column, 1, k, opts)
+                };
                 store(&mut c[i * n + j], value, opts.streaming != 0);
                 j += 1;
             }
@@ -509,18 +575,29 @@ fn finite_columns(
         if a.len() < count_a || b.len() < count_b {
             return false;
         }
-        if a[..count_a]
-            .iter()
-            .chain(b[..count_b].iter())
-            .any(|v| !normal_finite(*v))
-        {
+        let Some((min_a, max_a)) = normal_exp_bounds(&a[..count_a]) else {
             return false;
-        }
+        };
+        let Some((min_b, max_b)) = normal_exp_bounds(&b[..count_b]) else {
+            return false;
+        };
         let mut columns = vec![Binary128::ZERO; n * k];
         for j in 0..n {
             for p in 0..k {
                 columns[j * k + p] = b[p * n + j];
             }
+        }
+        // The eight-column tile keeps one finite normal per lane.
+        // A wider exponent span drops that exponent. The serial chain
+        // matches libquadmath. That chain scans each output for overflow.
+        // A narrow span that can overflow stays on the per-output scan
+        // inside the tile rows.
+        let wide = max_a.saturating_sub(min_a) > 31 || max_b.saturating_sub(min_b) > 31;
+        if wide {
+            sched::for_rows(m, n, opts.threads, c, |lo, hi, out| {
+                serial_plain_rows(&a[lo * k..hi * k], &columns, out, hi - lo, n, k, opts);
+            });
+            return true;
         }
         sched::for_rows(m, n, opts.threads, c, |lo, hi, rows| {
             finite_rows(&a[lo * k..hi * k], &columns, rows, hi - lo, n, k, opts);
@@ -544,6 +621,10 @@ fn finite_rows(
     k: usize,
     opts: Binary128Opts,
 ) {
+    if exponents_may_overflow(a, columns) {
+        finite_rows_overflow(a, columns, c, rows, n, k, opts);
+        return;
+    }
     let mut j = 0;
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
@@ -609,6 +690,167 @@ fn finite_rows(
     }
 }
 
+/// Plain finite product when a pair of entries can overflow.
+/// A 4 by 8 tile with no overflowing output stays on IFMA.
+/// An output whose nonnegative product is at least `2^16384` is the overflow
+/// value, and that lane is left out of the tile so it cannot force the scalar chain.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+fn finite_rows_overflow(
+    a: &[Binary128],
+    columns: &[Binary128],
+    c: &mut [Binary128],
+    rows: usize,
+    n: usize,
+    k: usize,
+    opts: Binary128Opts,
+) {
+    let col_max = column_maxes(columns, n, k);
+    let mut j = 0;
+    while j + 8 <= n {
+        let mut i = 0;
+        while i < rows {
+            let nrows = (rows - i).min(4);
+            let mut over = [[None; 8]; 4];
+            let mut any = false;
+            for r in 0..nrows {
+                let row = &a[(i + r) * k..(i + r + 1) * k];
+                let row_max = max_exp(row);
+                for lane in 0..8 {
+                    if row_max.saturating_add(col_max[j + lane]) < 49_150 {
+                        continue;
+                    }
+                    let col = &columns[(j + lane) * k..(j + lane + 1) * k];
+                    if let Some(value) = super::reduce::nonnegative_overflow(row, col, opts) {
+                        over[r][lane] = Some(value);
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                let mut packed = vec![Binary128::ZERO; k * 8];
+                for lane in 0..8 {
+                    let col = &columns[(j + lane) * k..(j + lane + 1) * k];
+                    for p in 0..k {
+                        packed[p * 8 + lane] = col[p];
+                    }
+                }
+                let row0 = &a[i * k..(i + 1) * k];
+                let row1 = if nrows > 1 {
+                    &a[(i + 1) * k..(i + 2) * k]
+                } else {
+                    row0
+                };
+                let row2 = if nrows > 2 {
+                    &a[(i + 2) * k..(i + 3) * k]
+                } else {
+                    row0
+                };
+                let row3 = if nrows > 3 {
+                    &a[(i + 3) * k..(i + 4) * k]
+                } else {
+                    row0
+                };
+                if let Some(got) =
+                    super::dot_x86::tile_finite_plain([row0, row1, row2, row3], &packed, k, nrows)
+                {
+                    for r in 0..nrows {
+                        for lane in 0..8 {
+                            store(
+                                &mut c[(i + r) * n + j + lane],
+                                got[r][lane],
+                                opts.streaming != 0,
+                            );
+                        }
+                    }
+                } else {
+                    for r in 0..nrows {
+                        let row = &a[(i + r) * k..(i + r + 1) * k];
+                        for lane in 0..8 {
+                            let col = &columns[(j + lane) * k..(j + lane + 1) * k];
+                            store(
+                                &mut c[(i + r) * n + j + lane],
+                                fma_dot(row, col, opts),
+                                opts.streaming != 0,
+                            );
+                        }
+                    }
+                }
+            } else {
+                for r in 0..nrows {
+                    let row = &a[(i + r) * k..(i + r + 1) * k];
+                    let mut live = [0usize; 8];
+                    let mut nlive = 0usize;
+                    for lane in 0..8 {
+                        if let Some(value) = over[r][lane] {
+                            store(&mut c[(i + r) * n + j + lane], value, opts.streaming != 0);
+                        } else {
+                            live[nlive] = lane;
+                            nlive += 1;
+                        }
+                    }
+                    if nlive == 0 {
+                        continue;
+                    }
+                    let mut packed = vec![Binary128::ONE; k * 8];
+                    for slot in 0..nlive {
+                        let col = &columns[(j + live[slot]) * k..(j + live[slot] + 1) * k];
+                        for p in 0..k {
+                            packed[p * 8 + slot] = col[p];
+                        }
+                    }
+                    if let Some(got) =
+                        super::dot_x86::tile_finite_plain([row, row, row, row], &packed, k, 1)
+                    {
+                        for slot in 0..nlive {
+                            store(
+                                &mut c[(i + r) * n + j + live[slot]],
+                                got[0][slot],
+                                opts.streaming != 0,
+                            );
+                        }
+                    } else {
+                        for slot in 0..nlive {
+                            let col = &columns[(j + live[slot]) * k..(j + live[slot] + 1) * k];
+                            store(
+                                &mut c[(i + r) * n + j + live[slot]],
+                                fma_dot(row, col, opts),
+                                opts.streaming != 0,
+                            );
+                        }
+                    }
+                }
+            }
+            i += nrows;
+        }
+        j += 8;
+    }
+    while j < n {
+        for i in 0..rows {
+            let row = &a[i * k..(i + 1) * k];
+            let col = &columns[j * k..(j + 1) * k];
+            let value = if max_exp(row).saturating_add(col_max[j]) >= 49_150 {
+                super::reduce::nonnegative_overflow(row, col, opts)
+                    .unwrap_or_else(|| fma_dot(row, col, opts))
+            } else {
+                fma_dot(row, col, opts)
+            };
+            store(&mut c[i * n + j], value, opts.streaming != 0);
+        }
+        j += 1;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+fn fma_dot(row: &[Binary128], col: &[Binary128], opts: Binary128Opts) -> Binary128 {
+    let mut acc = Binary128::ZERO;
+    for p in 0..row.len() {
+        let a = row[p];
+        let b = col[p];
+        acc = super::arith::fma_normals(a, b, acc).unwrap_or_else(|| madd(a, b, acc, opts));
+    }
+    acc
+}
+
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 fn finite_column(
@@ -635,9 +877,48 @@ fn finite_column(
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
-fn normal_finite(v: Binary128) -> bool {
-    let exp = (v.hi >> 48) & 0x7fff;
-    exp != 0 && exp != 0x7fff
+fn normal_exp_bounds(values: &[Binary128]) -> Option<(u64, u64)> {
+    let mut min_e = u64::MAX;
+    let mut max_e = 0u64;
+    for v in values {
+        let exp = (v.hi >> 48) & 0x7fff;
+        if exp == 0 || exp == 0x7fff {
+            return None;
+        }
+        if exp < min_e {
+            min_e = exp;
+        }
+        if exp > max_e {
+            max_e = exp;
+        }
+    }
+    if values.is_empty() {
+        return Some((0, 0));
+    }
+    Some((min_e, max_e))
+}
+
+/// Plain outputs for a panel the eight-column tile does not round.
+/// A nonnegative overflow is the exponent scan.
+/// A negative product, or a wide span that stays finite, uses the chain.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+fn serial_plain_rows(
+    a: &[Binary128],
+    columns: &[Binary128],
+    c: &mut [Binary128],
+    rows: usize,
+    n: usize,
+    k: usize,
+    opts: Binary128Opts,
+) {
+    for i in 0..rows {
+        let row = &a[i * k..(i + 1) * k];
+        for j in 0..n {
+            let column = &columns[j * k..(j + 1) * k];
+            let value = reduce::plain_serial(row, column, opts);
+            store(&mut c[i * n + j], value, opts.streaming != 0);
+        }
+    }
 }
 
 /// Bring the head of column `next` of a packed `B` into cache when prefetch is on.
@@ -735,6 +1016,25 @@ fn unblocked(
     }
 }
 
+fn sample_may_overflow_strided(
+    row: &[Binary128],
+    col: &[Binary128],
+    stride: usize,
+    k: usize,
+) -> bool {
+    if k == 0 {
+        return false;
+    }
+    for i in [0, k / 3, (2 * k) / 3, k - 1] {
+        let ea = (row[i].hi >> 48) & 0x7fff;
+        let eb = (col[i * stride].hi >> 48) & 0x7fff;
+        if ea >= 24_575 || eb >= 24_575 || ea == 0x7fff || eb == 0x7fff {
+            return true;
+        }
+    }
+    false
+}
+
 fn plain_dot(
     row: &[Binary128],
     col: &[Binary128],
@@ -742,6 +1042,14 @@ fn plain_dot(
     k: usize,
     opts: Binary128Opts,
 ) -> Binary128 {
+    // A nonnegative overflow is fixed by one exponent scan.
+    // Narrow products fail the sample and keep the fused chain.
+    if opts.arith != super::Arith::Approximate as u32
+        && sample_may_overflow_strided(row, col, stride, k)
+        && let Some(value) = super::reduce::nonnegative_overflow_strided(row, col, stride, k, opts)
+    {
+        return value;
+    }
     #[cfg(target_arch = "x86_64")]
     if opts.arith == 0
         && bmi2_ready()
@@ -949,7 +1257,7 @@ fn kernel(
             for p in 0..kc {
                 if opts.prefetch != 0 && p + 4 < kc {
                     hint(unsafe { ap.as_ptr().add((i * kc) + p + 4) });
-                    hint(unsafe { bp.as_ptr().add(p + 4) });
+                    hint(unsafe { bp.as_ptr().add((j * kc) + p + 4) });
                 }
                 for ii in 0..mr {
                     let av = ap[(i + ii) * kc + p];
@@ -1039,7 +1347,7 @@ fn fence(opts: Binary128Opts) {
 }
 
 #[cfg(test)]
-mod panel_tests {
+mod wide_product_tests {
     use super::*;
 
     fn unit_entry(bits: u64) -> Binary128 {
@@ -1105,6 +1413,315 @@ mod panel_tests {
                 &columns[8 * k..],
                 k
             ));
+        }
+    }
+
+    #[test]
+    fn plain_full_span_panel_matches_the_serial_dot() {
+        let k = 32usize;
+        let n = 8usize;
+        let rows = 4usize;
+        let big = Binary128::from_bits(0, 0x7ffe << 48);
+        let two = Binary128::from_bits(0, 0x4000 << 48);
+        let mut a = alloc::vec![Binary128::ONE; rows * k];
+        for r in 0..rows {
+            a[r * k] = big;
+        }
+        let mut b = alloc::vec![Binary128::ONE; k * n];
+        for slot in b.iter_mut().take(n) {
+            *slot = two;
+        }
+        let mut opts = Binary128Opts::default();
+        let mut c = alloc::vec![Binary128::ZERO; rows * n];
+        gemm(&a, &b, &mut c, rows, n, k, opts).unwrap();
+        for value in &c {
+            assert_eq!(*value, Binary128::INFINITY);
+        }
+        opts.threads = 4;
+        let mut parallel = alloc::vec![Binary128::ZERO; rows * n];
+        gemm(&a, &b, &mut parallel, rows, n, k, opts).unwrap();
+        assert_eq!(parallel, c);
+        // A negative product is not a positive overflow.
+        b[0].hi |= 1u64 << 63;
+        opts.threads = 1;
+        opts.accumulate = Acc::Plain as u32;
+        gemm(&a, &b, &mut c, rows, n, k, opts).unwrap();
+        let row = &a[..k];
+        let mut col = alloc::vec::Vec::with_capacity(k);
+        for p in 0..k {
+            col.push(b[p * n]);
+        }
+        let expect = reduce::dot(row, &col, opts);
+        let mut chain = Binary128::ZERO;
+        for p in 0..k {
+            chain = row[p].fma(col[p], chain);
+        }
+        assert_eq!(expect, chain);
+        assert_ne!(expect, Binary128::INFINITY);
+        assert_eq!(c[0], expect);
+        assert_eq!(c[1], Binary128::INFINITY);
+        opts.accumulate = Acc::Reproducible as u32;
+        gemm(&a, &b, &mut c, rows, n, k, opts).unwrap();
+        let expect = reduce::dot_one(row, &col, 1, k, opts);
+        assert_eq!(c[0], expect);
+        assert_ne!(expect, Binary128::INFINITY);
+    }
+
+    #[test]
+    fn wide_span_plain_panel_matches_the_fused_chain() {
+        let k = 32usize;
+        let n = 8usize;
+        let rows = 2usize;
+        let mut a = alloc::vec::Vec::new();
+        for i in 0..rows * k {
+            let field = 0x2000 + ((i as u64) % 0x800);
+            a.push(Binary128::from_bits(
+                (i as u64) | 1,
+                (field << 48) | ((i as u64) & 0x0000_ffff_ffff_ffff),
+            ));
+        }
+        let mut b = alloc::vec![Binary128::ZERO; k * n];
+        for p in 0..k {
+            for j in 0..n {
+                let field = 0x2100 + (((p * n + j) as u64) % 0x400);
+                b[p * n + j] = Binary128::from_bits(
+                    (p as u64).wrapping_mul(16) | 1,
+                    (field << 48) | ((j as u64) & 0x0000_ffff_ffff_ffff),
+                );
+            }
+        }
+        let opts = Binary128Opts::default();
+        let mut c = alloc::vec![Binary128::ZERO; rows * n];
+        gemm(&a, &b, &mut c, rows, n, k, opts).unwrap();
+        for r in 0..rows {
+            let row = &a[r * k..(r + 1) * k];
+            for j in 0..n {
+                let mut chain = Binary128::ZERO;
+                for p in 0..k {
+                    chain = row[p].fma(b[p * n + j], chain);
+                }
+                assert_eq!(c[r * n + j], chain, "row {r} col {j}");
+            }
+        }
+    }
+
+    fn full_span(values: &mut [Binary128], salt: u64) {
+        for (i, v) in values.iter_mut().enumerate() {
+            let field = 1 + ((i as u64 * 17 + salt) % 0x7ffd);
+            let s = salt.wrapping_add((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            *v = Binary128::from_bits(s | 1, (field << 48) | (s & 0x0000_ffff_ffff_ffff));
+        }
+    }
+
+    /// The order-64 full-span plain product keeps its exponent.
+    /// The earlier eight-column tile stored `0001_6dd4_7af0_2627` in the high word.
+    #[test]
+    fn wide_plain_gemm_keeps_the_exponent() {
+        let k = 64usize;
+        let mut a = alloc::vec![Binary128::ZERO; k * k];
+        let mut b = alloc::vec![Binary128::ZERO; k * k];
+        full_span(&mut a, 7);
+        full_span(&mut b, 13);
+        let want = Binary128::from_bits(0xee77_4eb0_20c4_e91a, 0x4317_6dd4_7af0_2627);
+        for accumulate in [Acc::Plain as u32, Acc::Reproducible as u32] {
+            for threads in [1u32, 4] {
+                let opts = Binary128Opts {
+                    accumulate,
+                    threads,
+                    ..Binary128Opts::default()
+                };
+                let mut c = alloc::vec![Binary128::ZERO; k * k];
+                gemm(&a, &b, &mut c, k, k, k, opts).unwrap();
+                assert_eq!(c[0], want, "accumulate {accumulate} threads {threads}");
+                assert_ne!(c[0].hi >> 48, 0, "the exponent was dropped");
+            }
+        }
+    }
+
+    fn chain(row: &[Binary128], col: &[Binary128]) -> Binary128 {
+        let mut acc = Binary128::ZERO;
+        for i in 0..row.len() {
+            acc = row[i].fma(col[i], acc);
+        }
+        acc
+    }
+
+    fn fill_product(
+        rows: usize,
+        n: usize,
+        k: usize,
+        neg_col: Option<usize>,
+    ) -> (alloc::vec::Vec<Binary128>, alloc::vec::Vec<Binary128>) {
+        let big = Binary128::from_bits(0, 0x7ffe << 48);
+        let two = Binary128::from_bits(0, 0x4000 << 48);
+        let mut a = alloc::vec![Binary128::ONE; rows * k];
+        let mut b = alloc::vec![Binary128::ONE; k * n];
+        for r in 0..rows {
+            a[r * k + 3] = big;
+        }
+        for j in 0..n {
+            let mut value = two;
+            if neg_col == Some(j) {
+                value.hi |= 1 << 63;
+            }
+            b[3 * n + j] = value;
+        }
+        (a, b)
+    }
+
+    #[test]
+    fn overflow_gemm_matches_the_fused_chain() {
+        let rows = 8usize;
+        let n = 10usize;
+        let k = 6usize;
+        let (a, b) = fill_product(rows, n, k, None);
+        for accumulate in [Acc::Plain as u32, Acc::Reproducible as u32] {
+            for threads in [1u32, 4] {
+                let mut opts = Binary128Opts::correct();
+                opts.accumulate = accumulate;
+                opts.threads = threads;
+                opts.share = 1;
+                let mut c = alloc::vec![Binary128::ZERO; rows * n];
+                gemm(&a, &b, &mut c, rows, n, k, opts).unwrap();
+                let mut one = opts;
+                one.threads = 1;
+                for r in 0..rows {
+                    let row = &a[r * k..(r + 1) * k];
+                    for j in 0..n {
+                        let mut col = alloc::vec::Vec::with_capacity(k);
+                        for p in 0..k {
+                            col.push(b[p * n + j]);
+                        }
+                        let expect = if accumulate == Acc::Plain as u32 {
+                            chain(row, &col)
+                        } else {
+                            super::reduce::dot_one(row, &col, 1, k, one)
+                        };
+                        assert_eq!(c[r * n + j], expect, "r {r} c {j}");
+                        assert_eq!(expect, Binary128::INFINITY);
+                    }
+                }
+            }
+        }
+        let (a, b) = fill_product(rows, n, k, Some(0));
+        let mut opts = Binary128Opts::correct();
+        opts.threads = 4;
+        opts.share = 1;
+        let mut c = alloc::vec![Binary128::ZERO; rows * n];
+        gemm(&a, &b, &mut c, rows, n, k, opts).unwrap();
+        for r in 0..rows {
+            let row = &a[r * k..(r + 1) * k];
+            for j in 0..n {
+                let mut col = alloc::vec::Vec::with_capacity(k);
+                for p in 0..k {
+                    col.push(b[p * n + j]);
+                }
+                let expect = chain(row, &col);
+                assert_eq!(c[r * n + j], expect, "neg r {r} c {j}");
+            }
+        }
+        assert_eq!(c[0], Binary128::NEG_INFINITY);
+        assert_eq!(c[1], Binary128::INFINITY);
+    }
+
+    fn pow2(exp: i32, neg: bool) -> Binary128 {
+        let mut hi = ((exp + 16_383) as u64) << 48;
+        if neg {
+            hi |= 1u64 << 63;
+        }
+        Binary128::from_bits(0, hi)
+    }
+
+    fn gemm_matches_chain(
+        a: &[Binary128],
+        b: &[Binary128],
+        rows: usize,
+        n: usize,
+        k: usize,
+        threads: u32,
+    ) {
+        let opts = Binary128Opts {
+            threads,
+            ..Binary128Opts::default()
+        };
+        let mut c = alloc::vec![Binary128::ZERO; rows * n];
+        gemm(a, b, &mut c, rows, n, k, opts).unwrap();
+        for r in 0..rows {
+            let row = &a[r * k..(r + 1) * k];
+            for j in 0..n {
+                let mut chain = Binary128::ZERO;
+                for p in 0..k {
+                    chain = row[p].fma(b[p * n + j], chain);
+                }
+                assert_eq!(
+                    c[r * n + j],
+                    chain,
+                    "threads {threads} row {r} col {j} got {:x}:{:x} chain {:x}:{:x}",
+                    c[r * n + j].hi,
+                    c[r * n + j].lo,
+                    chain.hi,
+                    chain.lo
+                );
+            }
+        }
+    }
+
+    /// A narrow plain product cancels and then continues.
+    /// Even lanes cancel to zero and then add a fraction.
+    /// Odd lanes stay positive. Every entry is a finite normal, so the
+    /// eight-column tile owns the product. A second matrix ends on zero.
+    #[test]
+    fn cancelled_narrow_plain_gemm_keeps_the_exponent() {
+        let k = 4usize;
+        let n = 8usize;
+        let rows = 4usize;
+        let mut a = alloc::vec![Binary128::ZERO; rows * k];
+        for r in 0..rows {
+            let frac = (r as u64 + 1) << 20;
+            a[r * k] = pow2(4, false);
+            a[r * k + 1] = pow2(4, false);
+            a[r * k + 2] = Binary128::from_bits(frac, pow2(4, false).hi);
+            a[r * k + 3] = pow2(3, false);
+        }
+        let mut b = alloc::vec![Binary128::ONE; k * n];
+        for j in (0..n).step_by(2) {
+            b[n + j] = pow2(0, true);
+        }
+        for threads in [1u32, 4] {
+            gemm_matches_chain(&a, &b, rows, n, k, threads);
+        }
+        let a0 = alloc::vec![pow2(4, false); 2 * 2];
+        let mut b0 = alloc::vec![Binary128::ONE; 2 * 8];
+        for j in 0..8 {
+            b0[8 + j] = pow2(0, true);
+        }
+        for threads in [1u32, 4] {
+            gemm_matches_chain(&a0, &b0, 2, 8, 2, threads);
+        }
+    }
+
+    /// Cancellation near the bottom of the normal range leaves a subnormal,
+    /// and the next product is a normal ten binades higher.
+    #[test]
+    fn subnormal_residual_plain_gemm_keeps_the_exponent() {
+        let k = 3usize;
+        let n = 8usize;
+        let rows = 2usize;
+        let tiny = Binary128::from_bits(1, 3u64 << 48);
+        let cancel = pow2(-16_380, false);
+        let later = pow2(-16_370, false);
+        let mut a = alloc::vec![Binary128::ZERO; rows * k];
+        for r in 0..rows {
+            a[r * k] = tiny;
+            a[r * k + 1] = cancel;
+            a[r * k + 2] = later;
+        }
+        let mut b = alloc::vec![Binary128::ONE; k * n];
+        for j in (0..n).step_by(2) {
+            b[n + j] = pow2(0, true);
+        }
+        for threads in [1u32, 4] {
+            gemm_matches_chain(&a, &b, rows, n, k, threads);
         }
     }
 }

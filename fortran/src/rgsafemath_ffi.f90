@@ -141,6 +141,9 @@ module rgsafemath_ffi
   public :: rgsafemath_repro_sum
   public :: rgsafemath_repro_dot
   public :: rgsafemath_blue_norm2
+  public :: rgsafemath_blue_norm2_tuned
+  public :: rgsafemath_dot2_tuned
+  public :: rgsafemath_dot2_tuned_floor
   public :: rgsafemath_log1mexp
   public :: rgsafemath_log_sinh_positive
   public :: rgsafemath_fast_acc_sum
@@ -863,6 +866,43 @@ module rgsafemath_ffi
       import :: c_double, c_size_t
       real(c_double), intent(in) :: x(*)
       integer(c_size_t), value :: n
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_blue_norm2_tuned(x, n, share, proof, merge, workers, &
+        parallel_from, block_elems, prefetch_bytes, prefetch, lane_split, &
+        twosum_prefix, norm_tail) &
+        bind(C, name="rgsafemath_blue_norm2_tuned") result(r)
+      import :: c_double, c_int32_t, c_size_t
+      real(c_double), intent(in) :: x(*)
+      integer(c_size_t), value :: n, parallel_from, block_elems, twosum_prefix
+      integer(c_int32_t), value :: share, proof, merge, workers
+      integer(c_int32_t), value :: prefetch_bytes, prefetch, lane_split, norm_tail
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_dot2_tuned(x, y, n, share, proof, merge, workers, &
+        parallel_from, block_elems, prefetch_bytes, prefetch, lane_split, &
+        twosum_prefix, norm_tail) &
+        bind(C, name="rgsafemath_dot2_tuned") result(r)
+      import :: c_double, c_int32_t, c_size_t
+      real(c_double), intent(in) :: x(*), y(*)
+      integer(c_size_t), value :: n, parallel_from, block_elems, twosum_prefix
+      integer(c_int32_t), value :: share, proof, merge, workers
+      integer(c_int32_t), value :: prefetch_bytes, prefetch, lane_split, norm_tail
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_dot2_tuned_floor(x, y, n, share, proof, merge, workers, &
+        parallel_from, block_elems, prefetch_bytes, prefetch, lane_split, &
+        twosum_prefix, norm_tail, product_floor) &
+        bind(C, name="rgsafemath_dot2_tuned_floor") result(r)
+      import :: c_double, c_int32_t, c_size_t
+      real(c_double), intent(in) :: x(*), y(*)
+      integer(c_size_t), value :: n, parallel_from, block_elems, twosum_prefix
+      integer(c_int32_t), value :: share, proof, merge, workers
+      integer(c_int32_t), value :: prefetch_bytes, prefetch, lane_split, norm_tail
+      integer(c_int32_t), value :: product_floor
       real(c_double) :: r
     end function
 

@@ -165,6 +165,15 @@ fn plain_sum(xs: &[Binary128], opts: Binary128Opts) -> Binary128 {
 }
 
 fn plain_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128 {
+    // A nonnegative product at or above 2^16384 makes the plain sum overflow.
+    // Later nonnegative terms cannot bring it back. A special or a negative
+    // product still takes the running total.
+    if opts.arith != Arith::Approximate as u32
+        && sample_may_overflow(x, y)
+        && let Some(value) = nonnegative_overflow(x, y, opts)
+    {
+        return value;
+    }
     let parts = sched::run(x.len(), opts.threads, opts.share, |lo, hi| {
         if opts.arith == 0 {
             plain_chain(&x[lo..hi], &y[lo..hi])
@@ -184,6 +193,83 @@ fn plain_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128
         earliest_dot_nan(x, y).unwrap_or(s)
     } else {
         s
+    }
+}
+
+/// True when a few lanes are large enough that a product can overflow.
+/// Narrow fields sit near `0x3ff0` and skip the scan.
+fn sample_may_overflow(x: &[Binary128], y: &[Binary128]) -> bool {
+    let n = x.len().min(y.len());
+    if n == 0 {
+        return false;
+    }
+    for i in [0, n / 3, (2 * n) / 3, n - 1] {
+        let ea = (x[i].hi >> 48) & 0x7fff;
+        let eb = (y[i].hi >> 48) & 0x7fff;
+        if ea >= 24_575 || eb >= 24_575 || ea == 0x7fff || eb == 0x7fff {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+enum OverflowScan {
+    Reject,
+    Clean { overflow: bool },
+}
+
+fn scan_overflow_at(x: &[Binary128], y: &[Binary128], stride: usize, n: usize) -> OverflowScan {
+    let mut overflow = false;
+    for i in 0..n {
+        let b = y[i * stride];
+        let ea = (x[i].hi >> 48) & 0x7fff;
+        let eb = (b.hi >> 48) & 0x7fff;
+        if ea == 0x7fff || eb == 0x7fff {
+            return OverflowScan::Reject;
+        }
+        let negative = ((x[i].hi ^ b.hi) >> 63) == 1;
+        if negative && !is_zero_mag(x[i], ea) && !is_zero_mag(b, eb) {
+            return OverflowScan::Reject;
+        }
+        if ea >= 1 && eb >= 1 && ea + eb >= 49_150 {
+            overflow = true;
+        }
+    }
+    OverflowScan::Clean { overflow }
+}
+
+/// `Some` when every finite product is nonnegative and one of them overflows.
+pub(super) fn nonnegative_overflow(
+    x: &[Binary128],
+    y: &[Binary128],
+    opts: Binary128Opts,
+) -> Option<Binary128> {
+    nonnegative_overflow_strided(x, y, 1, x.len().min(y.len()), opts)
+}
+
+/// Strided form of [`nonnegative_overflow`]. `y` is read at `i * stride`.
+pub(super) fn nonnegative_overflow_strided(
+    x: &[Binary128],
+    y: &[Binary128],
+    stride: usize,
+    len: usize,
+    opts: Binary128Opts,
+) -> Option<Binary128> {
+    // A few integer comparisons. Waking a worker costs more than the walk,
+    // so the caller performs it even when several threads were requested.
+    let _ = opts.threads;
+    if len == 0 || x.len() < len {
+        return None;
+    }
+    let last = (len - 1).checked_mul(stride);
+    if last.is_none_or(|index| index >= y.len()) {
+        return None;
+    }
+    match scan_overflow_at(x, y, stride, len) {
+        OverflowScan::Reject => None,
+        OverflowScan::Clean { overflow: false } => None,
+        OverflowScan::Clean { overflow: true } => Some(positive_overflow(opts)),
     }
 }
 
@@ -249,6 +335,14 @@ fn add_one(a: Binary128, b: Binary128, opts: Binary128Opts) -> Binary128 {
 }
 
 fn plain_chain(x: &[Binary128], y: &[Binary128]) -> Binary128 {
+    // The same overflow scan as `plain_dot`. A slice that is only part of a
+    // larger sum still returns the overflow value when its own products cannot
+    // come back, and the caller adds that value in order.
+    if sample_may_overflow(x, y)
+        && let Some(value) = nonnegative_overflow(x, y, Binary128Opts::correct())
+    {
+        return value;
+    }
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if std::is_x86_feature_detected!("bmi2") {
         if let Some(value) = unsafe { super::arith::dot_unpacked(x, y) } {
@@ -694,15 +788,25 @@ fn repro_sum(xs: &[Binary128], opts: Binary128Opts) -> Binary128 {
 }
 
 fn repro_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128 {
+    // One overflowing nonnegative product fixes the sum.
+    // The exponent scan stays on the caller.
+    // A worker wake costs more than that scan.
+    if opts.arith != Arith::Approximate as u32
+        && sample_may_overflow(x, y)
+        && let Some(value) = nonnegative_overflow(x, y, opts)
+    {
+        return value;
+    }
     // One thread keeps the window and rounds it directly.
     // Several threads still merge full bins, in input order.
     if sched::thread_count(opts.threads, x.len()) <= 1 {
         return dot_one(x, y, 1, x.len(), opts);
     }
     // A span that fits the leading bins is summed exactly.
+    // Workers own contiguous blocks of that sum.
     // A wider span merges the full bins, in input order.
     if wide_sample(x, y)
-        && let Some(value) = cluster_dot(x, y, x.len(), opts)
+        && let Some(value) = cluster_dot_threads(x, y, opts)
     {
         return value;
     }
@@ -722,60 +826,12 @@ fn repro_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128
     }
 }
 
-fn exponent_field(v: Binary128) -> u64 {
-    (v.hi >> 48) & 0x7fff
-}
-
-fn magnitude_zero(v: Binary128) -> bool {
-    v.lo == 0 && (v.hi & 0x7fff_ffff_ffff_ffff) == 0
-}
-
 /// Nearest overflow is infinity. Toward zero stops at the largest finite value.
 fn positive_overflow(opts: Binary128Opts) -> Binary128 {
     if opts.arith == Arith::TowardZero as u32 {
         Binary128::from_bits(u64::MAX, 0x7ffe_ffff_ffff_ffff)
     } else {
         Binary128::INFINITY
-    }
-}
-
-/// `Some` when every product is nonnegative and finite and one product is at
-/// least `2^16384`. Later nonnegative terms cannot bring that sum back.
-/// A special, a negative finite product, or an approximate request returns
-/// `None` so the general sum still runs.
-fn try_positive_overflow(
-    x: &[Binary128],
-    y: &[Binary128],
-    stride: usize,
-    len: usize,
-    opts: Binary128Opts,
-) -> Option<Binary128> {
-    if len == 0 || opts.arith == Arith::Approximate as u32 {
-        return None;
-    }
-    let mut saw = false;
-    for i in 0..len {
-        let a = x[i];
-        let b = y[i * stride];
-        let ea = exponent_field(a);
-        let eb = exponent_field(b);
-        if ea == 0x7fff || eb == 0x7fff {
-            return None;
-        }
-        let negative = ((a.hi ^ b.hi) >> 63) == 1;
-        if negative && !magnitude_zero(a) && !magnitude_zero(b) {
-            return None;
-        }
-        // Two normals whose unbiased exponents sum to at least 16384.
-        // The product is then at least 2^16384.
-        if ea >= 1 && eb >= 1 && ea + eb >= 49_150 {
-            saw = true;
-        }
-    }
-    if saw {
-        Some(positive_overflow(opts))
-    } else {
-        None
     }
 }
 
@@ -1528,9 +1584,238 @@ fn wide_sample(x: &[Binary128], y: &[Binary128]) -> bool {
     saw && max_l.saturating_sub(min_l) > CLUSTER_DEFER
 }
 
+/// One pass over a block of products. Integer fields merge in any order.
+#[derive(Clone, Copy)]
+struct ClusterScan {
+    max_lsb: i32,
+    min_lsb: i32,
+    saw: bool,
+    saw_pos: bool,
+    saw_neg: bool,
+    saw_overflow: bool,
+    special: bool,
+    flags: u32,
+}
+
+impl ClusterScan {
+    const fn empty() -> Self {
+        Self {
+            max_lsb: i32::MIN,
+            min_lsb: i32::MAX,
+            saw: false,
+            saw_pos: false,
+            saw_neg: false,
+            saw_overflow: false,
+            special: false,
+            flags: 0,
+        }
+    }
+
+    fn observe(&mut self, a: Binary128, b: Binary128) {
+        match prod_kind(a, b) {
+            ProdKind::Special => self.special = true,
+            ProdKind::Zero(sign) => {
+                self.flags |= if sign == 0 { POS_ZERO } else { NEG_ZERO };
+            }
+            ProdKind::Finite { lsb } => {
+                self.saw = true;
+                if ((a.hi ^ b.hi) >> 63) == 1 {
+                    self.saw_neg = true;
+                } else {
+                    self.saw_pos = true;
+                }
+                let ea = (a.hi >> 48) & 0x7fff;
+                let eb = (b.hi >> 48) & 0x7fff;
+                // Two normals whose unbiased exponents sum to at least 16384.
+                // The product is then at least 2^16384.
+                if ea >= 1 && eb >= 1 && ea + eb >= 49_150 {
+                    self.saw_overflow = true;
+                }
+                self.max_lsb = self.max_lsb.max(lsb);
+                self.min_lsb = self.min_lsb.min(lsb);
+            }
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            max_lsb: self.max_lsb.max(other.max_lsb),
+            min_lsb: self.min_lsb.min(other.min_lsb),
+            saw: self.saw || other.saw,
+            saw_pos: self.saw_pos || other.saw_pos,
+            saw_neg: self.saw_neg || other.saw_neg,
+            saw_overflow: self.saw_overflow || other.saw_overflow,
+            special: self.special || other.special,
+            flags: self.flags | other.flags,
+        }
+    }
+}
+
+fn scan_slice(x: &[Binary128], y: &[Binary128]) -> ClusterScan {
+    let mut scan = ClusterScan::empty();
+    let n = x.len().min(y.len());
+    for i in 0..n {
+        scan.observe(x[i], y[i]);
+    }
+    scan
+}
+
+enum ClusterPlan {
+    Overflow(Binary128),
+    Acc { anchor: i32, same_sign: bool },
+}
+
+fn cluster_plan(scan: &ClusterScan, opts: Binary128Opts) -> Option<ClusterPlan> {
+    if scan.special {
+        return None;
+    }
+    // One product at or above 2^16384, and no negative finite product.
+    // Later nonnegative terms cannot bring that sum back.
+    // Approximate arithmetic keeps the general sum.
+    if scan.saw_overflow && !scan.saw_neg && opts.arith != Arith::Approximate as u32 {
+        return Some(ClusterPlan::Overflow(positive_overflow(opts)));
+    }
+    if !scan.saw || scan.max_lsb.saturating_sub(scan.min_lsb) <= CLUSTER_DEFER {
+        return None;
+    }
+    let anchor = scan.max_lsb - CLUSTER_MARGIN;
+    let same_sign = scan.saw_pos != scan.saw_neg;
+    // A mixed-sign product below the anchor can cancel or carry.
+    // The full bin array owns that sum.
+    if !same_sign && scan.min_lsb < anchor {
+        return None;
+    }
+    Some(ClusterPlan::Acc { anchor, same_sign })
+}
+
+/// Bits of one block. `dropped` counts same-sign products below the anchor.
+struct ClusterPart {
+    bins: [i64; CLUSTER_BINS],
+    dropped: u64,
+    flags: u32,
+}
+
+impl ClusterPart {
+    const fn empty() -> Self {
+        Self {
+            bins: [0; CLUSTER_BINS],
+            dropped: 0,
+            flags: 0,
+        }
+    }
+
+    fn merge(mut self, other: Self) -> Option<Self> {
+        for i in 0..CLUSTER_BINS {
+            self.bins[i] = self.bins[i].checked_add(other.bins[i])?;
+        }
+        Some(Self {
+            bins: self.bins,
+            dropped: self.dropped.checked_add(other.dropped)?,
+            flags: self.flags | other.flags,
+        })
+    }
+}
+
+/// A product of two 113-bit significands occupies at most 226 bits.
+const PRODUCT_BITS: i64 = 226;
+
+fn accum_slice(
+    x: &[Binary128],
+    y: &[Binary128],
+    anchor: i32,
+    same_sign: bool,
+) -> Option<ClusterPart> {
+    let mut part = ClusterPart::empty();
+    let n = x.len().min(y.len());
+    let anchor64 = i64::from(anchor);
+    for i in 0..n {
+        match prod_kind(x[i], y[i]) {
+            ProdKind::Special => return None,
+            ProdKind::Zero(_) => {}
+            ProdKind::Finite { lsb } => {
+                part.flags |= NONZERO;
+                if lsb < anchor {
+                    if !same_sign {
+                        return None;
+                    }
+                    part.dropped = part.dropped.saturating_add(1);
+                    // The whole product sits below the anchor. Skip the multiply.
+                    if i64::from(lsb) + PRODUCT_BITS <= anchor64 {
+                        continue;
+                    }
+                }
+                let ea = (x[i].hi >> 48) & 0x7fff;
+                let eb = (y[i].hi >> 48) & 0x7fff;
+                let fa = mag_factor(x[i], ea);
+                let fb = mag_factor(y[i], eb);
+                let prod = widening_mul(fa.sig, fb.sig);
+                let sign = fa.sign ^ fb.sign;
+                let ok = if lsb < anchor {
+                    cluster_add_high(&mut part.bins, anchor, sign, lsb, prod)
+                } else {
+                    cluster_add(&mut part.bins, anchor, sign, lsb, prod)
+                };
+                if !ok {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(part)
+}
+
+/// One-thread plain dot.
+/// A nonnegative overflow is the exponent scan, then the running total.
+/// The wide-span product is x86_64. Other targets keep the general kernel.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+pub(super) fn plain_serial(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128 {
+    if opts.arith != Arith::Approximate as u32
+        && let Some(value) = nonnegative_overflow(x, y, opts)
+    {
+        return value;
+    }
+    if opts.arith == 0 {
+        plain_chain(x, y)
+    } else {
+        let mut s = Binary128::ZERO;
+        for i in 0..x.len().min(y.len()) {
+            s = chain_fma(x[i], y[i], s, opts);
+        }
+        s
+    }
+}
+
+fn round_part(
+    mut part: ClusterPart,
+    scan_flags: u32,
+    anchor: i32,
+    opts: Binary128Opts,
+) -> Option<Binary128> {
+    let tail_k = if part.dropped == 0 {
+        None
+    } else {
+        Some(ceil_log2(part.dropped))
+    };
+    cluster_round(
+        &mut part.bins,
+        anchor,
+        scan_flags | part.flags,
+        opts,
+        tail_k,
+    )
+}
+
+/// `ceil(log2(n))` for `n >= 1`. A power of two keeps its own exponent.
+fn ceil_log2(n: u64) -> u32 {
+    let floor = 63 - n.leading_zeros();
+    if n & (n - 1) == 0 { floor } else { floor + 1 }
+}
+
 /// Exact sum of products whose least bits lie in the leading bins.
-/// A product below that margin still overlaps the round bit of a leading tie,
-/// so this returns `None` and the full bin array owns the sum.
+/// A same-sign product below that margin is dropped when the kept bits
+/// already decide the rounding.
+/// A mixed sign, a cancelled tail, or a tail that can carry into the round
+/// bit returns `None`, and the full bin array owns the sum.
 fn cluster_dot(
     x: &[Binary128],
     y: &[Binary128],
@@ -1540,78 +1825,149 @@ fn cluster_dot(
     if len == 0 {
         return Some(Binary128::ZERO);
     }
-    // A long dot overflows, or it does not, in one tight pass.
-    // A short matrix dot folds that test into the pass below, so a finite
-    // product does not walk its exponents twice.
-    if len >= 4096
-        && let Some(value) = try_positive_overflow(x, y, 1, len, opts)
-    {
-        return Some(value);
-    }
-    let mut max_lsb = i32::MIN;
-    let mut min_lsb = i32::MAX;
-    let mut saw = false;
-    let mut saw_negative = false;
-    let mut saw_overflow = false;
-    for i in 0..len {
-        match prod_kind(x[i], y[i]) {
-            ProdKind::Special => return None,
-            ProdKind::Zero(_) => {}
-            ProdKind::Finite { lsb } => {
-                saw = true;
-                let ea = (x[i].hi >> 48) & 0x7fff;
-                let eb = (y[i].hi >> 48) & 0x7fff;
-                if ((x[i].hi ^ y[i].hi) >> 63) == 1 {
-                    saw_negative = true;
-                }
-                // Two normals whose unbiased exponents sum to at least 16384.
-                // The product is then at least 2^16384.
-                if ea >= 1 && eb >= 1 && ea + eb >= 49_150 {
-                    saw_overflow = true;
-                }
-                max_lsb = max_lsb.max(lsb);
-                min_lsb = min_lsb.min(lsb);
-            }
+    let scan = scan_slice(&x[..len], &y[..len]);
+    match cluster_plan(&scan, opts)? {
+        ClusterPlan::Overflow(value) => Some(value),
+        ClusterPlan::Acc { anchor, same_sign } => {
+            let part = accum_slice(&x[..len], &y[..len], anchor, same_sign)?;
+            round_part(part, scan.flags, anchor, opts)
         }
     }
-    // One product at or above 2^16384, and no negative finite product.
-    // Later nonnegative terms cannot bring that sum back, so the multiply
-    // pass is not required. Approximate arithmetic keeps the general sum.
-    if saw_overflow && !saw_negative && opts.arith != Arith::Approximate as u32 {
-        return Some(positive_overflow(opts));
+}
+
+/// The same sum as [`cluster_dot`], split into contiguous blocks.
+/// Block sums are integers, so the merge does not depend on order.
+fn cluster_dot_threads(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Option<Binary128> {
+    let n = x.len().min(y.len());
+    if n == 0 {
+        return Some(Binary128::ZERO);
     }
-    if !saw || max_lsb.saturating_sub(min_lsb) <= CLUSTER_DEFER {
-        return None;
-    }
-    let anchor = max_lsb - CLUSTER_MARGIN;
-    let mut bins = [0i64; CLUSTER_BINS];
-    let mut flags = 0u32;
-    for i in 0..len {
-        match prod_kind(x[i], y[i]) {
-            ProdKind::Special => return None,
-            ProdKind::Zero(sign) => {
-                flags |= if sign == 0 { POS_ZERO } else { NEG_ZERO };
+    let scans = sched::run(n, opts.threads, opts.share, |lo, hi| {
+        scan_slice(&x[lo..hi], &y[lo..hi])
+    });
+    let scan = scans
+        .into_iter()
+        .fold(ClusterScan::empty(), ClusterScan::merge);
+    match cluster_plan(&scan, opts)? {
+        ClusterPlan::Overflow(value) => Some(value),
+        ClusterPlan::Acc { anchor, same_sign } => {
+            let parts = sched::run(n, opts.threads, opts.share, |lo, hi| {
+                accum_slice(&x[lo..hi], &y[lo..hi], anchor, same_sign)
+            });
+            let mut acc = ClusterPart::empty();
+            for part in parts {
+                acc = acc.merge(part?)?;
             }
-            ProdKind::Finite { lsb } => {
-                flags |= NONZERO;
-                // The significand sits up to 225 bits above `lsb`. Dropping
-                // every product below the anchor throws that mass away and a
-                // sticky bit cannot stand in for a cancelled tail.
-                if lsb < anchor {
-                    return None;
-                }
-                let ea = (x[i].hi >> 48) & 0x7fff;
-                let eb = (y[i].hi >> 48) & 0x7fff;
-                let fa = mag_factor(x[i], ea);
-                let fb = mag_factor(y[i], eb);
-                let prod = widening_mul(fa.sig, fb.sig);
-                if !cluster_add(&mut bins, anchor, fa.sign ^ fb.sign, lsb, prod) {
-                    return None;
-                }
-            }
+            round_part(acc, scan.flags, anchor, opts)
         }
     }
-    cluster_round(&mut bins, anchor, flags, opts)
+}
+
+/// Add the bits of `mag` that sit at or above `anchor`.
+/// Bits below `anchor` stay in the caller's tail bound.
+fn cluster_add_high(
+    bins: &mut [i64; CLUSTER_BINS],
+    anchor: i32,
+    sign: u32,
+    lsb: i32,
+    mag: U256,
+) -> bool {
+    if mag.is_zero() || lsb >= anchor {
+        return cluster_add(bins, anchor, sign, lsb, mag);
+    }
+    let drop = (i64::from(anchor) - i64::from(lsb)) as u32;
+    if drop >= 256 {
+        return true;
+    }
+    let high = mag.shr(drop);
+    if high.is_zero() {
+        return true;
+    }
+    cluster_add(bins, anchor, sign, anchor, high)
+}
+
+/// `true` when a same-sign tail strictly below `2^(anchor + tail_k)` cannot
+/// change the rounded magnitude already stored in `bins`.
+fn tail_kept(bins: &[i64; CLUSTER_BINS], anchor: i32, tail_k: u32) -> bool {
+    let mut highest = None;
+    for i in (0..CLUSTER_BINS).rev() {
+        if bins[i] != 0 {
+            highest = Some(i);
+            break;
+        }
+    }
+    let Some(h) = highest else {
+        return false;
+    };
+    let limb = bins[h];
+    if limb <= 0 || limb >= (1i64 << 32) {
+        return false;
+    }
+    let top = 31 - (limb as u32).leading_zeros();
+    let msb_exp = anchor + (h as i32) * 32 + top as i32;
+    if msb_exp > round::EMAX {
+        return true;
+    }
+    let ulp_exp = if msb_exp >= round::EMIN {
+        msb_exp - 112
+    } else {
+        round::SUB_LSB
+    };
+    let round_exp = ulp_exp - 1;
+    if round_exp < anchor {
+        return false;
+    }
+    // No kept bit under the round bit. The tail would be the sticky bit
+    // of a tie, or it would be the whole residue under an exact value.
+    if !bits_meet(bins, anchor, anchor, round_exp, true) {
+        return false;
+    }
+    let Some(c) = anchor.checked_add(i32::try_from(tail_k).unwrap_or(i32::MAX)) else {
+        return false;
+    };
+    if c > round_exp {
+        return false;
+    }
+    // A zero in `[c, round_exp)` stops a carry into the round bit.
+    bits_meet(bins, anchor, c, round_exp, false)
+}
+
+/// `want_one` selects a set bit. Otherwise this looks for a zero bit.
+/// The half-open range is `[lo, hi)` in absolute exponents.
+fn bits_meet(bins: &[i64; CLUSTER_BINS], anchor: i32, lo: i32, hi: i32, want_one: bool) -> bool {
+    if hi <= lo {
+        return false;
+    }
+    let mut exp = lo.max(anchor);
+    while exp < hi {
+        let rel = (exp - anchor) as u32;
+        let idx = (rel / 32) as usize;
+        if idx >= CLUSTER_BINS {
+            return !want_one;
+        }
+        let limb = bins[idx];
+        if limb < 0 {
+            return false;
+        }
+        let skip = rel % 32;
+        let width = (32 - skip).min((hi - exp) as u32);
+        let mask = if width >= 32 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        let field = (limb as u64) >> skip;
+        let hit = if want_one {
+            field & mask != 0
+        } else {
+            field & mask != mask
+        };
+        if hit {
+            return true;
+        }
+        exp += width as i32;
+    }
+    false
 }
 
 #[inline(always)]
@@ -1717,6 +2073,7 @@ fn cluster_round(
     anchor: i32,
     flags: u32,
     opts: Binary128Opts,
+    tail_k: Option<u32>,
 ) -> Option<Binary128> {
     if !cluster_norm(bins) {
         return None;
@@ -1729,6 +2086,13 @@ fn cluster_round(
         }
     }
     if bins[CLUSTER_BINS - 1] < 0 || bins[CLUSTER_BINS - 1] >= (1i64 << 32) {
+        return None;
+    }
+    // `tail_k` is set when same-sign products were left below the anchor.
+    // The kept magnitude already has to decide the rounding.
+    if let Some(k) = tail_k
+        && !tail_kept(bins, anchor, k)
+    {
         return None;
     }
     let mut highest = None;
@@ -2151,9 +2515,10 @@ mod window_tests {
         );
     }
 
-    /// Every product is positive and the dropped one is far below the round
-    /// bit, yet the kept bits under the round bit are all ones. Adding the
-    /// tail carries into the round bit, which a sticky bit cannot do.
+    /// Every product is positive. The low product's least bit is below the
+    /// anchor, and its set bit still sits in the leading bins.
+    /// Those bins keep the carry into the round bit.
+    /// A sticky flag in place of that bit would not.
     #[test]
     fn same_sign_tail_carries_into_the_round_bit() {
         let near = repro(Arith::Correct as u32);
@@ -2170,15 +2535,14 @@ mod window_tests {
             ones(-340),
             pow2(-420),
         ];
-        assert!(super::cluster_dot(&x, &y, x.len(), near).is_none());
-        assert_eq!(
-            dot_one(&x, &y, 1, x.len(), near),
-            Binary128::from_bits(1, 0x3fff_0000_0000_0000)
-        );
+        let rounded = Binary128::from_bits(1, 0x3fff_0000_0000_0000);
+        assert_eq!(super::cluster_dot(&x, &y, x.len(), near), Some(rounded));
+        assert_eq!(dot_one(&x, &y, 1, x.len(), near), rounded);
         // (2 - 2^-112) + (2^-112 - 2^-451) + 2^-420 truncates to 2.
         let x = [ones(0), ones(-113), ones(-226), ones(-339), pow2(-420)];
         assert_eq!(dot_one(&x, &y, 1, x.len(), zero), pow2(1));
         assert_eq!(dot_one(&x, &y, 1, x.len(), zero), slow(&x, &y, zero));
+        assert_eq!(super::cluster_dot(&x, &y, x.len(), zero), Some(pow2(1)));
         let mut threaded = near;
         threaded.threads = 4;
         let x = [
@@ -2253,5 +2617,257 @@ mod window_tests {
         assert_eq!(slow(&x, &y, near), neg_up, "negative oracle");
         assert_eq!(dot_one(&x, &y, 1, x.len(), near), neg_up);
         assert!(super::cluster_dot(&x, &y, x.len(), near).is_none());
+    }
+
+    #[test]
+    fn same_sign_wide_dot_drops_a_harmless_tail() {
+        let near = repro(Arith::Correct as u32);
+        let zero = repro(Arith::TowardZero as u32);
+        let pow2 = |exp: i32, neg: bool| {
+            let field = (exp + 16_383) as u64;
+            let mut hi = field << 48;
+            if neg {
+                hi |= 1u64 << 63;
+            }
+            Binary128::from_bits(0, hi)
+        };
+        // 2^200 + 2^80. The ulp of 2^200 is 2^88, so 2^80 is only a sticky bit.
+        // 2^-300 lies below the 400-bit margin and cannot carry into that ulp.
+        let x = [pow2(200, false), pow2(80, false), pow2(-300, false)];
+        let y = [Binary128::ONE; 3];
+        let expect = slow(&x, &y, near);
+        assert_eq!(super::cluster_dot(&x, &y, x.len(), near), Some(expect));
+        assert_eq!(dot_one(&x, &y, 1, x.len(), near), expect);
+        assert_eq!(dot_one(&x, &y, 1, x.len(), zero), slow(&x, &y, zero));
+        assert!(super::cluster_dot(&x, &y, x.len(), zero).is_some());
+        let neg_y = [pow2(0, true); 3];
+        let neg_expect = slow(&x, &neg_y, near);
+        assert_eq!(
+            super::cluster_dot(&x, &neg_y, x.len(), near),
+            Some(neg_expect)
+        );
+        let mut state = 21u64;
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for _ in 0..128 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let exp = (state % 4001) as i32 - 2000;
+            let field = ((exp + 16_383) as u64) << 48;
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            xs.push(Binary128::from_bits(
+                state | 1,
+                field | (state & 0xffff_ffff_ffff),
+            ));
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let exp = (state % 4001) as i32 - 2000;
+            let field = ((exp + 16_383) as u64) << 48;
+            ys.push(Binary128::from_bits(
+                state | 1,
+                field | (state & 0xffff_ffff_fffe),
+            ));
+        }
+        let expect = slow(&xs, &ys, near);
+        assert_eq!(super::cluster_dot(&xs, &ys, xs.len(), near), Some(expect));
+        assert_eq!(dot_one(&xs, &ys, 1, xs.len(), near), expect);
+        assert_eq!(dot_one(&xs, &ys, 1, xs.len(), zero), slow(&xs, &ys, zero));
+        let mut parallel = near;
+        parallel.threads = 4;
+        parallel.share = 1;
+        assert_eq!(super::repro_dot(&xs, &ys, parallel), expect);
+    }
+
+    #[test]
+    fn plain_full_span_dot_is_the_overflow_value() {
+        let big = Binary128::from_bits(0, 0x7ffe << 48);
+        let two = Binary128::from_bits(0, 0x4000 << 48);
+        let mut x = vec![Binary128::ONE; 32];
+        let mut y = vec![Binary128::ONE; 32];
+        x[20] = big;
+        y[20] = two;
+        let mut slow = Binary128::ZERO;
+        for i in 0..x.len() {
+            slow = x[i].fma(y[i], slow);
+        }
+        let plain = Binary128Opts {
+            threads: 4,
+            share: 1,
+            ..Binary128Opts::default()
+        };
+        assert_eq!(slow, Binary128::INFINITY);
+        assert_eq!(crate::binary128::dot(&x, &y, plain), slow);
+        // A later NaN replaces the overflow. The scan must not stop early.
+        y[30] = Binary128::NAN;
+        let mut slow = Binary128::ZERO;
+        for i in 0..x.len() {
+            slow = x[i].fma(y[i], slow);
+        }
+        assert!(slow.is_nan());
+        assert_eq!(crate::binary128::dot(&x, &y, plain), slow);
+        // Opposite overflow products are not a positive overflow.
+        y[30] = Binary128::ONE;
+        x[21] = big;
+        y[21] = Binary128::from_bits(0, (0x4000 << 48) | (1 << 63));
+        let mut slow = Binary128::ZERO;
+        for i in 0..x.len() {
+            slow = x[i].fma(y[i], slow);
+        }
+        assert_eq!(crate::binary128::dot(&x, &y, plain), slow);
+    }
+
+    #[test]
+    fn reproducible_nonnegative_overflow_matches_the_exact_sum() {
+        let big = Binary128::from_bits(0, 0x7ffe << 48);
+        let two = Binary128::from_bits(0, 0x4000 << 48);
+        let mut x = vec![Binary128::ONE; 4096];
+        let mut y = vec![Binary128::ONE; 4096];
+        x[4000] = big;
+        y[4000] = two;
+        let near = repro(Arith::Correct as u32);
+        assert_eq!(slow(&x, &y, near), Binary128::INFINITY);
+        assert_eq!(super::repro_dot(&x, &y, near), Binary128::INFINITY);
+        let mut parallel = near;
+        parallel.threads = 4;
+        parallel.share = 1;
+        assert_eq!(super::repro_dot(&x, &y, parallel), Binary128::INFINITY);
+        // Opposite overflow products are not a positive overflow.
+        x[20] = big;
+        y[20] = Binary128::from_bits(0, (0x4000 << 48) | (1 << 63));
+        let expect = slow(&x, &y, near);
+        assert_ne!(expect, Binary128::INFINITY);
+        assert_eq!(super::repro_dot(&x, &y, near), expect);
+        assert_eq!(super::repro_dot(&x, &y, parallel), expect);
+    }
+
+    #[test]
+    fn infinite_plain_tail_matches_the_fma_chain() {
+        let plain = Binary128Opts::default();
+        let naive = |x: &[Binary128], y: &[Binary128]| {
+            let mut s = Binary128::ZERO;
+            for i in 0..x.len() {
+                s = x[i].fma(y[i], s);
+            }
+            s
+        };
+        let mut x = vec![Binary128::ONE; 64];
+        let mut y = vec![Binary128::ONE; 64];
+        x[3] = Binary128::from_bits(0, 0x7ffe_0000_0000_0000);
+        y[3] = Binary128::from_bits(0, 0x4000_0000_0000_0000);
+        x[20] = Binary128::from_bits(1, 0x3000_0000_0000_0000);
+        y[40] = Binary128::from_bits(4, 0x2800_8000_0000_0000);
+        assert!(naive(&x, &y).is_infinite());
+        assert_eq!(crate::binary128::dot(&x, &y, plain), naive(&x, &y));
+        y[50] = Binary128::from_bits(0, 0xc000_0000_0000_0000);
+        x[50] = Binary128::INFINITY;
+        assert!(naive(&x, &y).is_nan());
+        assert_eq!(crate::binary128::dot(&x, &y, plain), naive(&x, &y));
+        y[50] = Binary128::NAN;
+        assert_eq!(crate::binary128::dot(&x, &y, plain), naive(&x, &y));
+        #[cfg(feature = "par")]
+        {
+            let mut parallel = plain;
+            parallel.threads = 4;
+            parallel.share = 1;
+            x[50] = Binary128::from_bits(3, 0x3fff_0000_0000_0000);
+            y[50] = Binary128::from_bits(9, 0x3fff_0000_0000_0001);
+            let mut expect = Binary128::ZERO;
+            let n = x.len();
+            let mut start = 0;
+            for i in 0..4 {
+                let len = n / 4 + usize::from(i < n % 4);
+                let mut part = Binary128::ZERO;
+                for j in start..start + len {
+                    part = x[j].fma(y[j], part);
+                }
+                expect = expect + part;
+                start += len;
+            }
+            assert_eq!(crate::binary128::dot(&x, &y, parallel), expect);
+        }
+    }
+
+    /// Narrow and mixed dots at length 16384.
+    /// Plain and reproducible accumulation differ in the low limb.
+    /// Requesting four threads does not change the reproducible value.
+    #[test]
+    fn recorded_narrow_and_mixed_bits() {
+        let n = 16384usize;
+        let mut xs = vec![Binary128::ZERO; n];
+        let mut ys = vec![Binary128::ZERO; n];
+        for i in 0..n {
+            let sx = 3u64.wrapping_add((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let sy = 9u64.wrapping_add((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let fx = 0x3ff0 + ((sx >> 17) & 31);
+            let fy = 0x3ff0 + ((sy >> 17) & 31);
+            xs[i] = Binary128::from_bits(
+                sx,
+                ((sx & 4) << 61) | (fx << 48) | (sx & 0x0000_ffff_ffff_ffff),
+            );
+            ys[i] = Binary128::from_bits(
+                sy,
+                ((sy & 4) << 61) | (fy << 48) | (sy & 0x0000_ffff_ffff_ffff),
+            );
+        }
+        let plain = crate::binary128::dot(&xs, &ys, Binary128Opts::default());
+        assert_eq!(
+            (plain.hi, plain.lo),
+            (0x4020_63a3_1587_b9cf, 0xe3a7_671f_3b3d_d1b3)
+        );
+        let mut repro = repro(Arith::Correct as u32);
+        let narrow = crate::binary128::dot(&xs, &ys, repro);
+        assert_eq!(
+            (narrow.hi, narrow.lo),
+            (0x4020_63a3_1587_b9cf, 0xe3a7_671f_3b3d_d1d8)
+        );
+        repro.threads = 4;
+        repro.share = 1;
+        assert_eq!(crate::binary128::dot(&xs, &ys, repro), narrow);
+        let mut state = 21u64;
+        for value in xs.iter_mut().chain(ys.iter_mut()) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let exp = 0x3ff0 + ((state >> 17) % 32);
+            let sign = (state >> 9) & 1;
+            *value = Binary128::from_bits(
+                state,
+                (sign << 63) | (exp << 48) | (state & 0x0000_ffff_ffff_ffff),
+            );
+        }
+        let plain = crate::binary128::dot(&xs, &ys, Binary128Opts::default());
+        assert_eq!(
+            (plain.hi, plain.lo),
+            (0x4025_f4c1_ae44_c5b6, 0x3134_9727_23b4_c50d)
+        );
+        repro.threads = 1;
+        let mixed = crate::binary128::dot(&xs, &ys, repro);
+        assert_eq!(
+            (mixed.hi, mixed.lo),
+            (0x4025_f4c1_ae44_c5b6, 0x3134_9727_23b4_c51d)
+        );
+        repro.threads = 4;
+        assert_eq!(crate::binary128::dot(&xs, &ys, repro), mixed);
+    }
+
+    /// All-positive wide plain dot at length 16384, one thread.
+    /// The products stay finite and the bits are the fused chain.
+    #[test]
+    fn wide_positive_plain_dot_keeps_the_recorded_bits() {
+        let n = 16384usize;
+        let mut x = vec![Binary128::ZERO; n];
+        let mut y = vec![Binary128::ZERO; n];
+        for i in 0..n {
+            let ex = 0x3f00u64 + ((i as u64) * 13) % 0x200;
+            let ey = 0x3f80u64 + ((i as u64) * 19) % 0x200;
+            x[i] = Binary128::from_bits(1 + (i as u64) * 17, (ex << 48) | (0xabc + i as u64));
+            y[i] = Binary128::from_bits(3 + (i as u64) * 29, (ey << 48) | (0xdef + (i as u64) * 3));
+        }
+        let mut chain = Binary128::ZERO;
+        for i in 0..n {
+            chain = x[i].fma(y[i], chain);
+        }
+        let plain = crate::binary128::dot(&x, &y, Binary128Opts::default());
+        assert_eq!(
+            (plain.hi, plain.lo),
+            (0x4267_0000_0002_9c07, 0x0004_4b29_2167_dfff)
+        );
+        assert_eq!(plain, chain);
     }
 }

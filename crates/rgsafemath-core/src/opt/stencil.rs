@@ -269,7 +269,7 @@ impl StencilOptions {
         }
     }
 
-    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "par", any(not(target_arch = "wasm32"), test)))]
     fn parallel(&self, scalars: usize) -> bool {
         self.threads == StencilThreads::Parallel && scalars >= self.parallel_threshold
     }
@@ -373,9 +373,58 @@ fn prefetch(ptr: *const f64, scalars: usize) {
             _mm_prefetch::<_MM_HINT_T0>(ptr.wrapping_add(scalars) as *const i8);
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr = ptr.wrapping_add(scalars);
+        core::arch::asm!(
+            "prfm pldl1keep, [{ptr}]",
+            ptr = in(reg) ptr,
+            options(readonly, nostack, preserves_flags)
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (ptr, scalars);
+    }
+}
+
+/// Call `visit` on the first element of each cache line covering
+/// `ahead..ahead + count`.
+#[cfg(test)]
+pub(super) fn for_each_prefetch_line(count: usize, ahead: usize, mut visit: impl FnMut(usize)) {
+    if ahead == 0 || count == 0 {
+        return;
+    }
+    let last = (count - 1).saturating_add(ahead);
+    let mut j = ahead - (ahead % 8);
+    loop {
+        visit(j);
+        if last - j < 8 {
+            break;
+        }
+        j += 8;
+    }
+}
+
+/// Prefetch every cache line of `count` elements beginning at `ptr`.
+/// A zero distance does not call the walk.
+#[inline(always)]
+fn prefetch_count(ptr: *const f64, count: usize, ahead: usize) {
+    if ahead != 0 && count != 0 {
+        prefetch_lines(ptr, count, ahead);
+    }
+}
+
+#[inline(always)]
+fn prefetch_lines(ptr: *const f64, count: usize, ahead: usize) {
+    let last = (count - 1).saturating_add(ahead);
+    let mut j = ahead - (ahead % 8);
+    loop {
+        prefetch(ptr, j);
+        if last - j < 8 {
+            break;
+        }
+        j += 8;
     }
 }
 
@@ -953,13 +1002,14 @@ unsafe fn load8(input: *const f64, at: usize, d: isize) -> core::arch::x86_64::_
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn run_neon(input: *const f64, output: *mut f64, run: &Run, form: Form, _ahead: usize) {
+unsafe fn run_neon(input: *const f64, output: *mut f64, run: &Run, form: Form, ahead: usize) {
     use core::arch::aarch64::*;
     let end = run.first + run.len;
     let mut at = run.first;
     let scale = unsafe { vdupq_n_f64(run.scale) };
     let nscale = unsafe { vdupq_n_f64(-run.scale) };
     while at + 2 <= end {
+        prefetch_count(unsafe { input.add(at) }, 2, ahead);
         // Safety: the run and its neighbors lie inside the buffers.
         unsafe {
             let mut acc = vdupq_n_f64(0.0);
@@ -2295,6 +2345,36 @@ fn table_range(
     }
 }
 
+/// Prefetch the center and the contiguous neighbor streams of one vector.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn warm_run(
+    input: *const f64,
+    run: &StorageRun,
+    j: usize,
+    n: usize,
+    faces: usize,
+    comp_shift: usize,
+    step: usize,
+    ahead: usize,
+) {
+    if ahead == 0 {
+        return;
+    }
+    // Safety: the address is only used as a prefetch hint.
+    prefetch_count(unsafe { input.add(run.start + j + comp_shift) }, n, ahead);
+    if run.contiguous && step == 1 {
+        for k in 0..faces {
+            if run.nb[k] != OUTSIDE {
+                prefetch_count(
+                    unsafe { input.add(run.nb[k] + j * step + comp_shift) },
+                    n,
+                    ahead,
+                );
+            }
+        }
+    }
+}
+
 /// SIMD over a prepared contiguous storage run.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -2310,10 +2390,12 @@ unsafe fn storage_run_avx2(
     scale: f64,
     prep: &Prepared,
     pack: bool,
+    ahead: usize,
 ) {
     use core::arch::x86_64::*;
     let mut j = 0usize;
     while j + 4 <= run.len {
+        warm_run(input, run, j, 4, faces, comp_shift, step, ahead);
         // Safety: the run and its neighbors lie inside the buffers.
         unsafe {
             let mut at = [0usize; 4];
@@ -2379,10 +2461,12 @@ unsafe fn storage_run_avx512(
     scale: f64,
     prep: &Prepared,
     pack: bool,
+    ahead: usize,
 ) {
     use core::arch::x86_64::*;
     let mut j = 0usize;
     while j + 8 <= run.len {
+        warm_run(input, run, j, 8, faces, comp_shift, step, ahead);
         // Safety: the run and its neighbors lie inside the buffers.
         unsafe {
             let mut at = [0i64; 8];
@@ -2452,10 +2536,12 @@ unsafe fn storage_run_neon(
     scale: f64,
     prep: &Prepared,
     pack: bool,
+    ahead: usize,
 ) {
     use core::arch::aarch64::*;
     let mut j = 0usize;
     while j + 2 <= run.len {
+        warm_run(input, run, j, 2, faces, comp_shift, step, ahead);
         // Safety: the run and its neighbors lie inside the buffers.
         unsafe {
             let a0 = (run.start + j) * step + comp_shift;
@@ -2586,6 +2672,7 @@ fn runs_range(
                                 scale,
                                 prep,
                                 pack,
+                                ahead,
                             );
                         }
                         d += (hi - d) / 4 * 4;
@@ -2615,6 +2702,7 @@ fn runs_range(
                                 scale,
                                 prep,
                                 pack,
+                                ahead,
                             );
                         }
                         d += (hi - d) / 8 * 8;
@@ -2643,6 +2731,7 @@ fn runs_range(
                             scale,
                             prep,
                             pack,
+                            ahead,
                         );
                     }
                     d += (hi - d) / 2 * 2;
@@ -2747,6 +2836,7 @@ fn fill_brick_slot(
     step: usize,
     left: Option<f64>,
     right: Option<f64>,
+    ahead: usize,
 ) {
     let base = slot * pitch;
     if let Some(value) = left {
@@ -2757,6 +2847,16 @@ fn fill_brick_slot(
     }
     let dst = base + 1;
     if let Some(src) = src {
+        if ahead != 0 && step == 1 {
+            prefetch_count(src, width, ahead);
+        }
+        if ahead != 0 && step != 1 {
+            let mut i = 0usize;
+            while i < width {
+                prefetch(src, i * step + ahead);
+                i += 1;
+            }
+        }
         if step == 1 {
             // Safety: the face row has `width` in-grid scalars and `dst` has room.
             unsafe { core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr().add(dst), width) };
@@ -2792,7 +2892,7 @@ fn run_brick_line(
     let used = (slow + 1) * pitch;
     staged_in[..used].fill(0.0);
     for (slot, face) in faces.iter().copied().enumerate() {
-        fill_brick_slot(staged_in, slot, pitch, face, width, step, None, None);
+        fill_brick_slot(staged_in, slot, pitch, face, width, step, None, None, ahead);
     }
     fill_brick_slot(
         staged_in,
@@ -2803,6 +2903,7 @@ fn run_brick_line(
         step,
         Some(left),
         Some(right),
+        ahead,
     );
     let center_at = slow * pitch + 1;
     let mut delta = [0isize; 6];
@@ -3061,7 +3162,7 @@ unsafe fn brick_plain<const FORM: u8, const STREAM: bool>(
 /// The body is a macro so the tile loop can inline it. `target_feature` functions do not.
 #[cfg(target_arch = "x86_64")]
 macro_rules! brick_span_body {
-    ($FORM:tt, $STREAM:tt, $up:expr, $down:expr, $center:expr, $dst:expr, $width:expr, $left_halo:expr, $right_halo:expr) => {{
+    ($FORM:tt, $STREAM:tt, $up:expr, $down:expr, $center:expr, $dst:expr, $width:expr, $left_halo:expr, $right_halo:expr, $ahead:expr, $warm:expr) => {{
         let up: *const f64 = $up;
         let down: *const f64 = $down;
         let center: *const f64 = $center;
@@ -3069,6 +3170,7 @@ macro_rules! brick_span_body {
         let width: usize = $width;
         let left_halo: f64 = $left_halo;
         let right_halo: f64 = $right_halo;
+        let ahead: usize = $ahead;
 
         use core::arch::x86_64::{
             _mm512_loadu_pd, _mm512_mask_storeu_pd, _mm512_maskz_loadu_pd, _mm512_set1_pd,
@@ -3077,6 +3179,15 @@ macro_rules! brick_span_body {
         let nscale = _mm512_set1_pd(-4.0);
         let mut index = 0usize;
         if width > 8 {
+            if $warm {
+                prefetch_lines(center, 8, ahead);
+            }
+            if $warm {
+                prefetch_lines(up, 8, ahead);
+            }
+            if $warm {
+                prefetch_lines(down, 8, ahead);
+            }
             let upv = unsafe { _mm512_loadu_pd(up) };
             let downv = unsafe { _mm512_loadu_pd(down) };
             let cells = unsafe { _mm512_loadu_pd(center) };
@@ -3088,6 +3199,15 @@ macro_rules! brick_span_body {
             index = 8;
             while index + 16 < width {
                 unsafe {
+                    if $warm {
+                        prefetch_lines(center.add(index), 16, ahead);
+                    }
+                    if $warm {
+                        prefetch_lines(up.add(index), 16, ahead);
+                    }
+                    if $warm {
+                        prefetch_lines(down.add(index), 16, ahead);
+                    }
                     brick_plain::<$FORM, $STREAM>(
                         up.add(index),
                         down.add(index),
@@ -3109,6 +3229,15 @@ macro_rules! brick_span_body {
             }
             while index + 8 < width {
                 unsafe {
+                    if $warm {
+                        prefetch_lines(center.add(index), 8, ahead);
+                    }
+                    if $warm {
+                        prefetch_lines(up.add(index), 8, ahead);
+                    }
+                    if $warm {
+                        prefetch_lines(down.add(index), 8, ahead);
+                    }
                     brick_plain::<$FORM, $STREAM>(
                         up.add(index),
                         down.add(index),
@@ -3122,6 +3251,17 @@ macro_rules! brick_span_body {
             }
         }
         if index + 8 == width {
+            unsafe {
+                if $warm {
+                    prefetch_lines(center.add(index), 8, ahead);
+                }
+                if $warm {
+                    prefetch_lines(up.add(index), 8, ahead);
+                }
+                if $warm {
+                    prefetch_lines(down.add(index), 8, ahead);
+                }
+            }
             let upv = unsafe { _mm512_loadu_pd(up.add(index)) };
             let downv = unsafe { _mm512_loadu_pd(down.add(index)) };
             let cells = unsafe { _mm512_loadu_pd(center.add(index)) };
@@ -3147,6 +3287,17 @@ macro_rules! brick_span_body {
         }
         if index < width {
             let n = width - index;
+            unsafe {
+                if $warm {
+                    prefetch_lines(center.add(index), n, ahead);
+                }
+                if $warm {
+                    prefetch_lines(up.add(index), n, ahead);
+                }
+                if $warm {
+                    prefetch_lines(down.add(index), n, ahead);
+                }
+            }
             let mut up_pad = [0.0f64; 8];
             let mut down_pad = [0.0f64; 8];
             let mut cell_pad = [0.0f64; 8];
@@ -3186,7 +3337,7 @@ macro_rules! brick_span_body {
 /// One 2D brick row on AVX-512, including both carried end faces.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn brick_span_c<const FORM: u8, const STREAM: bool>(
+unsafe fn brick_span_c<const FORM: u8, const STREAM: bool, const WARM: bool>(
     up: *const f64,
     down: *const f64,
     center: *const f64,
@@ -3194,9 +3345,10 @@ unsafe fn brick_span_c<const FORM: u8, const STREAM: bool>(
     width: usize,
     left_halo: f64,
     right_halo: f64,
+    ahead: usize,
 ) {
     brick_span_body!(
-        FORM, STREAM, up, down, center, dst, width, left_halo, right_halo
+        FORM, STREAM, up, down, center, dst, width, left_halo, right_halo, ahead, WARM
     );
 }
 
@@ -3213,18 +3365,39 @@ unsafe fn brick_span_dispatch(
     width: usize,
     left_halo: f64,
     right_halo: f64,
+    ahead: usize,
 ) {
     if stream {
-        unsafe { brick_span_c::<0, true>(up, down, center, dst, width, left_halo, right_halo) };
+        unsafe {
+            if ahead == 0 {
+                brick_span_c::<0, true, false>(
+                    up, down, center, dst, width, left_halo, right_halo, ahead,
+                );
+            } else {
+                brick_span_c::<0, true, true>(
+                    up, down, center, dst, width, left_halo, right_halo, ahead,
+                );
+            }
+        }
     } else {
-        unsafe { brick_span_c::<0, false>(up, down, center, dst, width, left_halo, right_halo) };
+        unsafe {
+            if ahead == 0 {
+                brick_span_c::<0, false, false>(
+                    up, down, center, dst, width, left_halo, right_halo, ahead,
+                );
+            } else {
+                brick_span_c::<0, false, true>(
+                    up, down, center, dst, width, left_halo, right_halo, ahead,
+                );
+            }
+        }
     }
 }
 
 /// Every in-grid row of one 2D tile, as one AVX-512 brick.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn brick_tile_c<const FORM: u8, const STREAM: bool>(
+unsafe fn brick_tile_c<const FORM: u8, const STREAM: bool, const WARM: bool>(
     center0: *const f64,
     output0: *mut f64,
     above: *const f64,
@@ -3254,10 +3427,9 @@ unsafe fn brick_tile_c<const FORM: u8, const STREAM: bool>(
         };
         let left = unsafe { *left0.add(iy * left_stride) };
         let right = unsafe { *right0.add(iy * right_stride) };
-        if ahead != 0 {
-            prefetch(center, ahead);
-        }
-        brick_span_body!(FORM, STREAM, up, down, center, dst, width, left, right);
+        brick_span_body!(
+            FORM, STREAM, up, down, center, dst, width, left, right, ahead, WARM
+        );
         iy += 1;
     }
 }
@@ -3282,37 +3454,71 @@ unsafe fn brick_tile_dispatch(
 ) {
     if stream {
         unsafe {
-            brick_tile_c::<0, true>(
-                center0,
-                output0,
-                above,
-                below,
-                left0,
-                right0,
-                left_stride,
-                right_stride,
-                height,
-                width,
-                stride,
-                ahead,
-            );
+            if ahead == 0 {
+                brick_tile_c::<0, true, false>(
+                    center0,
+                    output0,
+                    above,
+                    below,
+                    left0,
+                    right0,
+                    left_stride,
+                    right_stride,
+                    height,
+                    width,
+                    stride,
+                    ahead,
+                );
+            } else {
+                brick_tile_c::<0, true, true>(
+                    center0,
+                    output0,
+                    above,
+                    below,
+                    left0,
+                    right0,
+                    left_stride,
+                    right_stride,
+                    height,
+                    width,
+                    stride,
+                    ahead,
+                );
+            }
         }
     } else {
         unsafe {
-            brick_tile_c::<0, false>(
-                center0,
-                output0,
-                above,
-                below,
-                left0,
-                right0,
-                left_stride,
-                right_stride,
-                height,
-                width,
-                stride,
-                ahead,
-            );
+            if ahead == 0 {
+                brick_tile_c::<0, false, false>(
+                    center0,
+                    output0,
+                    above,
+                    below,
+                    left0,
+                    right0,
+                    left_stride,
+                    right_stride,
+                    height,
+                    width,
+                    stride,
+                    ahead,
+                );
+            } else {
+                brick_tile_c::<0, false, true>(
+                    center0,
+                    output0,
+                    above,
+                    below,
+                    left0,
+                    right0,
+                    left_stride,
+                    right_stride,
+                    height,
+                    width,
+                    stride,
+                    ahead,
+                );
+            }
         }
     }
 }
@@ -3426,9 +3632,6 @@ fn brick_tile_2d(
                 );
                 let row_end = storage.saturating_add(width);
                 let direct = storage >= first && row_end <= last;
-                if ahead != 0 {
-                    prefetch(center, ahead);
-                }
                 if direct {
                     // Safety: this host lane set includes AVX-512F, and the row is contiguous.
                     unsafe {
@@ -3441,6 +3644,7 @@ fn brick_tile_2d(
                             width,
                             left,
                             right,
+                            ahead,
                         );
                     }
                 } else {
@@ -3454,6 +3658,7 @@ fn brick_tile_2d(
                             width,
                             left,
                             right,
+                            ahead,
                         );
                     }
                     let mut cell = start;

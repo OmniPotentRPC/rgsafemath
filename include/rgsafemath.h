@@ -487,6 +487,76 @@ int32_t rgsafemath_gemm_bf16(
 
 /* Kahan Mindless.pdf & SIAM SISC/SIMAX Numerical Safety Primitives */
 double rgsafemath_blue_norm2(const double *x, size_t n);
+/* Certified norm under a chosen schedule.
+ * share 0 is serial, 1 is lanes, and 2 is blocks.
+ * proof 1 uses Knuth's two-sum inside a block.
+ * On the serial dot, proof 1 keeps the previous two-sum tail.
+ * proof 2 runs the dominating dot on the calling thread.
+ * That dot uses the proved tail.
+ * merge 1 merges blocks in a pairwise tree.
+ * workers 0 uses the pool.
+ * Lane workers stay on 8-lane groups for one or two workers, and on
+ * 4-lane groups after that. At most four lane workers run.
+ * prefetch 0 to 3 is T0, T1, T2, and non-temporal.
+ * A block prefetch warms each cache line of the L1 lead-in.
+ * Serial and lanes keep the bits of rgsafemath_blue_norm2. */
+double rgsafemath_blue_norm2_with(const double *x, size_t n, uint32_t share, uint32_t proof,
+                                  uint32_t merge, uint32_t workers, size_t parallel_from,
+                                  size_t block_elems, uint32_t prefetch_bytes, uint32_t prefetch);
+/* Certified dot under the schedule codes of rgsafemath_blue_norm2_with.
+ * Serial and lanes keep the bits of rgsafemath_dot2. */
+double rgsafemath_dot2_with(const double *x, const double *y, size_t n, uint32_t share,
+                            uint32_t proof, uint32_t merge, uint32_t workers,
+                            size_t parallel_from, size_t block_elems, uint32_t prefetch_bytes,
+                            uint32_t prefetch);
+/* Certified norm under the codes of rgsafemath_blue_norm2_with and a lane split.
+ * lane_split 0 keeps the SIMD groups.
+ * lane_split 1 runs the requested lane workers, up to 16. */
+double rgsafemath_blue_norm2_split(const double *x, size_t n, uint32_t share, uint32_t proof,
+                                   uint32_t merge, uint32_t workers, size_t parallel_from,
+                                   size_t block_elems, uint32_t prefetch_bytes, uint32_t prefetch,
+                                   uint32_t lane_split);
+/* Certified dot under the codes of rgsafemath_blue_norm2_split. */
+double rgsafemath_dot2_split(const double *x, const double *y, size_t n, uint32_t share,
+                             uint32_t proof, uint32_t merge, uint32_t workers,
+                             size_t parallel_from, size_t block_elems, uint32_t prefetch_bytes,
+                             uint32_t prefetch, uint32_t lane_split);
+/* Certified norm under the codes of rgsafemath_blue_norm2_split.
+ * twosum_prefix is the aligned entries on Knuth's two-sum before a proved tail.
+ * The default is 256, and 2048 selects the earlier prefix.
+ * norm_tail 0 loads one 16-element AVX-512 step per turn.
+ * Any other norm_tail loads two steps per turn, which is the default.
+ * Serial and lanes keep the bits of rgsafemath_blue_norm2. */
+double rgsafemath_blue_norm2_tuned(const double *x, size_t n, uint32_t share, uint32_t proof,
+                                   uint32_t merge, uint32_t workers, size_t parallel_from,
+                                   size_t block_elems, uint32_t prefetch_bytes, uint32_t prefetch,
+                                   uint32_t lane_split, size_t twosum_prefix, uint32_t norm_tail);
+/* Certified dot under the codes of rgsafemath_blue_norm2_tuned.
+ * The default proof uses the proved tail.
+ * A non-default twosum_prefix on that proof is honored.
+ * proof 1 keeps the previous two-sum tail on the serial dot.
+ * proof 2 runs the dominating dot on the calling thread.
+ * That dot uses the proved tail and honors twosum_prefix. */
+double rgsafemath_dot2_tuned(const double *x, const double *y, size_t n, uint32_t share,
+                             uint32_t proof, uint32_t merge, uint32_t workers,
+                             size_t parallel_from, size_t block_elems, uint32_t prefetch_bytes,
+                             uint32_t prefetch, uint32_t lane_split, size_t twosum_prefix,
+                             uint32_t norm_tail);
+/* Certified dot under the codes of rgsafemath_dot2_tuned and a product floor.
+ * product_floor 0 is the decremented-magnitude minimum.
+ * 1 compares the product and the two factors.
+ * 2 keeps a raw minimum and scans when that minimum is zero.
+ * 3 is the repaired product step.
+ * 4 records a lane whose sum did not keep the product.
+ * 5 xors the magnitude bits of the lane step and the product.
+ * Any other code selects the repaired step.
+ * rgsafemath_dot2_tuned is unchanged.
+ * Lane and block shares stay on Knuth's two-sum. */
+double rgsafemath_dot2_tuned_floor(
+    const double *x, const double *y, size_t n, uint32_t share, uint32_t proof, uint32_t merge,
+    uint32_t workers, size_t parallel_from, size_t block_elems, uint32_t prefetch_bytes,
+    uint32_t prefetch, uint32_t lane_split, size_t twosum_prefix, uint32_t norm_tail,
+    uint32_t product_floor);
 /* One pass of both certified norms and dot2. The three results keep those bits.
  * The parallel form merges chunks and can change the bits. */
 int32_t rgsafemath_fused_norm_dot(

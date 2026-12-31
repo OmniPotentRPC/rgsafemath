@@ -19,7 +19,15 @@ def main(argv: list[str]) -> int:
         for line in listing.splitlines()
         if len(line.split()) >= 2 and not line.endswith(":")
     ]
-    extra = sorted({name for name in names if not name.startswith("rgsafemath_")})
+    # The weak personality reference stays global so a shared library can bind it.
+    allowed = {"DW.ref.rust_eh_personality"}
+    extra = sorted(
+        {
+            name
+            for name in names
+            if not name.startswith("rgsafemath_") and name not in allowed
+        }
+    )
     if extra:
         print(
             "global symbols outside rgsafemath_: " + ", ".join(extra[:8]),

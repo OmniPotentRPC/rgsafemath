@@ -627,6 +627,12 @@ unsafe fn add_shifted(
         _mm512_and_si512(_mm512_srlv_epi64(p2, inv), nz_mask),
     );
     let s4 = _mm512_and_si512(_mm512_srlv_epi64(p3, inv), nz_mask);
+    // A narrow product shifts by less than one 64-bit word.
+    // Those five words already sit on word 0, so the blend is skipped.
+    if _mm512_cmp_epu64_mask(words, zero, _MM_CMPINT_NE) == 0 {
+        let placed = [s0, s1, s2, s3, s4, zero];
+        return add_signed6(pos, neg, placed, sign);
+    }
     let spilled = _mm512_cmpeq_epi64_mask(words, _mm512_set1_epi64(2))
         & _mm512_cmp_epu64_mask(s4, zero, _MM_CMPINT_NE);
     if spilled != 0 {
@@ -1457,6 +1463,10 @@ unsafe fn add_product(
             s0[lane] = got.lo;
             s1[lane] = (got.hi & 0x0000_ffff_ffff_ffff) | (1u64 << 48);
             sg[lane] = got.hi >> 63;
+            // The total is a finite normal again. Clear the scalar bit.
+            // Leaving it set makes `pack_lanes` store the hidden bit in
+            // the exponent field.
+            scalar &= !(1u8 << lane);
         }
     }
     LaneAcc {

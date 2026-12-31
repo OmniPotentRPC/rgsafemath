@@ -1312,7 +1312,8 @@ static int check_assignment(void) {
     double untouched = 4.0;
     int32_t certified_empty = 7;
     CHECK(rgsafemath_solve_assignment(
-              NULL, 0, (size_t)1 << 60, &zeroed, NULL, NULL, 0, &count, &total, NULL, &solver, NULL,
+              NULL, 0, (size_t)1 << (sizeof(size_t) * 8 - 4), &zeroed, NULL, NULL, 0, &count, &total,
+              NULL, &solver, NULL,
               &untouched, &certified_empty, NULL) == RGSAFEMATH_OK);
     CHECK(count == 0 && total == 0.0 && solver == 1 && certified_empty == 0 && untouched == 4.0);
     double sentinel[16];

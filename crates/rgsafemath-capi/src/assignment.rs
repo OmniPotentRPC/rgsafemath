@@ -10,10 +10,8 @@
 //! `stall` of 0 falls back to shortest paths, and `guard` of 0 repairs. `RGSAFEMATH_ERR_PIVOT` means no matching
 //! of the smaller side exists. `RGSAFEMATH_ERR_NOT_CONVERGED` means the Kuhn-Munkres walk gave up.
 //! `RGSAFEMATH_ERR_INVALID_ARG` is a null pointer, an unknown enumerator, a non-finite entry, or
-//! Kuhn-Munkres on a matrix it does not solve. A panic inside the solver becomes
-//! `RGSAFEMATH_ERR_NOT_CONVERGED` and does not cross the boundary.
-
-use std::panic::{AssertUnwindSafe, catch_unwind};
+//! Kuhn-Munkres on a matrix it does not solve. A panic inside the solver aborts the process at the
+//! `extern "C"` boundary.
 
 use rgsafemath_algo::assignment::{
     AssignmentConfig, AssignmentError, Detail, Guard, NonFinite, Objective, Solver, Stall,
@@ -215,18 +213,14 @@ unsafe fn solve(
         optional_span(non_finite_index, 1)?,
     ];
     separate(&outputs, &[elem_span(costs.as_ptr(), len)?])?;
-    let solved = catch_unwind(AssertUnwindSafe(|| {
-        solve_assignment(costs, rows, columns, &config)
-    }));
-    let assignment = match solved {
-        Ok(Ok(assignment)) => assignment,
-        Ok(Err(err)) => {
+    let assignment = match solve_assignment(costs, rows, columns, &config) {
+        Ok(assignment) => assignment,
+        Err(err) => {
             if let AssignmentError::NonFinite { index } = err {
                 unsafe { store_optional(non_finite_index, &[index]) }?;
             }
             return Err(code(err));
         }
-        Err(_) => return Err(RGSAFEMATH_ERR_NOT_CONVERGED),
     };
     if assignment.rows.len() != pairs || assignment.columns.len() != pairs {
         return Err(RGSAFEMATH_ERR_SHAPE);

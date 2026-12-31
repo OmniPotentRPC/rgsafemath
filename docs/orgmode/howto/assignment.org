@@ -281,7 +281,8 @@ A zero-initialized configuration does too.
 =crossover_from= of 0 means 98.
 =stall= of 0 falls back to shortest paths, and 1 refuses.
 =guard= of 0 repairs, and 1 preserves the walk.
-No panic crosses the boundary.
+A panic inside =rgsafemath_solve_assignment= aborts the process and does not
+cross the boundary.
 Python 3.10 exports =solve_assignment=.
 =costs= is a two-dimensional array, and its shape supplies the dimensions.
 A one-dimensional array, a three-dimensional array, or a scalar raises

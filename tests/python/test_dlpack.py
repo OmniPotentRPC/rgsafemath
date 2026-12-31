@@ -97,6 +97,10 @@ class Owner:
         ({"shape": (), "byte_offset": 16}, 3.0),
         ({"shape": (4,), "byte_offset": 16}, 18.0),
         ({"shape": (5, 0), "data": None}, 0.0),
+        ({"strides": (1, 2)}, 21.0),
+        ({"strides": (3, -1), "byte_offset": 16}, 21.0),
+        ({"strides": (0, -2), "byte_offset": 32}, 18.0),
+        ({"shape": (2, 1, 2), "strides": (4, -(2**63), 1)}, 14.0),
     ],
 )
 def test_a_tensor_is_read_once_and_given_back(version, fields, total):
@@ -117,6 +121,7 @@ def test_a_tensor_is_read_once_and_given_back(version, fields, total):
         ({"byte_offset": 4}, "the elements of tensor are not aligned"),
         ({"data": None}, "the elements of tensor are not aligned"),
         ({"strides": (2**62, 1)}, "stride span overflow"),
+        ({"strides": (3, -(2**63))}, "stride span overflow"),
         ({"shape": (2, -3)}, "tensor has a shape that is negative or too large"),
         ({"shape": (2**62, 2)}, "tensor has a shape that is negative or too large"),
         ({"shape": (2**40, 2**40)}, "tensor has a shape that is negative or too large"),
@@ -203,6 +208,7 @@ def test_no_array_stays_alive():
         lambda array: sm.dlpack_repro_dot(array, array),
         lambda array: pytest.raises(ValueError, sm.dlpack_dot2, array, array[:-1]),
         lambda array: sm.dlpack_sum2(array[::2]),
+        lambda array: pytest.raises(ValueError, sm.dlpack_sum2, array.astype(int)),
     ):
         array = NUMBERS.copy()
         call(array)

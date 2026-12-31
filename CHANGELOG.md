@@ -12,6 +12,9 @@ All notable changes to `rgsafemath` will be documented in this file.
   Exponents: `ldexp_inline` and `frexp_exponent_inline`.
   They return the same values without a call.
 
+### Changed
+- `sincospi_certified_slice` takes vector instructions from two numbers on.
+
 ## [0.25.0] - 2026-12-30
 
 ### Added

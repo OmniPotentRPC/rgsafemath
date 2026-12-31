@@ -472,6 +472,10 @@ pub(crate) trait Kernel<const OUT: usize> {
     /// The slice loop stays a short branch. A large body in that loop falls out of
     /// the instruction cache and slows the fast branch along with the slow one.
     const SEPARATE: bool = false;
+
+    /// The fewest numbers that [`map_slice`] gives to a vector on x86-64. Two pay off for a kernel
+    /// whose scalar form takes longer than the check of the CPU.
+    const SHORTEST: usize = 4;
 }
 
 /// Runs `A`, then `B`, then `C`, on the vectors those kernels cover.
@@ -577,19 +581,16 @@ pub(crate) fn map_slice<F: Kernel<OUT>, const OUT: usize>(xs: &[f64], mut outs: 
     );
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
-        // Lengths below 4 stay scalar. Skipping the flag load keeps that path short.
-        if xs.len() < 4 {
+        // Short slices stay scalar. Skipping the flag load keeps that path short.
+        if xs.len() < F::SHORTEST {
             map_scalar::<F, OUT>(xs, &mut outs, 0..xs.len());
             return;
         }
-        if xs.len() >= 8 && std::is_x86_feature_detected!("avx512f") {
+        if xs.len() > 4 && std::is_x86_feature_detected!("avx512f") {
             // Safety: the CPU has AVX-512F, and the slices have one length.
             return unsafe { x86::map_slice_avx512::<F, OUT>(xs, &mut outs) };
         }
-        if xs.len() >= 4
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-        {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             // Safety: the CPU has AVX2 and FMA, and the slices have one length.
             return unsafe { x86::map_slice_avx2::<F, OUT>(xs, &mut outs) };
         }

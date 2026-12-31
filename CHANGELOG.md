@@ -4,6 +4,18 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- `nearest_period_inline` gives the bits of `rgsafemath::lanes::wrap` when the
+  compiler fuses products into sums.
+- `two_sum_inline` rounds an argument that is a product of the caller before it
+  uses it.
+  With FMA instructions GCC could fuse that product into the first sum, and the
+  error term did not belong to the sum.
+  This also holds in a function with `target("fma")` in a file for plain x86-64.
+- Clang with the options of MSVC (`clang-cl`) gets the same guards as other Clang
+  builds.
+  It got none before.
+
 ## [0.26.0] - 2026-12-31
 
 ### Added

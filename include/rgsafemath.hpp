@@ -46,19 +46,6 @@ namespace rgsafemath {
 
 namespace detail {
 
-#if defined(__SSE2__)
-/// Two numbers that no later operation fuses with.
-#if defined(__GNUC__)
-__attribute__((always_inline))
-#endif
-static inline __m128d round_barrier(__m128d x) noexcept {
-#if defined(__GNUC__)
-    __asm__("" : "+x"(x));
-#endif
-    return x;
-}
-#endif
-
 #if defined(__x86_64__) && defined(__GNUC__)
 /// `vaddsd` with `a` as the first source. A commuted add selects the other NaN.
 static inline double add_ord(double a, double b) noexcept {
@@ -139,22 +126,33 @@ struct EftPair {
     double lo;
 };
 
+namespace detail {
+/// Knuth's TwoSum of two numbers that are already rounded.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline EftPair two_sum_steps(double a, double b) noexcept {
+    RGSAFEMATH_KEEP_ORDER
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const double s = round_barrier(a + b);
+    const double v = round_barrier(s - a);
+    const double da = round_barrier(a - round_barrier(s - v));
+    const double db = round_barrier(b - v);
+    const double e = round_barrier(da + db);
+    return {s, e};
+}
+} // namespace detail
+
 /// Inline header-only Knuth TwoSum (FP-contraction guarded, inlining-safe).
+/// An argument can be a product of the caller. It rounds before the sum.
 /// For `b = ±DBL_MAX` the error can be NaN, because `s - a` can overflow. `Sum2` handles that.
 #if defined(__GNUC__)
 __attribute__((always_inline))
 #endif
 static inline EftPair two_sum_inline(double a, double b) noexcept {
-    RGSAFEMATH_KEEP_ORDER
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-    const double s = detail::round_barrier(a + b);
-    const double v = detail::round_barrier(s - a);
-    const double da = detail::round_barrier(a - detail::round_barrier(s - v));
-    const double db = detail::round_barrier(b - v);
-    const double e = detail::round_barrier(da + db);
-    return {s, e};
+    return detail::two_sum_steps(detail::round_barrier(a), detail::round_barrier(b));
 }
 
 namespace detail {
@@ -168,7 +166,7 @@ static inline double nearest_even_small(double x) noexcept {
 #pragma clang fp contract(off)
 #endif
     const double shift = 6755399441055744.0;
-    return round_barrier(round_barrier(x + shift) - shift);
+    return round_barrier(round_barrier(round_barrier(x) + shift) - shift);
 }
 
 /// Largest magnitude for `nearest_even_small`, exclusive. NaN and infinity fail the test.
@@ -214,7 +212,8 @@ static inline double round_inline(double x) noexcept {
 
 /// The nearest integer for `|x| < 2^52`, halves away from zero, through a conversion to an
 /// integer. It has the value of `round_inline` in fewer steps. A negative `x` that rounds to zero
-/// gives `+0`.
+/// gives `+0`. A loop over it can vectorize, so it has no barrier: pass a product through
+/// `rounded_inline`.
 #if defined(__GNUC__)
 __attribute__((always_inline))
 #endif
@@ -326,7 +325,9 @@ namespace detail {
 __attribute__((always_inline))
 #endif
 static inline EftPair two_sum_wide(double a, double b) noexcept {
-    const EftPair r = two_sum_inline(a, b);
+    a = round_barrier(a);
+    b = round_barrier(b);
+    const EftPair r = two_sum_steps(a, b);
 #if defined(__GNUC__) && !defined(__clang__) && !__FINITE_MATH_ONLY__
     const bool holds = r.lo == r.lo;
 #else
@@ -338,7 +339,7 @@ static inline EftPair two_sum_wide(double a, double b) noexcept {
 #else
     if (holds) return r;
 #endif
-    return two_sum_inline(round_barrier(b), round_barrier(a));
+    return two_sum_steps(round_barrier(b), round_barrier(a));
 }
 } // namespace detail
 
@@ -430,12 +431,13 @@ static inline double sqrt_inline(double x) noexcept {
 }
 
 /// `d` less the multiple of `period` that brings it to `[-period / 2, period / 2)`, up to
-/// rounding.
+/// rounding. No product fuses, so the result has the bits of `rgsafemath::lanes::wrap`.
 #if defined(__GNUC__)
 __attribute__((always_inline))
 #endif
 static inline double nearest_period_inline(double d, double period) noexcept {
-    return d - period * floor_inline(d / period + 0.5);
+    const double from = detail::round_barrier(d);
+    return from - detail::round_barrier(period * floor_inline(from / period + 0.5));
 }
 
 /// The dot product of two short vectors of fixed length in binary64. The products add up in a

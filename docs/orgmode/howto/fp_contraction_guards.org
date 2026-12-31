@@ -36,9 +36,11 @@ gone.
    With GCC and Clang on x86-64 and on 64-bit Arm it is an empty assembly
    statement.
    It takes no instruction, and the functions are still inlined.
+   A loop with such a statement does not vectorize.
    On other targets the number goes through a =volatile= variable.
    Clang also reads =#pragma clang fp contract(off)= inside these functions.
    No pragma reaches your own code.
+   Clang does the same under the options of MSVC, as =clang-cl=.
    Other compilers, such as MSVC, get no barrier, so turn contraction off there.
    The scalar headers =rgsafemath_scalar.hpp=, =rgsafemath_log.hpp= and
    =rgsafemath_exact.hpp= return the same bits under =-ffast-math= too.
@@ -56,12 +58,17 @@ and AVX-512:
 |-------------------------------------+-------------+---------------|
 | =two_sum_inline=, =two_prod_fma_inline=, =Sum2= | same bits | other bits |
 | =dot2_rows=, =blue_norm2_rows=, stencils | same bits | other bits |
+| =nearest_period_inline=, =round_inline= and the other rounding functions | same bits | other bits |
 | =dd64= and =Interval= of =rgsafemath_eigen.hpp= | same bits | other bits |
 | =rgsafemath_scalar.hpp=, =rgsafemath_log.hpp=, =rgsafemath_exact.hpp= | same bits | same bits (compile only) |
 | =dot_plain_simd=, =norm2_plain=, =dot_plain_unguarded3=, =norm2_plain_unguarded3= | other bits | other bits |
 
 The functions in the last row are ordinary sums.
 They promise no error term and no particular bits.
+=round_below_2p52_inline= takes a number that is already rounded.
+Give it a product through =rounded_inline=.
+In a file for plain x86-64, a function with =target("fma")= can fuse products.
+The functions of =rgsafemath.hpp= with an error term keep their bits there too.
 For the others, compile without =-ffast-math=, =-Ofast= and
 =-funsafe-math-optimizations=, or call the functions of the C library.
 

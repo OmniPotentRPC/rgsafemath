@@ -38,6 +38,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 // Clang defines no macro for -fassociative-math or -freciprocal-math, so
 // functions that rely on their operations as written start with this. It ends
@@ -60,20 +63,35 @@
 namespace rgsafemath {
 
 namespace detail {
+// Clang in the MSVC driver mode defines __clang__ and not __GNUC__.
 static inline double round_barrier(double x) noexcept {
-#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__)) && \
+    defined(__SSE2__)
     __asm__ volatile("" : "+x"(x));
     return x;
-#elif defined(__GNUC__) && defined(__aarch64__)
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
     __asm__ volatile("" : "+w"(x));
     return x;
-#elif defined(__GNUC__)
+#elif defined(__GNUC__) || defined(__clang__)
     volatile double v = x;
     return v;
 #else
     return x;
 #endif
 }
+
+#if defined(__SSE2__)
+// Two numbers that no later operation fuses with.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+static inline __m128d round_barrier(__m128d x) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__("" : "+x"(x));
+#endif
+    return x;
+}
+#endif
 
 // Keep a rounded intermediate in place when -ffast-math lets the compiler
 // treat floating-point addition and multiplication as associative. In a

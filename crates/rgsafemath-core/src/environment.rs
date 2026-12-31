@@ -15,15 +15,36 @@ use core::hint::black_box;
 /// Runs `work` in the default environment, and returns to the one of the thread.
 #[inline(always)]
 pub(crate) fn in_default<R>(work: impl FnOnce() -> R) -> R {
-    // Miri has only this environment, and no such register.
-    if cfg!(miri) {
-        return work();
+    Environment(register::DEFAULT).run(work)
+}
+
+/// The environment of a thread, for the threads of the pool that share its loop.
+#[derive(Clone, Copy)]
+pub(crate) struct Environment(u64);
+
+impl Environment {
+    /// The environment of this thread.
+    #[cfg_attr(not(feature = "par"), allow(dead_code))]
+    pub(crate) fn current() -> Self {
+        // Miri has only the default one, and no such register.
+        if cfg!(miri) {
+            return Self(register::DEFAULT);
+        }
+        Self(register::get() & !register::OCCURRED)
     }
-    let control = register::get();
-    if control & !register::OCCURRED == register::DEFAULT {
-        work()
-    } else {
-        between(register::DEFAULT, control, work)
+
+    /// Runs `work` in this environment, and returns to the one of the thread.
+    #[inline(always)]
+    pub(crate) fn run<R>(self, work: impl FnOnce() -> R) -> R {
+        if cfg!(miri) {
+            return work();
+        }
+        let control = register::get();
+        if control & !register::OCCURRED == self.0 {
+            work()
+        } else {
+            between(self.0, control, work)
+        }
     }
 }
 
@@ -142,7 +163,7 @@ mod register {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::binary128::{self, Acc, Arith, Binary128, Binary128Opts};
     use crate::centered_crt::*;
@@ -194,6 +215,19 @@ mod tests {
             (name, result)
         };
         OTHERS.iter().map(run).collect()
+    }
+
+    /// The result of `work` in each environment that stops at no exception. `work` can raise some.
+    #[cfg(feature = "par")]
+    pub(crate) fn in_every_rounding<R>(work: impl Fn() -> R) -> Vec<(&'static str, R)> {
+        let run = |&(name, control): &(&'static str, u64)| {
+            let settings = || register::get() & !register::OCCURRED;
+            let (result, after) = between(control, register::DEFAULT, || (work(), settings()));
+            assert_eq!(after, control, "{name}");
+            (name, result)
+        };
+        let others = OTHERS.iter().filter(|(_, control)| *control != 0);
+        others.map(run).collect()
     }
 
     #[test]

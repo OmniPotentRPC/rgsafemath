@@ -1768,7 +1768,7 @@ pub(crate) fn sincos_deg_dd(deg: f64) -> ((f64, f64), (f64, f64)) {
         return ((nan, 0.0), (nan, 0.0));
     }
     if deg == 0.0 {
-        return ((deg, 0.0), (1.0, 0.0));
+        return ((deg, deg), (1.0, 0.0));
     }
     let (quad, r) = reduce_deg_exact(deg);
     let (sin_r, cos_r) = if r == 0.0 {
@@ -2456,7 +2456,7 @@ const GL12_NODES: [f64; 6] = [
     0.769_902_674_194_304_7,
     0.587_317_954_286_617_5,
     0.367_831_498_998_180_2,
-    0.125_233_408_511_468_92,
+    0.125_233_408_511_468_9,
 ];
 
 const GL12_WEIGHTS: [f64; 6] = [
@@ -2469,7 +2469,7 @@ const GL12_WEIGHTS: [f64; 6] = [
 ];
 
 /// Double-double split of `2 / sqrt(pi)`.
-const FRAC_2_SQRT_PI_HI: f64 = 1.128_379_167_095_512_6;
+const FRAC_2_SQRT_PI_HI: f64 = core::f64::consts::FRAC_2_SQRT_PI;
 const FRAC_2_SQRT_PI_LO: f64 = 1.474_514_954_580_286e-17;
 
 /// Evaluates `(2 / sqrt(pi)) * half_width * sum_k w_k * [exp(-(m + h x_k)^2) + exp(-(m - h x_k)^2)]`
@@ -2631,7 +2631,7 @@ pub fn ewald_split_lambda_certified(alpha: f64, beta: f64, r: f64) -> f64 {
         // where `m = 0.5 * (alpha + beta)`, `h = 0.5 * (alpha - beta)`.
         let (rm_hi, rm_lo) = two_prod_fma(ar, 0.5 * abs_s_hi);
         let rm_err = rm_lo + ar * (0.5 * abs_s_lo);
-        let rh = ar * (0.5 * abs_d_hi);
+        let rh = fma_f64(ar, 0.5 * abs_d_hi, ar * (0.5 * abs_d_lo));
         let (m2_hi, m2_lo) = two_prod_fma(rm_hi, rm_hi);
         let (ms_hi, ms_lo) = two_sum(m2_hi, m2_lo + 2.0 * rm_hi * rm_err);
         if ms_hi > 750.0 {

@@ -3808,9 +3808,9 @@ impl WeightedWelfordState {
         self.w_sum2 += w * w;
         let delta = x - self.mean;
         let r = w / w_new;
-        self.mean += delta * r;
-        let delta2 = x - self.mean;
-        self.m2 = clamp_negative(self.m2 + w * delta * delta2);
+        let step = delta * r;
+        self.mean += step;
+        self.m2 = clamp_negative(self.m2 + self.w_sum * delta * step);
         self.w_sum = w_new;
     }
 
@@ -3832,11 +3832,11 @@ impl WeightedWelfordState {
     #[inline]
     #[must_use]
     pub fn variance_reliability(&self) -> f64 {
-        if self.count < 2 || !(self.w_sum > 0.0) {
+        if self.count < 2 || self.w_sum.is_nan() || self.w_sum <= 0.0 {
             return f64::NAN;
         }
         let denom = self.w_sum - self.w_sum2 / self.w_sum;
-        if !(denom > 0.0) {
+        if denom.is_nan() || denom <= 0.0 {
             f64::NAN
         } else {
             clamp_negative(self.m2 / denom)
@@ -3862,7 +3862,7 @@ impl WeightedWelfordState {
     pub fn standard_error(&self) -> f64 {
         let n_eff = self.effective_sample_size();
         let var = self.variance_reliability();
-        if !(n_eff > 0.0) || var.is_nan() {
+        if n_eff.is_nan() || n_eff <= 0.0 || var.is_nan() {
             f64::NAN
         } else {
             sqrt_f64(var / n_eff)
@@ -3876,7 +3876,11 @@ impl Default for WeightedWelfordState {
     }
 }
 
-/// Compute cancellation-free weighted sufficient statistics over `(xs, ws)` using West (1979).
+/// Compute rank-invariant, cancellation-free weighted sufficient statistics over `(xs, ws)`.
+///
+/// Uses an exact [`ReproAcc`] shifted double-double weighted mean and exact centered weighted
+/// squared deviations on finite inputs, falling back to [`WeightedWelfordState::push`] when
+/// inputs poison or overflow the superaccumulator window.
 ///
 /// # Panics
 /// Panics if `xs.len() != ws.len()`.
@@ -3887,11 +3891,117 @@ pub fn weighted_welford_stats(xs: &[f64], ws: &[f64]) -> WeightedWelfordState {
         ws.len(),
         "weighted_welford_stats: slice lengths differ"
     );
-    let mut st = WeightedWelfordState::new();
+    let fallback = || {
+        let mut st = WeightedWelfordState::new();
+        for (&x, &w) in xs.iter().zip(ws.iter()) {
+            st.push(x, w);
+        }
+        st
+    };
+
+    let mut count = 0_u64;
+    let mut w_acc = ReproAcc::new();
+    let mut w2_acc = ReproAcc::new();
+    let mut anchor: Option<f64> = None;
     for (&x, &w) in xs.iter().zip(ws.iter()) {
-        st.push(x, w);
+        if w.is_nan() || w < 0.0 || !w.is_finite() || x.is_nan() {
+            return WeightedWelfordState {
+                count,
+                w_sum: f64::NAN,
+                w_sum2: f64::NAN,
+                mean: f64::NAN,
+                m2: f64::NAN,
+            };
+        }
+        if w == 0.0 {
+            continue;
+        }
+        if !x.is_finite() {
+            return fallback();
+        }
+        if anchor.is_none() {
+            anchor = Some(x);
+        }
+        count += 1;
+        w_acc.add(w);
+        w2_acc.add_prod(w, w);
     }
-    st
+    let Some(x0) = anchor else {
+        return WeightedWelfordState::new();
+    };
+    let w_sum = w_acc.finalize();
+    let w_sum2 = w2_acc.finalize();
+    if !w_sum.is_finite() || w_sum <= 0.0 || !w_sum2.is_finite() {
+        return fallback();
+    }
+
+    // Pass 1: shifted double-double weighted mean `x0 + sum(w_i * (x_i - x0)) / w_sum`.
+    let mut num = ReproAcc::new();
+    for (&x, &w) in xs.iter().zip(ws.iter()) {
+        if w == 0.0 {
+            continue;
+        }
+        let (d_hi, d_lo) = two_sum(x, -x0);
+        if !d_hi.is_finite() {
+            return fallback();
+        }
+        num.add_prod(w, d_hi);
+        num.add_prod(w, d_lo);
+    }
+    let shift0 = num.finalize() / w_sum;
+    if !shift0.is_finite() {
+        return fallback();
+    }
+    let mean0 = two_sum(x0, shift0);
+    if !mean0.0.is_finite() || !mean0.1.is_finite() {
+        return fallback();
+    }
+
+    // One compensated refinement pass so `mean_dd` is accurate to ~106 bits regardless of offset.
+    let mut rem = ReproAcc::new();
+    for (&x, &w) in xs.iter().zip(ws.iter()) {
+        if w == 0.0 {
+            continue;
+        }
+        let d = crate::special::dd_add((x, 0.0), (-mean0.0, -mean0.1));
+        if !d.0.is_finite() {
+            return fallback();
+        }
+        rem.add_prod(w, d.0);
+        rem.add_prod(w, d.1);
+    }
+    let corr = rem.finalize() / w_sum;
+    let mean_dd = if corr.is_finite() {
+        crate::special::dd_add(mean0, (corr, 0.0))
+    } else {
+        mean0
+    };
+
+    // Pass 2: exact weighted sum of squared deviations `sum(w_i * (x_i - mean_dd)^2)`.
+    let mut m2_acc = ReproAcc::new();
+    for (&x, &w) in xs.iter().zip(ws.iter()) {
+        if w == 0.0 {
+            continue;
+        }
+        let d = crate::special::dd_add((x, 0.0), (-mean_dd.0, -mean_dd.1));
+        let sq = crate::special::dd_mul(d, d);
+        if !sq.0.is_finite() {
+            return fallback();
+        }
+        m2_acc.add_prod(w, sq.0);
+        m2_acc.add_prod(w, sq.1);
+    }
+    let m2 = m2_acc.finalize();
+    if !m2.is_finite() {
+        return fallback();
+    }
+    WeightedWelfordState {
+        count,
+        w_sum,
+        w_sum2,
+        mean: mean_dd.0 + mean_dd.1,
+        m2: clamp_negative(m2),
+    }
 }
 
 /// Chan--Golub--LeVeque parallel merge for two disjoint [`WeightedWelfordState`] blocks.
@@ -4138,7 +4248,7 @@ pub fn l1_distance_certified(x: &[f64], y: &[f64]) -> f64 {
 /// exact `repro_sum(|x_i|)` for `p = 1`, and [`blue_norm2`] for `p = 2`.
 #[must_use]
 pub fn lp_norm_certified(x: &[f64], p: f64) -> f64 {
-    if p.is_nan() || !(p > 0.0) {
+    if p.is_nan() || p <= 0.0 {
         return f64::NAN;
     }
     in_default(|| {
@@ -4202,7 +4312,7 @@ pub fn lp_distance_certified(x: &[f64], y: &[f64], p: f64) -> f64 {
         y.len(),
         "lp_distance_certified: slice lengths differ"
     );
-    if p.is_nan() || !(p > 0.0) {
+    if p.is_nan() || p <= 0.0 {
         return f64::NAN;
     }
     if x.is_empty() {
@@ -6791,6 +6901,8 @@ mod tests {
         let ws2 = [0.5, 2.0, 0.0, 1.5, 3.0];
         let full = weighted_welford_stats(&xs2, &ws2);
         assert_eq!(full.count, 4);
+        // Exact analytical weighted M2 = 706 / 7 (recovered to full binary64 precision at 1e9).
+        assert!((full.m2 - 706.0 / 7.0).abs() < 1e-13);
         let left = weighted_welford_stats(&xs2[..2], &ws2[..2]);
         let right = weighted_welford_stats(&xs2[2..], &ws2[2..]);
         let merged = weighted_chan_merge(left, right);
@@ -6798,8 +6910,18 @@ mod tests {
         assert!((merged.w_sum - full.w_sum).abs() < 1e-13);
         assert!((merged.w_sum2 - full.w_sum2).abs() < 1e-13);
         assert!((merged.mean - full.mean).abs() < 1e-11);
-        assert!((merged.m2 - full.m2).abs() < 1e-10);
+        // Scalar binary64 sub-block means at 1e9 have ULP = 2^-23 ~ 1.19e-7, bounding merge delta^2 error to ~2e-7.
+        assert!((merged.m2 - full.m2).abs() < 1e-6);
         assert!(merged.standard_error().is_finite() && merged.standard_error() > 0.0);
+
+        // When sub-block means are exact in f64 at 1e9 (1e9 + 1.75 and 1e9 + 9.625), Chan merge is exact.
+        let ws_exact = [1.0, 3.0, 0.0, 1.5, 2.5];
+        let full_ex = weighted_welford_stats(&xs2, &ws_exact);
+        let merged_ex = weighted_chan_merge(
+            weighted_welford_stats(&xs2[..2], &ws_exact[..2]),
+            weighted_welford_stats(&xs2[2..], &ws_exact[2..]),
+        );
+        assert!((merged_ex.m2 - full_ex.m2).abs() < 1e-12);
 
         let empty = WeightedWelfordState::new();
         assert_eq!(weighted_chan_merge(empty, full), full);

@@ -51,7 +51,7 @@ pub(crate) use skew::{add_skew, is_symmetric};
 
 /// Limbs of the signed superaccumulator for a product of three binary64 values.
 ///
-/// `100 * 64 = 6400` bits. With [`TRIPLE_BASE`] this covers every finite
+/// `100 * 64 = 6400` bits. With `TRIPLE_BASE` this covers every finite
 /// `a * b * c`, including three subnormals and three `f64::MAX` values, and
 /// leaves more than 100 bits of headroom above the largest product.
 pub const TRIPLE_LIMBS: usize = 100;

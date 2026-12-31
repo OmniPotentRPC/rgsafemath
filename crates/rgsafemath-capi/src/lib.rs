@@ -5362,10 +5362,13 @@ mod tests {
 
     #[test]
     fn repro_acc_wire_and_exact_triple_acc_capi() {
+        let p700 = f64::from_bits((1023 + 700) << 52);
+        let pm1000 = f64::from_bits((1023 - 1000) << 52);
+        let p400 = f64::from_bits((1023 + 400) << 52);
         let mut r1 = rgsafemath_repro_acc_init();
         unsafe {
-            rgsafemath_repro_acc_add_prod3(&mut r1, 1e200, 1e200, 1e-300);
-            rgsafemath_repro_acc_add_prod3(&mut r1, -1e100, 1.0, 1.0);
+            rgsafemath_repro_acc_add_prod3(&mut r1, p700, p700, pm1000);
+            rgsafemath_repro_acc_add_prod3(&mut r1, -p400, 1.0, 1.0);
             rgsafemath_repro_acc_add(&mut r1, 3.5);
         }
         let mut buf = [0_u8; REPRO_ACC_WIRE_BYTES];

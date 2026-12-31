@@ -123,7 +123,7 @@ pub fn ruiz_equilibrate<'py>(
     #[pyo3(from_py_with = crate::arguments::arg_f64_tol)] tol: f64,
 ) -> PyResult<(Array<'py>, Vector<'py>, Vector<'py>, usize)> {
     let py = a.py();
-    let max_iters = count(max_iters, "max_iters")?;
+    let max_iters: usize = count(max_iters, "max_iters")?;
     let a = reals(a, "a")?;
     let (m, n) = a.matrix("a")?;
     let mut scaled = Output::new(py, &[m, n])?;
@@ -480,7 +480,7 @@ pub fn dpp_greedy_map_certified<'py>(
     min_gain: f64,
 ) -> PyResult<(Vec<usize>, Vector<'py>, f64)> {
     let py = kernel.py();
-    let max_select = count(max_select, "max_select")?;
+    let max_select: usize = count(max_select, "max_select")?;
     let k = reals(kernel, "kernel")?;
     let n = k.square("kernel")?;
     let k_slice = &k[..];
@@ -520,7 +520,7 @@ pub fn spd_factor_ozaki_adaptive<'py>(
     #[pyo3(from_py_with = crate::arguments::arg_i64_block_size)] block_size: i64,
 ) -> PyResult<(Array<'py>, f64, (usize, usize, usize, usize, usize))> {
     let py = a.py();
-    let block_size = count(block_size, "block_size")?;
+    let block_size: usize = count(block_size, "block_size")?;
     let arr = reals(a, "a")?;
     let n = arr.square("a")?;
     let a_slice = &arr[..];
@@ -979,8 +979,8 @@ pub fn graph_laplacian_effective_resistance(
     let py = conductances.py();
     let conductances = reals(conductances, "conductances")?;
     let n = conductances.square("conductances")?;
-    let s = count(s, "s")?;
-    let t = count(t, "t")?;
+    let s: usize = count(s, "s")?;
+    let t: usize = count(t, "t")?;
     let sc = &conductances[..];
     run(py, product_work(8, [n, n, n]), || {
         rgsafemath_core::graph_laplacian_effective_resistance(sc, n, s, t)
@@ -1021,7 +1021,7 @@ pub fn weiszfeld_geometric_median_certified<'py>(
         }
         None => None,
     };
-    let max_iters = count(max_iters, "max_iters")?;
+    let max_iters: usize = count(max_iters, "max_iters")?;
     nonnegative(tol, "tol")?;
     let sp = &points[..];
     let sw: &[f64] = weights_arr.as_ref().map_or(&[], |a| &a[..]);

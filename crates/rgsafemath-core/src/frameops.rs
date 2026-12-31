@@ -1133,9 +1133,7 @@ pub fn cell_geometry_certified(h: &[[f64; 3]; 3], tol: f64) -> CellGeometry {
     let volume = signed_volume.abs();
 
     let sv = frame_singular_values(h);
-    let condition_number = if sv[0] == 0.0 {
-        f64::INFINITY
-    } else if sv[2] == 0.0 {
+    let condition_number = if sv[0] == 0.0 || sv[2] == 0.0 {
         f64::INFINITY
     } else {
         sv[0] / sv[2]

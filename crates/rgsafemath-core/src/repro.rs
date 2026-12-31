@@ -397,7 +397,7 @@ impl ReproAcc {
             self.flags |= FLAG_HAS_NAN;
             return;
         }
-        let any_zero = a == 0.0 || b == 0.0 || c == 0.0;
+        let any_zero = (ba << 1) == 0 || (bb << 1) == 0 || (bc << 1) == 0;
         let any_inf = a.is_infinite() || b.is_infinite() || c.is_infinite();
         if any_inf {
             if any_zero {
@@ -917,13 +917,14 @@ impl ExactTripleAcc {
     /// Accumulate the exact 3-factor product `a * b * c` across the full IEEE 754 exponent range.
     #[inline]
     pub fn add_prod3(&mut self, a: f64, b: f64, c: f64) {
-        let neg = ((a.to_bits() ^ b.to_bits() ^ c.to_bits()) >> 63) != 0;
+        let [ba, bb, bc] = [a.to_bits(), b.to_bits(), c.to_bits()];
+        let neg = ((ba ^ bb ^ bc) >> 63) != 0;
         if a.is_nan() || b.is_nan() || c.is_nan() {
             self.nan_bits = CANONICAL_NAN_BITS;
             self.flags |= FLAG_HAS_NAN;
             return;
         }
-        let any_zero = a == 0.0 || b == 0.0 || c == 0.0;
+        let any_zero = (ba << 1) == 0 || (bb << 1) == 0 || (bc << 1) == 0;
         let any_inf = a.is_infinite() || b.is_infinite() || c.is_infinite();
         if any_inf {
             if any_zero {
@@ -1994,18 +1995,35 @@ mod tests {
 
     #[test]
     fn repro_acc_add_prod3_and_canonical_wire_bytes() {
-        // Intermediate product a*b overflows binary64, rescued by c -> exact 1e100.
+        // Intermediate product a*b = 2^1400 overflows binary64, rescued by c = 2^-1000 -> exact 2^400.
+        let p700 = f64::from_bits((1023 + 700) << 52);
+        let pm1000 = f64::from_bits((1023 - 1000) << 52);
+        let p400 = f64::from_bits((1023 + 400) << 52);
+        assert!(p700 * p700 == f64::INFINITY);
         let mut acc1 = ReproAcc::new();
-        acc1.add_prod3(1e200, 1e200, 1e-300);
-        acc1.add_prod3(1e100, -1.0, 1.0);
+        acc1.add_prod3(p700, p700, pm1000);
+        acc1.add_prod3(p400, -1.0, 1.0);
         acc1.add_prod3(2.5, 4.0, 0.5);
         assert_eq!(acc1.finalize().to_bits(), 5.0_f64.to_bits());
+
+        // Decimal literals whose exact binary64 product differs from 1e100 must agree bit-for-bit
+        // with ExactTripleAcc.
+        let mut dec_repro = ReproAcc::new();
+        dec_repro.add_prod3(1e200, 1e200, 1e-300);
+        dec_repro.add_prod3(1e100, -1.0, 1.0);
+        let mut dec_exact = ExactTripleAcc::new();
+        dec_exact.add_prod3(1e200, 1e200, 1e-300);
+        dec_exact.add_prod3(1e100, -1.0, 1.0);
+        assert_eq!(
+            dec_repro.finalize().to_bits(),
+            dec_exact.finalize().to_bits()
+        );
 
         // Reverse order must serialize to identical canonical 552 bytes.
         let mut acc2 = ReproAcc::new();
         acc2.add_prod3(2.5, 4.0, 0.5);
-        acc2.add_prod3(1e100, -1.0, 1.0);
-        acc2.add_prod3(1e200, 1e200, 1e-300);
+        acc2.add_prod3(p400, -1.0, 1.0);
+        acc2.add_prod3(p700, p700, pm1000);
         let b1 = acc1.to_bytes();
         let b2 = acc2.to_bytes();
         assert_eq!(b1, b2);

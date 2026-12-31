@@ -1250,13 +1250,14 @@ pub fn f64_to_fp8_e5m2(x: f64) -> u8 {
 /// Minimum exact FP8 slice count `S` guaranteeing relative quantization error
 /// `<= target_rel_tol` across inner dimension `k`.
 ///
-/// Uses `4` significand bits per slice for E4M3 (`1..=14`) and `3` bits per
-/// slice for E5M2 (`1..=18`). At `S = 14` (E4M3) or `S = 18` (E5M2), every
-/// binary64 significand within 53 bits of the row/column maximum is represented
-/// with zero truncation residual.
+/// Round-to-nearest-even into FP8 shrinks `|rem| <= 1` by at least `5` bits per
+/// slice for E4M3 (`1..=14`, residual `<= 2^-70`) and `4` bits per slice for
+/// E5M2 (`1..=18`, residual `<= 2^-72`). At `S = 14` (E4M3) or `S = 18` (E5M2),
+/// every binary64 significand within 17+ bits of the row/column maximum has
+/// zero truncation residual.
 #[must_use]
 pub fn plan_ozaki_fp8_slices(target_rel_tol: f64, k: usize, e5m2: bool) -> usize {
-    let bits_per_slice: u32 = if e5m2 { 3 } else { 4 };
+    let bits_per_slice: u32 = if e5m2 { 4 } else { 5 };
     let max_slices: usize = if e5m2 { 18 } else { 14 };
     if !(target_rel_tol.is_finite() && target_rel_tol > 0.0) {
         return max_slices;
@@ -1287,7 +1288,7 @@ fn ozaki_fp8_gemm_impl(
 ) -> OzakiGemm {
     assert_eq!(a.len(), m * k, "ozaki_fp8_gemm: a.len() != m * k");
     assert_eq!(b.len(), k * n, "ozaki_fp8_gemm: b.len() != k * n");
-    let bits_per_slice: u32 = if e5m2 { 3 } else { 4 };
+    let bits_per_slice: u32 = if e5m2 { 4 } else { 5 };
     let max_slices: usize = if e5m2 { 18 } else { 14 };
     let s_count = slices.clamp(1, max_slices);
     let encode: fn(f64) -> u8 = if e5m2 {
@@ -1456,9 +1457,10 @@ fn ozaki_fp8_gemm_impl(
             }
         }
 
-        // Triangular pair cutoff: include p + q <= s_cut (`s_count` at full precision, `s_count - 1` otherwise).
+        // Triangular pair cutoff: include all slice pairs at full binary64 precision,
+        // or `p + q <= s_count - 1` for truncated lower-precision targets.
         let s_cut = if s_count == max_slices {
-            s_count
+            2 * (s_count - 1)
         } else {
             s_count - 1
         };

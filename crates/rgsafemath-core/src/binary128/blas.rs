@@ -1350,6 +1350,380 @@ fn fence(opts: Binary128Opts) {
     let _ = opts;
 }
 
+/// Seventeen pairwise-coprime 15-bit primes (`< 2^15`), whose product
+/// `P_17 ~= 2^254.94 < 2^255` fits inside `U256` and covers `|Z| <= k * 2^226`
+/// for inner dimensions up to `k <= 2^26`.
+const Q112_CRT_PRIMES: [u32; 17] = [
+    32749, 32719, 32717, 32713, 32707, 32693, 32687, 32653, 32647, 32633, 32621, 32611, 32609,
+    32603, 32587, 32579, 32573,
+];
+
+/// Inner chunk depth per exact binary64 residue GEMM:
+/// `16_384 * 16_374^2 < 4.4e12 < 2^43 << 2^53`, so every FMA is bit-exact.
+const Q112_CRT_CHUNK: usize = 16_384;
+
+#[inline]
+fn mod_pow_u64(mut base: u64, mut exp: u64, modulus: u64) -> u64 {
+    let mut acc = 1u64;
+    base %= modulus;
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            acc = (acc * base) % modulus;
+        }
+        base = (base * base) % modulus;
+        exp >>= 1;
+    }
+    acc
+}
+
+#[inline]
+fn mul_u256_u64(x: U256, k: u64) -> U256 {
+    let k128 = u128::from(k);
+    let mask = u128::from(u64::MAX);
+    let w0 = x.lo & mask;
+    let w1 = x.lo >> 64;
+    let w2 = x.hi & mask;
+    let w3 = x.hi >> 64;
+
+    let p0 = w0 * k128;
+    let p1 = w1 * k128 + (p0 >> 64);
+    let p2 = w2 * k128 + (p1 >> 64);
+    let p3 = w3 * k128 + (p2 >> 64);
+
+    U256 {
+        lo: (p0 & mask) | ((p1 & mask) << 64),
+        hi: (p2 & mask) | ((p3 & mask) << 64),
+    }
+}
+
+/// Quantize a finite [`Binary128`] entry into `(sign, mag)` where
+/// `x ~= (-1)^sign * mag * 2^scale_exp` and `mag <= 2^113`.
+#[inline]
+fn quantize_q112_entry(x: Binary128, scale_exp: i32) -> (u32, u128) {
+    match classify(x) {
+        Class::Finite { sign, lsb_exp, sig } => {
+            let delta = lsb_exp - scale_exp;
+            if delta == 0 {
+                (sign, sig)
+            } else if delta > 0 {
+                (sign, sig << (delta as u32))
+            } else {
+                let sh = (-delta) as u32;
+                if sh >= 114 {
+                    (0, 0)
+                } else {
+                    let q = sig >> sh;
+                    let half = 1u128 << (sh - 1);
+                    let rem = sig & ((1u128 << sh) - 1);
+                    let round_up = rem > half || (rem == half && (q & 1) == 1);
+                    (sign, q + u128::from(round_up))
+                }
+            }
+        }
+        _ => (0, 0),
+    }
+}
+
+#[inline]
+fn centered_residue_f64(sign: u32, mag: u128, p: u32) -> f64 {
+    let rem = (mag % u128::from(p)) as i32;
+    let signed = if sign != 0 { -rem } else { rem };
+    let half = (p as i32) / 2;
+    let centered = if signed > half {
+        signed - (p as i32)
+    } else if signed < -half {
+        signed + (p as i32)
+    } else {
+        signed
+    };
+    f64::from(centered)
+}
+
+/// Exact binary64 matrix product `c_out += a_r * b_r` where entries are centered
+/// 15-bit integer residues (`|a_r|, |b_r| <= 16_374`) and `depth <= 16_384`.
+fn exact_f64_residue_gemm(
+    a_r: &[f64],
+    b_r: &[f64],
+    c_out: &mut [f64],
+    rows: usize,
+    n: usize,
+    depth: usize,
+) {
+    c_out.fill(0.0);
+    // Cache-blocked i-p-j order keeps B_r rows sequential for SIMD auto-vectorization.
+    let mut i = 0usize;
+    while i + 4 <= rows {
+        let r0 = &a_r[i * depth..(i + 1) * depth];
+        let r1 = &a_r[(i + 1) * depth..(i + 2) * depth];
+        let r2 = &a_r[(i + 2) * depth..(i + 3) * depth];
+        let r3 = &a_r[(i + 3) * depth..(i + 4) * depth];
+        let (c01, c23) = c_out[i * n..(i + 4) * n].split_at_mut(2 * n);
+        let (c0, c1) = c01.split_at_mut(n);
+        let (c2, c3) = c23.split_at_mut(n);
+        for p in 0..depth {
+            let a0 = r0[p];
+            let a1 = r1[p];
+            let a2 = r2[p];
+            let a3 = r3[p];
+            let brow = &b_r[p * n..(p + 1) * n];
+            for j in 0..n {
+                let bv = brow[j];
+                c0[j] += a0 * bv;
+                c1[j] += a1 * bv;
+                c2[j] += a2 * bv;
+                c3[j] += a3 * bv;
+            }
+        }
+        i += 4;
+    }
+    while i < rows {
+        let row = &a_r[i * depth..(i + 1) * depth];
+        let crow = &mut c_out[i * n..(i + 1) * n];
+        for p in 0..depth {
+            let av = row[p];
+            if av == 0.0 {
+                continue;
+            }
+            let brow = &b_r[p * n..(p + 1) * n];
+            for j in 0..n {
+                crow[j] += av * brow[j];
+            }
+        }
+        i += 1;
+    }
+}
+
+/// `C = A B` via Ozaki Scheme II CRT over 15-bit pairwise-coprime primes.
+///
+/// Equilibrates each row of `A` and column of `B` by an exact power of two,
+/// quantizes entries to exact signed 114-bit integers (`|q| <= 2^113`),
+/// evaluates `16` (`k <= 2048`) or `17` (`k <= 2^26`) residue GEMMs in exact
+/// binary64 arithmetic, reconstructs each signed ~255-bit integer product via
+/// Garner's mixed-radix CRT inside `U256`, and rounds once to [`Binary128`].
+/// Rows or columns with non-finite entries fall back to exact `ReproDot`.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_ozaki2(
+    a: &[Binary128],
+    b: &[Binary128],
+    c: &mut [Binary128],
+    m: usize,
+    n: usize,
+    k: usize,
+    opts: Binary128Opts,
+) -> Result<(), Binary128Error> {
+    let mk = m.checked_mul(k).ok_or(Binary128Error::Shape)?;
+    let kn = k.checked_mul(n).ok_or(Binary128Error::Shape)?;
+    let mn = m.checked_mul(n).ok_or(Binary128Error::Shape)?;
+    if a.len() < mk || b.len() < kn || c.len() < mn {
+        return Err(Binary128Error::Shape);
+    }
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if k == 0 {
+        c[..mn].fill(Binary128::ZERO);
+        return Ok(());
+    }
+    // Beyond 2^26 inner products, fall back to exact ReproDot.
+    if k > (1usize << 26) {
+        let mut repro_opts = opts;
+        repro_opts.accumulate = Acc::Reproducible as u32;
+        return gemm(a, b, c, m, n, k, repro_opts);
+    }
+
+    let num_primes = if k <= 2048 { 16 } else { 17 };
+    let primes = &Q112_CRT_PRIMES[..num_primes];
+
+    // Precompute Garner modular inverses inv[i][j] = primes[i]^{-1} mod primes[j] for i < j,
+    // plus full product P and half_P = P >> 1.
+    let mut inv = [[0u64; 17]; 17];
+    for i in 0..num_primes {
+        for j in (i + 1)..num_primes {
+            let pj = u64::from(primes[j]);
+            inv[i][j] = mod_pow_u64(u64::from(primes[i]), pj - 2, pj);
+        }
+    }
+    let mut prod_p = U256::from_u128(1);
+    for &p in primes {
+        prod_p = mul_u256_u64(prod_p, u64::from(p));
+    }
+    let half_p = prod_p.shr(1);
+
+    let mode = if opts.arith == super::Arith::TowardZero as u32 {
+        RoundMode::TowardZero
+    } else {
+        RoundMode::NearestEven
+    };
+
+    // Scan row scales of A and column scales of B.
+    let mut row_scale = vec![0i32; m];
+    let mut row_zero = vec![true; m];
+    let mut row_special = vec![false; m];
+    for i in 0..m {
+        let mut max_exp = i32::MIN;
+        for p in 0..k {
+            match classify(a[i * k + p]) {
+                Class::Nan(_) | Class::Inf(_) => {
+                    row_special[i] = true;
+                    row_zero[i] = false;
+                }
+                Class::Zero(_) => {}
+                Class::Finite { lsb_exp, sig, .. } => {
+                    let msb = 127 - sig.leading_zeros() as i32;
+                    let e = lsb_exp + msb;
+                    if e > max_exp {
+                        max_exp = e;
+                    }
+                    row_zero[i] = false;
+                }
+            }
+        }
+        if !row_zero[i] && !row_special[i] {
+            row_scale[i] = max_exp - 112;
+        }
+    }
+
+    let mut col_scale = vec![0i32; n];
+    let mut col_zero = vec![true; n];
+    let mut col_special = vec![false; n];
+    for j in 0..n {
+        let mut max_exp = i32::MIN;
+        for p in 0..k {
+            match classify(b[p * n + j]) {
+                Class::Nan(_) | Class::Inf(_) => {
+                    col_special[j] = true;
+                    col_zero[j] = false;
+                }
+                Class::Zero(_) => {}
+                Class::Finite { lsb_exp, sig, .. } => {
+                    let msb = 127 - sig.leading_zeros() as i32;
+                    let e = lsb_exp + msb;
+                    if e > max_exp {
+                        max_exp = e;
+                    }
+                    col_zero[j] = false;
+                }
+            }
+        }
+        if !col_zero[j] && !col_special[j] {
+            col_scale[j] = max_exp - 112;
+        }
+    }
+
+    in_default(|| {
+        // Quantize A and B entries once into exact (sign, mag) pairs.
+        let mut qa = Vec::with_capacity(mk);
+        for i in 0..m {
+            let sc = row_scale[i];
+            let skip = row_zero[i] || row_special[i];
+            for p in 0..k {
+                if skip {
+                    qa.push((0u32, 0u128));
+                } else {
+                    qa.push(quantize_q112_entry(a[i * k + p], sc));
+                }
+            }
+        }
+        let mut qb = Vec::with_capacity(kn);
+        for p in 0..k {
+            for j in 0..n {
+                if col_zero[j] || col_special[j] {
+                    qb.push((0u32, 0u128));
+                } else {
+                    qb.push(quantize_q112_entry(b[p * n + j], col_scale[j]));
+                }
+            }
+        }
+
+        // Accumulate residues modulo each prime across chunks of `Q112_CRT_CHUNK`.
+        let mut residues = vec![0u16; num_primes * mn];
+        let mut b_r = Vec::new();
+        for start in (0..k).step_by(Q112_CRT_CHUNK) {
+            let depth = (k - start).min(Q112_CRT_CHUNK);
+            b_r.resize(depth * n, 0.0);
+            for (r_idx, &p_u32) in primes.iter().enumerate() {
+                let p_i64 = i64::from(p_u32);
+                for p in 0..depth {
+                    let src = &qb[(start + p) * n..(start + p + 1) * n];
+                    let dst = &mut b_r[p * n..(p + 1) * n];
+                    for j in 0..n {
+                        dst[j] = centered_residue_f64(src[j].0, src[j].1, p_u32);
+                    }
+                }
+                let res_slice = &mut residues[r_idx * mn..(r_idx + 1) * mn];
+                sched::for_rows(m, n, opts.threads, res_slice, |lo, hi, out_r| {
+                    let rows = hi - lo;
+                    let mut a_r = vec![0.0_f64; rows * depth];
+                    for i in 0..rows {
+                        let row_off = (lo + i) * k + start;
+                        let dst = &mut a_r[i * depth..(i + 1) * depth];
+                        for p in 0..depth {
+                            let (sg, mg) = qa[row_off + p];
+                            dst[p] = centered_residue_f64(sg, mg, p_u32);
+                        }
+                    }
+                    let mut c_r = vec![0.0_f64; rows * n];
+                    exact_f64_residue_gemm(&a_r, &b_r, &mut c_r, rows, n, depth);
+                    for idx in 0..(rows * n) {
+                        let chunk_mod = (c_r[idx] as i64).rem_euclid(p_i64) as u32;
+                        out_r[idx] = ((u32::from(out_r[idx]) + chunk_mod) % p_u32) as u16;
+                    }
+                });
+            }
+        }
+
+        // Reconstruct each output entry via Garner's mixed-radix CRT and round once.
+        let repro_opts = Binary128Opts {
+            accumulate: Acc::Reproducible as u32,
+            ..opts
+        };
+        sched::for_rows(m, n, opts.threads, &mut c[..mn], |lo, hi, c_rows| {
+            let mut repro = ReproDot::new();
+            let mut v = [0u64; 17];
+            for i in lo..hi {
+                for j in 0..n {
+                    let out_slot = (i - lo) * n + j;
+                    if row_special[i] || col_special[j] {
+                        let value = repro.eval(&a[i * k..(i + 1) * k], &b[j..], n, k, repro_opts);
+                        store(&mut c_rows[out_slot], value, opts.streaming != 0);
+                        continue;
+                    }
+                    if row_zero[i] || col_zero[j] {
+                        store(&mut c_rows[out_slot], Binary128::ZERO, opts.streaming != 0);
+                        continue;
+                    }
+                    let entry = i * n + j;
+                    v[0] = u64::from(residues[entry]);
+                    for r_j in 1..num_primes {
+                        let pj = u64::from(primes[r_j]);
+                        let mut t = u64::from(residues[r_j * mn + entry]);
+                        for r_i in 0..r_j {
+                            let diff = (t + pj - (v[r_i] % pj)) % pj;
+                            t = (diff * inv[r_i][r_j]) % pj;
+                        }
+                        v[r_j] = t;
+                    }
+                    let mut x = U256::from_u128(u128::from(v[num_primes - 1]));
+                    for r_j in (0..(num_primes - 1)).rev() {
+                        x = mul_u256_u64(x, u64::from(primes[r_j]));
+                        x = x.wrapping_add(U256::from_u128(u128::from(v[r_j])));
+                    }
+                    let (sign, mag) = if x.cmp_u(half_p) == Ordering::Greater {
+                        (1u32, prod_p.wrapping_sub(x))
+                    } else {
+                        (0u32, x)
+                    };
+                    let exp0 = row_scale[i] + col_scale[j];
+                    let value = round::round_mag(sign, exp0, mag, false, mode);
+                    store(&mut c_rows[out_slot], value, opts.streaming != 0);
+                }
+            }
+        });
+    });
+    fence(opts);
+    Ok(())
+}
+
 #[cfg(test)]
 mod wide_product_tests {
     use super::*;
@@ -1795,378 +2169,4 @@ mod wide_product_tests {
             assert_eq!(out_oz[idx], out_ref[idx], "cancelling entry {idx}");
         }
     }
-}
-
-/// Seventeen pairwise-coprime 15-bit primes (`< 2^15`), whose product
-/// `P_17 ~= 2^254.94 < 2^255` fits inside [`U256`] and covers `|Z| <= k * 2^226`
-/// for inner dimensions up to `k <= 2^26`.
-const Q112_CRT_PRIMES: [u32; 17] = [
-    32749, 32719, 32717, 32713, 32707, 32693, 32687, 32653, 32647, 32633, 32621, 32611, 32609,
-    32603, 32587, 32579, 32573,
-];
-
-/// Inner chunk depth per exact binary64 residue GEMM:
-/// `16_384 * 16_374^2 < 4.4e12 < 2^43 << 2^53`, so every FMA is bit-exact.
-const Q112_CRT_CHUNK: usize = 16_384;
-
-#[inline]
-fn mod_pow_u64(mut base: u64, mut exp: u64, modulus: u64) -> u64 {
-    let mut acc = 1u64;
-    base %= modulus;
-    while exp > 0 {
-        if (exp & 1) == 1 {
-            acc = (acc * base) % modulus;
-        }
-        base = (base * base) % modulus;
-        exp >>= 1;
-    }
-    acc
-}
-
-#[inline]
-fn mul_u256_u64(x: U256, k: u64) -> U256 {
-    let k128 = u128::from(k);
-    let mask = u128::from(u64::MAX);
-    let w0 = x.lo & mask;
-    let w1 = x.lo >> 64;
-    let w2 = x.hi & mask;
-    let w3 = x.hi >> 64;
-
-    let p0 = w0 * k128;
-    let p1 = w1 * k128 + (p0 >> 64);
-    let p2 = w2 * k128 + (p1 >> 64);
-    let p3 = w3 * k128 + (p2 >> 64);
-
-    U256 {
-        lo: (p0 & mask) | ((p1 & mask) << 64),
-        hi: (p2 & mask) | ((p3 & mask) << 64),
-    }
-}
-
-/// Quantize a finite [`Binary128`] entry into `(sign, mag)` where
-/// `x ~= (-1)^sign * mag * 2^scale_exp` and `mag <= 2^113`.
-#[inline]
-fn quantize_q112_entry(x: Binary128, scale_exp: i32) -> (u32, u128) {
-    match classify(x) {
-        Class::Finite { sign, lsb_exp, sig } => {
-            let delta = lsb_exp - scale_exp;
-            if delta == 0 {
-                (sign, sig)
-            } else if delta > 0 {
-                (sign, sig << (delta as u32))
-            } else {
-                let sh = (-delta) as u32;
-                if sh >= 114 {
-                    (0, 0)
-                } else {
-                    let q = sig >> sh;
-                    let half = 1u128 << (sh - 1);
-                    let rem = sig & ((1u128 << sh) - 1);
-                    let round_up = rem > half || (rem == half && (q & 1) == 1);
-                    (sign, q + u128::from(round_up))
-                }
-            }
-        }
-        _ => (0, 0),
-    }
-}
-
-#[inline]
-fn centered_residue_f64(sign: u32, mag: u128, p: u32) -> f64 {
-    let rem = (mag % u128::from(p)) as i32;
-    let signed = if sign != 0 { -rem } else { rem };
-    let half = (p as i32) / 2;
-    let centered = if signed > half {
-        signed - (p as i32)
-    } else if signed < -half {
-        signed + (p as i32)
-    } else {
-        signed
-    };
-    f64::from(centered)
-}
-
-/// Exact binary64 matrix product `c_out += a_r * b_r` where entries are centered
-/// 15-bit integer residues (`|a_r|, |b_r| <= 16_374`) and `depth <= 16_384`.
-fn exact_f64_residue_gemm(
-    a_r: &[f64],
-    b_r: &[f64],
-    c_out: &mut [f64],
-    rows: usize,
-    n: usize,
-    depth: usize,
-) {
-    c_out.fill(0.0);
-    // Cache-blocked i-p-j order keeps B_r rows sequential for SIMD auto-vectorization.
-    let mut i = 0usize;
-    while i + 4 <= rows {
-        let r0 = &a_r[i * depth..(i + 1) * depth];
-        let r1 = &a_r[(i + 1) * depth..(i + 2) * depth];
-        let r2 = &a_r[(i + 2) * depth..(i + 3) * depth];
-        let r3 = &a_r[(i + 3) * depth..(i + 4) * depth];
-        let (c01, c23) = c_out[i * n..(i + 4) * n].split_at_mut(2 * n);
-        let (c0, c1) = c01.split_at_mut(n);
-        let (c2, c3) = c23.split_at_mut(n);
-        for p in 0..depth {
-            let a0 = r0[p];
-            let a1 = r1[p];
-            let a2 = r2[p];
-            let a3 = r3[p];
-            let brow = &b_r[p * n..(p + 1) * n];
-            for j in 0..n {
-                let bv = brow[j];
-                c0[j] += a0 * bv;
-                c1[j] += a1 * bv;
-                c2[j] += a2 * bv;
-                c3[j] += a3 * bv;
-            }
-        }
-        i += 4;
-    }
-    while i < rows {
-        let row = &a_r[i * depth..(i + 1) * depth];
-        let crow = &mut c_out[i * n..(i + 1) * n];
-        for p in 0..depth {
-            let av = row[p];
-            if av == 0.0 {
-                continue;
-            }
-            let brow = &b_r[p * n..(p + 1) * n];
-            for j in 0..n {
-                crow[j] += av * brow[j];
-            }
-        }
-        i += 1;
-    }
-}
-
-/// `C = A B` via Ozaki Scheme II CRT over 15-bit pairwise-coprime primes.
-///
-/// Equilibrates each row of `A` and column of `B` by an exact power of two,
-/// quantizes entries to exact signed 114-bit integers (`|q| <= 2^113`),
-/// evaluates `16` (`k <= 2048`) or `17` (`k <= 2^26`) residue GEMMs in exact
-/// binary64 arithmetic, reconstructs each signed ~255-bit integer product via
-/// Garner's mixed-radix CRT inside [`U256`], and rounds once to [`Binary128`].
-/// Rows or columns with non-finite entries fall back to exact [`ReproDot`].
-#[allow(clippy::too_many_arguments)]
-pub fn gemm_ozaki2(
-    a: &[Binary128],
-    b: &[Binary128],
-    c: &mut [Binary128],
-    m: usize,
-    n: usize,
-    k: usize,
-    opts: Binary128Opts,
-) -> Result<(), Binary128Error> {
-    let mk = m.checked_mul(k).ok_or(Binary128Error::Shape)?;
-    let kn = k.checked_mul(n).ok_or(Binary128Error::Shape)?;
-    let mn = m.checked_mul(n).ok_or(Binary128Error::Shape)?;
-    if a.len() < mk || b.len() < kn || c.len() < mn {
-        return Err(Binary128Error::Shape);
-    }
-    if m == 0 || n == 0 {
-        return Ok(());
-    }
-    if k == 0 {
-        c[..mn].fill(Binary128::ZERO);
-        return Ok(());
-    }
-    // Beyond 2^26 inner products, fall back to exact ReproDot.
-    if k > (1usize << 26) {
-        let mut repro_opts = opts;
-        repro_opts.accumulate = Acc::Reproducible as u32;
-        return gemm(a, b, c, m, n, k, repro_opts);
-    }
-
-    let num_primes = if k <= 2048 { 16 } else { 17 };
-    let primes = &Q112_CRT_PRIMES[..num_primes];
-
-    // Precompute Garner modular inverses inv[i][j] = primes[i]^{-1} mod primes[j] for i < j,
-    // plus full product P and half_P = P >> 1.
-    let mut inv = [[0u64; 17]; 17];
-    for i in 0..num_primes {
-        for j in (i + 1)..num_primes {
-            let pj = u64::from(primes[j]);
-            inv[i][j] = mod_pow_u64(u64::from(primes[i]), pj - 2, pj);
-        }
-    }
-    let mut prod_p = U256::from_u128(1);
-    for &p in primes {
-        prod_p = mul_u256_u64(prod_p, u64::from(p));
-    }
-    let half_p = prod_p.shr(1);
-
-    let mode = if opts.arith == super::Arith::TowardZero as u32 {
-        RoundMode::TowardZero
-    } else {
-        RoundMode::NearestEven
-    };
-
-    // Scan row scales of A and column scales of B.
-    let mut row_scale = vec![0i32; m];
-    let mut row_zero = vec![true; m];
-    let mut row_special = vec![false; m];
-    for i in 0..m {
-        let mut max_exp = i32::MIN;
-        for p in 0..k {
-            match classify(a[i * k + p]) {
-                Class::Nan(_) | Class::Inf(_) => {
-                    row_special[i] = true;
-                    row_zero[i] = false;
-                }
-                Class::Zero(_) => {}
-                Class::Finite { lsb_exp, sig, .. } => {
-                    let msb = 127 - sig.leading_zeros() as i32;
-                    let e = lsb_exp + msb;
-                    if e > max_exp {
-                        max_exp = e;
-                    }
-                    row_zero[i] = false;
-                }
-            }
-        }
-        if !row_zero[i] && !row_special[i] {
-            row_scale[i] = max_exp - 112;
-        }
-    }
-
-    let mut col_scale = vec![0i32; n];
-    let mut col_zero = vec![true; n];
-    let mut col_special = vec![false; n];
-    for j in 0..n {
-        let mut max_exp = i32::MIN;
-        for p in 0..k {
-            match classify(b[p * n + j]) {
-                Class::Nan(_) | Class::Inf(_) => {
-                    col_special[j] = true;
-                    col_zero[j] = false;
-                }
-                Class::Zero(_) => {}
-                Class::Finite { lsb_exp, sig, .. } => {
-                    let msb = 127 - sig.leading_zeros() as i32;
-                    let e = lsb_exp + msb;
-                    if e > max_exp {
-                        max_exp = e;
-                    }
-                    col_zero[j] = false;
-                }
-            }
-        }
-        if !col_zero[j] && !col_special[j] {
-            col_scale[j] = max_exp - 112;
-        }
-    }
-
-    in_default(|| {
-        // Quantize A and B entries once into exact (sign, mag) pairs.
-        let mut qa = Vec::with_capacity(mk);
-        for i in 0..m {
-            let sc = row_scale[i];
-            let skip = row_zero[i] || row_special[i];
-            for p in 0..k {
-                if skip {
-                    qa.push((0u32, 0u128));
-                } else {
-                    qa.push(quantize_q112_entry(a[i * k + p], sc));
-                }
-            }
-        }
-        let mut qb = Vec::with_capacity(kn);
-        for p in 0..k {
-            for j in 0..n {
-                if col_zero[j] || col_special[j] {
-                    qb.push((0u32, 0u128));
-                } else {
-                    qb.push(quantize_q112_entry(b[p * n + j], col_scale[j]));
-                }
-            }
-        }
-
-        // Accumulate residues modulo each prime across chunks of `Q112_CRT_CHUNK`.
-        let mut residues = vec![0u16; num_primes * mn];
-        let mut b_r = Vec::new();
-        for start in (0..k).step_by(Q112_CRT_CHUNK) {
-            let depth = (k - start).min(Q112_CRT_CHUNK);
-            b_r.resize(depth * n, 0.0);
-            for (r_idx, &p_u32) in primes.iter().enumerate() {
-                let p_i64 = i64::from(p_u32);
-                for p in 0..depth {
-                    let src = &qb[(start + p) * n..(start + p + 1) * n];
-                    let dst = &mut b_r[p * n..(p + 1) * n];
-                    for j in 0..n {
-                        dst[j] = centered_residue_f64(src[j].0, src[j].1, p_u32);
-                    }
-                }
-                let res_slice = &mut residues[r_idx * mn..(r_idx + 1) * mn];
-                sched::for_rows(m, n, opts.threads, res_slice, |lo, hi, out_r| {
-                    let rows = hi - lo;
-                    let mut a_r = vec![0.0_f64; rows * depth];
-                    for i in 0..rows {
-                        let row_off = (lo + i) * k + start;
-                        let dst = &mut a_r[i * depth..(i + 1) * depth];
-                        for p in 0..depth {
-                            let (sg, mg) = qa[row_off + p];
-                            dst[p] = centered_residue_f64(sg, mg, p_u32);
-                        }
-                    }
-                    let mut c_r = vec![0.0_f64; rows * n];
-                    exact_f64_residue_gemm(&a_r, &b_r, &mut c_r, rows, n, depth);
-                    for idx in 0..(rows * n) {
-                        let chunk_mod = (c_r[idx] as i64).rem_euclid(p_i64) as u32;
-                        out_r[idx] = ((u32::from(out_r[idx]) + chunk_mod) % p_u32) as u16;
-                    }
-                });
-            }
-        }
-
-        // Reconstruct each output entry via Garner's mixed-radix CRT and round once.
-        let repro_opts = Binary128Opts {
-            accumulate: Acc::Reproducible as u32,
-            ..opts
-        };
-        sched::for_rows(m, n, opts.threads, &mut c[..mn], |lo, hi, c_rows| {
-            let mut repro = ReproDot::new();
-            let mut v = [0u64; 17];
-            for i in lo..hi {
-                for j in 0..n {
-                    let out_slot = (i - lo) * n + j;
-                    if row_special[i] || col_special[j] {
-                        let value = repro.eval(&a[i * k..(i + 1) * k], &b[j..], n, k, repro_opts);
-                        store(&mut c_rows[out_slot], value, opts.streaming != 0);
-                        continue;
-                    }
-                    if row_zero[i] || col_zero[j] {
-                        store(&mut c_rows[out_slot], Binary128::ZERO, opts.streaming != 0);
-                        continue;
-                    }
-                    let entry = i * n + j;
-                    v[0] = u64::from(residues[entry]);
-                    for r_j in 1..num_primes {
-                        let pj = u64::from(primes[r_j]);
-                        let mut t = u64::from(residues[r_j * mn + entry]);
-                        for r_i in 0..r_j {
-                            let diff = (t + pj - (v[r_i] % pj)) % pj;
-                            t = (diff * inv[r_i][r_j]) % pj;
-                        }
-                        v[r_j] = t;
-                    }
-                    let mut x = U256::from_u128(u128::from(v[num_primes - 1]));
-                    for r_j in (0..(num_primes - 1)).rev() {
-                        x = mul_u256_u64(x, u64::from(primes[r_j]));
-                        x = x.wrapping_add(U256::from_u128(u128::from(v[r_j])));
-                    }
-                    let (sign, mag) = if x.cmp_u(half_p) == Ordering::Greater {
-                        (1u32, prod_p.wrapping_sub(x))
-                    } else {
-                        (0u32, x)
-                    };
-                    let exp0 = row_scale[i] + col_scale[j];
-                    let value = round::round_mag(sign, exp0, mag, false, mode);
-                    store(&mut c_rows[out_slot], value, opts.streaming != 0);
-                }
-            }
-        });
-    });
-    fence(opts);
-    Ok(())
 }

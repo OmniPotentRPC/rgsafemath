@@ -2286,13 +2286,7 @@ impl PebayCovState {
         let sy = sqrt_f64(ldexp_f64(self.m2_y, -2 * hy));
         let num = ldexp_f64(self.c_xy, -(hx + hy));
         let r = (num / sx) / sy;
-        if r > 1.0 {
-            1.0
-        } else if r < -1.0 {
-            -1.0
-        } else {
-            r
-        }
+        r.clamp(-1.0, 1.0)
     }
 }
 
@@ -2420,13 +2414,13 @@ pub fn brier_score_certified(probs: &[f64], outcomes: &[f64]) -> f64 {
 pub fn log_loss_certified(probs: &[f64], outcomes: &[f64], eps: f64) -> f64 {
     use crate::repro::ReproAcc;
 
-    if probs.is_empty() || probs.len() != outcomes.len() || !(eps >= 0.0 && eps < 0.5) {
+    if probs.is_empty() || probs.len() != outcomes.len() || !(0.0..0.5).contains(&eps) {
         return f64::NAN;
     }
     let mut acc = ReproAcc::new();
     let one_minus_eps = 1.0 - eps;
     for (&p_raw, &y) in probs.iter().zip(outcomes.iter()) {
-        if !(p_raw >= 0.0 && p_raw <= 1.0) || !(y >= 0.0 && y <= 1.0) {
+        if !(0.0..=1.0).contains(&p_raw) || !(0.0..=1.0).contains(&y) {
             return f64::NAN;
         }
         let p = if eps > 0.0 {

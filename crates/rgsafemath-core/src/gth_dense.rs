@@ -4663,13 +4663,13 @@ pub fn gth_triplet_interval_certify(
     for j in 0..n {
         let mut num_mid = Interval::point(v_mid[j]);
         let mut dnum = sub_up(v_hi[j], v_mid[j]).max(sub_up(v_mid[j], v_lo[j]));
-        for q in 0..n {
+        for (q, &uq) in u.iter().enumerate() {
             if q != j {
                 let idx = j * n + q;
-                num_mid = num_mid + Interval::point(n_mid[idx]) * Interval::point(u[q]);
+                num_mid = num_mid + Interval::point(n_mid[idx]) * Interval::point(uq);
                 let dn = sub_up(n_hi[idx], n_mid[idx]).max(sub_up(n_mid[idx], n_lo[idx]));
                 if dn != 0.0 {
-                    dnum = add_up(dnum, mul_up(dn, u[q]));
+                    dnum = add_up(dnum, mul_up(dn, uq));
                 }
             }
         }
@@ -4757,7 +4757,7 @@ pub fn gth_triplet_interval_certify(
                 any_nonfinite = true;
                 break;
             }
-            if !(wn < w_cand[k]) {
+            if wn >= w_cand[k] {
                 all_strict = false;
             }
             if w_cand[k] > 0.0 {
@@ -4896,9 +4896,9 @@ pub fn graph_laplacian_effective_resistance(
     while head < queue.len() {
         let u_node = queue[head];
         head += 1;
-        for v_node in 0..n {
-            if !visited[v_node] && v_node != u_node && c_sym(u_node, v_node) > 0.0 {
-                visited[v_node] = true;
+        for (v_node, vis) in visited.iter_mut().enumerate() {
+            if !*vis && v_node != u_node && c_sym(u_node, v_node) > 0.0 {
+                *vis = true;
                 queue.push(v_node);
             }
         }
@@ -5427,20 +5427,52 @@ mod tests {
                 );
             }
 
-            // Transpose check: build A^T y_true = b_t and verify solve_transpose recovers y_true.
+            // Transpose HRA check on the same 12-decade stiff matrix with nonnegative RHS b_t > 0:
+            // A u = v => v^T y = u^T b_t holds exactly, and every entry has tiny componentwise
+            // backward residual without diagonal cancellation.
+            let mut b_pos = vec![0.0_f64; n];
+            for (j, slot) in b_pos.iter_mut().enumerate() {
+                *slot = 1.0 + 0.125 * (j as f64);
+            }
+            let y_pos = gth_triplet_solve_transpose(&n_mat, &u, &v, &b_pos, n).unwrap();
+            let mut lhs_acc = ReproAcc::new();
+            let mut rhs_acc = ReproAcc::new();
+            for i in 0..n {
+                assert!(
+                    y_pos[i] >= 0.0 && y_pos[i].is_finite(),
+                    "n={n} i={i} y={}",
+                    y_pos[i]
+                );
+                lhs_acc.add_prod(v[i], y_pos[i]);
+                rhs_acc.add_prod(u[i], b_pos[i]);
+            }
+            let lhs = lhs_acc.finalize();
+            let rhs = rhs_acc.finalize();
+            let cons_rel = (lhs - rhs).abs() / rhs.abs();
+            assert!(
+                cons_rel < 1.0e-13,
+                "trans conservation n={n}: lhs={lhs:e} rhs={rhs:e} rel={cons_rel:e}"
+            );
+
+            // Transpose forward recovery check with well-anchored positive v_pos so fl(b_t)
+            // does not lose digits to RHS rounding before entering solve_transpose.
+            let mut d_diag = vec![0.0_f64; n];
+            let mut v_pos = vec![0.0_f64; n];
+            for i in 0..n {
+                let mut acc = ReproAcc::new();
+                for j in 0..n {
+                    if i != j {
+                        acc.add_prod(n_mat[i * n + j], u[j]);
+                    }
+                }
+                let off_u = acc.finalize();
+                v_pos[i] = v[i].max(0.5 * off_u).max(1.0e-12);
+                acc.add(v_pos[i]);
+                d_diag[i] = acc.finalize() / u[i];
+            }
             let mut y_true = vec![0.0_f64; n];
             for (i, slot) in y_true.iter_mut().enumerate() {
                 *slot = 1.0 + 0.125 * (i as f64);
-            }
-            let mut d_diag = vec![0.0_f64; n];
-            for i in 0..n {
-                let mut s = v[i];
-                for j in 0..n {
-                    if i != j {
-                        s += n_mat[i * n + j] * u[j];
-                    }
-                }
-                d_diag[i] = s / u[i];
             }
             let mut b_t = vec![0.0_f64; n];
             for j in 0..n {
@@ -5453,10 +5485,10 @@ mod tests {
                 }
                 b_t[j] = acc.finalize();
             }
-            let y = gth_triplet_solve_transpose(&n_mat, &u, &v, &b_t, n).unwrap();
+            let y = gth_triplet_solve_transpose(&n_mat, &u, &v_pos, &b_t, n).unwrap();
             for i in 0..n {
                 let rel = (y[i] - y_true[i]).abs() / y_true[i];
-                assert!(rel < 1.0e-11, "trans n={n} i={i}: rel={rel:e}");
+                assert!(rel < 1.0e-12, "trans n={n} i={i}: rel={rel:e}");
             }
         }
     }

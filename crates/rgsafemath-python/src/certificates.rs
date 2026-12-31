@@ -114,7 +114,7 @@ pub fn goal_cert_pcg_refine<'py>(
         nonnegative(tau_mu, "tau_mu")?,
         nonnegative(tau_var, "tau_var")?,
     );
-    let max_rounds = count(max_rounds, "max_rounds")?;
+    let max_rounds: usize = count(max_rounds, "max_rounds")?;
     let (k_mat, l_mat, b_mat) = (
         reals(k_mat, "k_mat")?,
         reals(l_mat, "l_mat")?,

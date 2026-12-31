@@ -47,7 +47,7 @@ use crate::ozaki::{
 };
 use crate::repro::ReproAcc;
 use crate::shared::for_rows;
-use crate::siam::sqrt_f64;
+use crate::siam::{frexp_exp, ldexp_f64, sqrt_f64};
 
 mod triangle;
 
@@ -1389,8 +1389,35 @@ pub fn schur_rank1_update_certified(
                 return Err(SpdFactorError::NonFinite { index: i });
             }
             c_mat[row_start + step] = e_i;
-            let rem =
-                schur_rank1_residual_certified(diag_orig[i], &c_mat[row_start..=row_start + step]);
+            // Exact scaled 2x2 Schur complement `(d2[i] * pivot_d2 - num^2) / pivot_d2`
+            // eliminates `sqrt` and division rounding error when `num^2 ~ d2[i] * pivot_d2`.
+            let rem = if num == 0.0 {
+                d2[i]
+            } else {
+                let d_prev = d2[i];
+                let sh = -((frexp_exp(d_prev) + frexp_exp(pivot_d2)) / 2);
+                let d_s = ldexp_f64(d_prev, sh);
+                let p_s = ldexp_f64(pivot_d2, sh);
+                let n_s = ldexp_f64(num, sh);
+                if !n_s.is_finite() {
+                    0.0
+                } else {
+                    let mut acc = ReproAcc::new();
+                    acc.add_prod(d_s, p_s);
+                    acc.add_prod(n_s, -n_s);
+                    let det = acc.finalize();
+                    if !det.is_finite() {
+                        schur_rank1_residual_certified(
+                            diag_orig[i],
+                            &c_mat[row_start..=row_start + step],
+                        )
+                    } else if det <= 0.0 {
+                        0.0
+                    } else {
+                        ldexp_f64(det / p_s, -sh)
+                    }
+                }
+            };
             if !rem.is_finite() {
                 return Err(SpdFactorError::NonFinite { index: i });
             }
@@ -1507,10 +1534,11 @@ mod ozaki_dpp_tests {
     #[test]
     fn schur_rank1_residual_handles_exact_and_near_duplicates() {
         assert_eq!(schur_rank1_residual_certified(1.0, &[1.0]), 0.0);
-        // Near-duplicate: 1.0 - (1.0 - 1e-12)^2 = 2e-12 - 1e-24.
-        let c = 1.0 - 1.0e-12;
+        // Near-duplicate with exact dyadic perturbation: 1.0 - (1.0 - 2^-40)^2 = 2*2^-40 - 2^-80.
+        let eps = ldexp_f64(1.0, -40);
+        let c = 1.0 - eps;
         let rem = schur_rank1_residual_certified(1.0, &[c]);
-        let expected = 2.0e-12 - 1.0e-24;
+        let expected = 2.0 * eps - eps * eps;
         assert!((rem - expected).abs() <= 4.0 * unit_roundoff() * expected);
         // Over-subtraction clamps strictly to 0.0 (non-negative guard).
         assert_eq!(schur_rank1_residual_certified(1.0, &[1.0 + 1e-15]), 0.0);
@@ -1542,8 +1570,10 @@ mod ozaki_dpp_tests {
         assert!((res.gains[1] - 1.0).abs() <= 4.0 * unit_roundoff());
         assert!((res.log_det - ln_certified(4.0)).abs() <= 4.0 * unit_roundoff());
 
-        // 3D near-duplicate with true tiny residual 1e-12 is accurately recovered and selected 3rd.
-        let feat3 = [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [1.0, 0.0, 1.0e-6]];
+        // 3D near-duplicate with exact dyadic residual 2^-40 / (1 + 2^-40) ~ 9.095e-13 is recovered to < 4 ULP.
+        let eps = ldexp_f64(1.0, -20);
+        let eps2 = eps * eps;
+        let feat3 = [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [1.0, 0.0, eps]];
         let mut k3 = vec![0.0; 9];
         for i in 0..3 {
             for j in 0..3 {
@@ -1554,8 +1584,9 @@ mod ozaki_dpp_tests {
         }
         let r3 = dpp_greedy_map_certified(&k3, 3, StorageOrder::RowMajor, 3, 0.0).unwrap();
         assert_eq!(r3.selected, vec![1, 2, 0]);
-        // Item 2 has L_22 = 1 + 1e-12 (> 1.0), selected second; item 0 then has residual ~1e-12.
-        assert!((r3.gains[2] - 1.0e-12).abs() <= 1.0e-17);
+        // Item 2 has L_22 = 1 + 2^-40 (> 1.0), selected second; item 0 then has exact residual eps2 / (1 + eps2).
+        let expected_gain = eps2 / (1.0 + eps2);
+        assert!((r3.gains[2] - expected_gain).abs() <= 4.0 * unit_roundoff() * expected_gain);
     }
 
     #[test]

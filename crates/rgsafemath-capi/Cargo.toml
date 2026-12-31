@@ -25,6 +25,7 @@ par = ["rgsafemath-core/par"]
 capi = []
 
 [dependencies]
+rgsafemath-algo = { workspace = true }
 rgsafemath-core = { workspace = true, features = ["std"] }
 
 [package.metadata.capi.header]
@@ -40,6 +41,10 @@ asset = [
     { from = "../../include/rgsafemath_exact.hpp", to = "" },
     { from = "../../include/rgsafemath_gram.h", to = "" },
     { from = "../../include/rgsafemath_gram.hpp", to = "" },
+    { from = "../../include/rgsafemath_geometry.hpp", to = "" },
+    { from = "../../include/rgsafemath_lanes.hpp", to = "" },
+    { from = "../../include/rgsafemath_lanes_body.hpp", to = "" },
+    { from = "../../include/rgsafemath_lanes_each.hpp", to = "" },
     { from = "../../include/rgsafemath_log.hpp", to = "" },
     { from = "../../include/rgsafemath_scalar.hpp", to = "" },
     { from = "../../include/rgsafemath_solve.hpp", to = "" },

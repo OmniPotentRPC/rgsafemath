@@ -1,7 +1,7 @@
 project(
   'rgsafemath',
   'c', 'cpp',
-  version: '0.25.0',
+  version: '0.26.0',
   license: 'MIT',
   meson_version: '>=1.1.0',
   default_options: [
@@ -16,7 +16,13 @@ rgsafemath_scalar_inc = include_directories('include')
 rgsafemath_scalar_header = files('include/rgsafemath_scalar.hpp')
 rgsafemath_exp_header = files('include/rgsafemath_exp.h')
 rgsafemath_exact_header = files('include/rgsafemath_exact.hpp')
-rgsafemath_scalar_headers = rgsafemath_scalar_header + files('include/rgsafemath_log.hpp') + rgsafemath_exact_header + rgsafemath_exp_header
+rgsafemath_scalar_headers = rgsafemath_scalar_header + files(
+  'include/rgsafemath_log.hpp',
+  'include/rgsafemath_geometry.hpp',
+  'include/rgsafemath_lanes.hpp',
+  'include/rgsafemath_lanes_body.hpp',
+  'include/rgsafemath_lanes_each.hpp',
+) + rgsafemath_exact_header + rgsafemath_exp_header
 rgsafemath_scalar_dep = declare_dependency(
   include_directories: rgsafemath_scalar_inc,
   version: meson.project_version(),
@@ -41,6 +47,26 @@ if get_option('build_tests')
     test('scalar_' + fn, scalar_test)
   endforeach
   if meson.get_compiler('cpp').get_id() in ['gcc', 'clang']
+    header_tests = {
+      'geometry': [],
+      'lanes': [],
+      'lanes_each': [],
+      'lanes_one': ['-DRGSAFEMATH_LANES_SCALAR'],
+    }
+    if host_machine.cpu_family() == 'x86_64'
+      # With this instruction the compiler can fuse a product into the sum after it.
+      header_tests += {'lanes_one_fma': ['-DRGSAFEMATH_LANES_SCALAR', '-mfma']}
+    endif
+    foreach name, args : header_tests
+      header_test = executable(
+        name + '_test',
+        files('tests/' + (name.startswith('lanes_one') ? 'lanes' : name) + '_test.cpp'),
+        cpp_args: ['-O3', '-ffp-contract=fast'] + args,
+        include_directories: include_directories('tests'),
+        dependencies: rgsafemath_scalar_dep,
+      )
+      test(name, header_test)
+    endforeach
     # Compile arguments only. Linking with the flag flushes subnormals.
     foreach name, flag : {'strict': [], 'fast': '-ffast-math', 'unsafe': '-funsafe-math-optimizations'}
       fast_math_test = executable(
@@ -279,6 +305,15 @@ if get_option('build_tests')
     dependencies: [rgsafemath_dep],
   )
   test('rounded_solve', rounded_solve_test)
+  if host_machine.cpu_family() == 'x86_64' and cpp.get_id() in ['gcc', 'clang']
+    rounded_solve_fma_test = executable(
+      'rounded_solve_fma_test',
+      files('tests/rounded_solve_test.cpp'),
+      cpp_args: ['-O3', '-ffp-contract=fast', '-mfma', '-mtune=haswell'],
+      dependencies: [rgsafemath_dep],
+    )
+    test('rounded_solve_fma', rounded_solve_fma_test)
+  endif
 
   rounded_eigen_test = executable(
     'rounded_eigen_test',
@@ -289,6 +324,21 @@ if get_option('build_tests')
   test('rounded_eigen', rounded_eigen_test)
 
   if cpp.get_id() in ['gcc', 'clang']
+    inline_tests = {'inline': []}
+    if host_machine.cpu_family() == 'x86_64'
+      # With this instruction the compiler can fuse a product into the sum after it. GCC does so
+      # in a chain of sums only when it tunes for a processor that gains from it.
+      inline_tests += {'inline_fma': ['-mfma', '-mtune=haswell']}
+    endif
+    foreach name, args : inline_tests
+      inline_test = executable(
+        name + '_test',
+        files('tests/inline_test.cpp'),
+        cpp_args: ['-O3', '-ffp-contract=fast'] + args,
+        dependencies: [rgsafemath_dep],
+      )
+      test(name, inline_test)
+    endforeach
     rounded_fast_math_test = executable(
       'rounded_fast_math_test',
       files('tests/rounded_fast_math_test.cpp'),
@@ -358,7 +408,14 @@ if get_option('build_tests')
     endforeach
   endif
 
-  ucx_dep = dependency('ucx', version: '>=1.10', required: get_option('with_ucx'))
+  # UCX public headers expand signed/unsigned ternary macros.
+  # Keep -Werror on our code when the dependency lives in a prefix.
+  ucx_dep = dependency(
+    'ucx',
+    version: '>=1.10',
+    required: get_option('with_ucx'),
+    include_type: 'system',
+  )
   if ucx_dep.found()
     ucx_test = executable(
       'ucx_collectives_test',

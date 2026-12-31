@@ -82,6 +82,34 @@ def test_rows_return_the_bits_of_the_vector_kernels():
         np.testing.assert_allclose(np.exp(softmax).sum(axis=1), np.full(rows, float(width > 0)))
 
 
+def test_repro_dot_rows_have_the_bits_of_repro_dot():
+    rng = np.random.default_rng(20261231)
+    for rows, width in [(1, 5), (7, 17), (3, 1), (4, 0), (0, 4)]:
+        x, y = rng.standard_normal((2, rows, width)) * 1e9
+        vector = rng.standard_normal(width)
+        want = np.array([sm.repro_dot(a, b) for a, b in zip(x, y, strict=True)], dtype=np.float64)
+        np.testing.assert_array_equal(sm.repro_dot_rows(x, y), want)
+        want = np.array([sm.repro_dot(a, vector) for a in x], dtype=np.float64)
+        np.testing.assert_array_equal(sm.repro_dot_rows_broadcast(x, vector), want)
+
+
+def test_rows_refuse_other_shapes_and_fill_a_given_array():
+    x = np.arange(6.0).reshape(2, 3)
+    out = np.empty(2)
+    for kernel in (sm.sum2_rows, sm.mean2_rows, sm.log_sum_exp_rows, sm.log_softmax_rows):
+        np.testing.assert_array_equal(kernel(x[0]), kernel(x[:1]))
+        with pytest.raises(ValueError, match="values must be a 1-D or 2-D array, got 3-D"):
+            kernel(x[None])
+        with pytest.raises(ValueError, match="out"):
+            kernel(x, out=np.empty(5))
+    for kernel in (sm.dot2_rows, sm.repro_dot_rows):
+        assert kernel(x, x, out=out) is out
+        assert out.tolist() == [5.0, 50.0]
+        with pytest.raises(ValueError, match="x and y must have identical shapes"):
+            kernel(x, x.T)
+    assert sm.log_softmax_rows(x, out=x) is x
+
+
 def test_sum2_and_dot2_cancellation():
     x = np.array([1e16, 1.0, -1e16, 2.0], dtype=np.float64)
     y = np.array([1.0, 3.0, 1.0, 2.0], dtype=np.float64)

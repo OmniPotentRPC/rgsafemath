@@ -33,8 +33,9 @@
 use crate::accurate;
 use crate::eft::{Sum2, fma_dispatch, fma_f64, two_prod_fma};
 use crate::lanes::{
-    Kernel, Lanes, Table32, Table128, TableLanes, fast_two_sum, map_slice, map_slice_inplace,
-    map_slice_parallel, map_slice_switch, map_switch_parallel, sign_not, sign_or, two_sum,
+    Kernel, Kernel2, Lanes, Table32, Table128, TableLanes, fast_two_sum, map_slice,
+    map_slice_inplace, map_slice_parallel, map_slice_switch, map_slice2, map_switch_parallel,
+    sign_not, sign_or, two_sum,
 };
 use crate::wide_sum::exact_sum_of;
 
@@ -1037,6 +1038,97 @@ const ATAN_TABLE_HI_LO: [(u64, u64); 33] = [
     (0x3fe8_9ff5_ff57_f1f8, 0xbc85_5b9a_5e17_7a1b),
     (0x3fe9_21fb_5444_2d18, 0x3c81_a626_3314_5c07),
 ];
+
+/// `atan((2 j + 1) / 64)` for `j = 0..32`, as in [`ATAN_TABLE_HI_LO`].
+const ATAN_ODD_HI_LO: [(u64, u64); 32] = [
+    (0x3f8f_ff55_5bbb_729b, 0xbc22_20c3_9d4d_ff50),
+    (0x3fa7_fb81_8430_da2a, 0xbc08_6ef8_f794_f105),
+    (0x3fb3_f59f_0e7c_559d, 0x3c5a_c4ce_285d_f847),
+    (0x3fbb_e39e_be6f_07c3, 0x3c5f_7b8f_29a0_5987),
+    (0x3fc1_e1fa_fb04_3727, 0xbc4b_4859_14da_cf8c),
+    (0x3fc5_c981_1e3e_c26a, 0xbc50_54ab_2c01_0f3d),
+    (0x3fc9_a6a8_e96c_8626, 0x3c4c_f601_e7b4_348e),
+    (0x3fcd_77d5_df20_5736, 0x3c6c_648d_1534_597e),
+    (0x3fd0_9dc5_97d8_6362, 0x3c76_2e47_390c_b865),
+    (0x3fd2_7837_2057_ef46, 0xbc70_77cd_d36d_fc81),
+    (0x3fd4_4aa4_36c2_af0a, 0xbc75_d5e4_3c55_b3ba),
+    (0x3fd6_1484_0309_cfe2, 0xbc7a_7257_1571_1f00),
+    (0x3fd7_d560_4b63_b3f7, 0x3c76_9c88_5c2b_249a),
+    (0x3fd9_8cd5_454d_6b18, 0x3c79_e6c9_88fd_0a77),
+    (0x3fdb_3a91_1da6_5c6c, 0x3c7a_e187_b1ca_5040),
+    (0x3fdc_de53_432c_1351, 0xbc7a_2cfa_4418_f1ad),
+    (0x3fde_77eb_7f17_5a34, 0x3c70_e53d_c1bf_3435),
+    (0x3fe0_039c_73c1_a40c, 0xbc8b_32c9_49c9_d593),
+    (0x3fe0_c614_5b5b_43da, 0x3c59_74fa_13b5_404f),
+    (0x3fe1_835a_88be_7c13, 0x3c8c_621c_ec00_c301),
+    (0x3fe2_3b71_e2cc_9e6a, 0x3c6c_421c_9f38_224e),
+    (0x3fe2_ee62_8406_cbca, 0x3c8c_5d5e_9ff0_cf8d),
+    (0x3fe3_9c39_1cd4_171a, 0xbc82_3043_31d8_bf46),
+    (0x3fe4_4506_5b79_5b56, 0xbc7f_76d0_163f_79c8),
+    (0x3fe4_e8de_5bb6_ec04, 0x3c84_a33d_beb3_796c),
+    (0x3fe5_87d8_1f73_2fbb, 0xbc75_e5c9_d8c5_a950),
+    (0x3fe6_220d_115d_7b8e, 0xbc62_b785_350e_e8c1),
+    (0x3fe6_b798_920b_3d99, 0xbc8a_8038_6188_c50e),
+    (0x3fe7_4897_8fba_8e0f, 0x3c47_b2a6_1658_84a1),
+    (0x3fe7_d528_289f_a093, 0x3c85_6082_1e2f_3aa9),
+    (0x3fe8_5d69_576c_c2c5, 0x3c66_b66e_7fc8_b8c3),
+    (0x3fe8_e17a_a99c_c05e, 0xbc7e_c182_ab04_2f61),
+];
+
+/// The Taylor expansion of `atan` about `a = i / 64`.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct AtanRow {
+    /// `atan(a)`, high and low part.
+    angle: (f64, f64),
+    /// `1 / (1 + a^2)`, high and low part.
+    slope: (f64, f64),
+    /// Coefficients of the powers 2 to 10.
+    rest: [f64; 9],
+}
+
+/// The derivative `1 / (1 + (a + t)^2)` has coefficients `g` with
+/// `(1 + a^2) g[k] + 2 a g[k - 1] + g[k - 2] = 0`.
+const fn atan_rows() -> [AtanRow; 65] {
+    let empty = AtanRow {
+        angle: (0.0, 0.0),
+        slope: (0.0, 0.0),
+        rest: [0.0; 9],
+    };
+    let mut rows = [empty; 65];
+    let mut i = 0;
+    while i <= 64 {
+        let (hi, lo) = if i % 2 == 0 {
+            ATAN_TABLE_HI_LO[i / 2]
+        } else {
+            ATAN_ODD_HI_LO[i / 2]
+        };
+        let a = i as f64 / 64.0;
+        let one = 1.0 + a * a; // exact
+        let slope = 1.0 / one;
+        // `one` has 13 bits, so both products with the halves of `slope` are exact.
+        let top = f64::from_bits(slope.to_bits() & !0xffff);
+        let left = (1.0 - top * one) - (slope - top) * one;
+        let mut rest = [0.0; 9];
+        let (mut before, mut last) = (0.0, slope);
+        let mut k = 0;
+        while k < 9 {
+            let next = -(2.0 * a * last + before) / one;
+            rest[k] = next / (k + 2) as f64;
+            (before, last) = (last, next);
+            k += 1;
+        }
+        rows[i] = AtanRow {
+            angle: (f64::from_bits(hi), f64::from_bits(lo)),
+            slope: (slope, left / one),
+            rest,
+        };
+        i += 1;
+    }
+    rows
+}
+
+static ATAN_ROWS: [AtanRow; 65] = atan_rows();
 
 /// [`EXP2_TABLE_HI_LO`] in the layouts that the lanes read.
 static EXP2: Table32 = Table32::new(&EXP2_TABLE_HI_LO);
@@ -2427,27 +2519,6 @@ pub fn acos_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
     map_switch_parallel::<AcosSmall, AcosOuter, AcosGap, Acos>(xs, out);
 }
 
-// An unrounded atan of min(|y|, |x|) / max(|y|, |x|). Entry 32
-// uses the scalar table when any ratio in the vector needs it.
-struct AtanUnitPair;
-
-impl Kernel<2> for AtanUnitPair {
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        atan_fast(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 2] {
-        let (hi, lo) = atan_unit_dd(x);
-        [hi, lo]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 2] {
-        let (hi, lo) = atan_unit_hi_lo(x);
-        [hi, lo]
-    }
-}
-
 #[inline(always)]
 fn atan2_ratio(y: f64, x: f64) -> f64 {
     let (a, b) = (abs_f64(y), abs_f64(x));
@@ -2558,35 +2629,164 @@ fn atan2_finish(y: f64, x: f64, q: f64, angle: (f64, f64)) -> f64 {
     copysign_f64(value, y)
 }
 
+static PI_HI: [u64; 2] = [0, (2.0 * PI_2_HI).to_bits()];
+static PI_LO: [u64; 2] = [0, (2.0 * PI_2_LO).to_bits()];
+
+/// A quadrant turns the angle `a` of the first octant into `base + a` or `base - a`.
+#[repr(C, align(32))]
+struct Quadrant {
+    base: (f64, f64),
+    sign: u64,
+}
+
+/// Bit 0 of the index is `|y| > |x|`, bit 1 is `x < 0`.
+static QUADRANTS: [Quadrant; 4] = [
+    Quadrant {
+        base: (0.0, 0.0),
+        sign: 0,
+    },
+    Quadrant {
+        base: (PI_2_HI, PI_2_LO),
+        sign: 1 << 63,
+    },
+    Quadrant {
+        base: (2.0 * PI_2_HI, 2.0 * PI_2_LO),
+        sign: 1 << 63,
+    },
+    Quadrant {
+        base: (PI_2_HI, PI_2_LO),
+        sign: 0,
+    },
+];
+
+/// A midpoint is near when a low part larger by this factor would round to a neighbour.
+const MIDPOINT_BAND: f64 = 1.0 + 1.0 / 512.0;
+
+/// Four-quadrant arctangent of ordinary operands, with one rounding.
+///
+/// The operands are reduced about `a = i / 32`, and `atan(z) + atan(a)` joins the multiple of
+/// `pi / 2` before the sum is rounded. The series through `z^11` leaves `|z|^13 / 13` with
+/// `|z| <= 1 / 63`, below `2^-74` of `z`. Its other terms are rounded in binary64 and stay
+/// below `2^-65` of the angle. The band next to a midpoint is four times wider than that.
+struct Atan2;
+
+impl Kernel2 for Atan2 {
+    #[inline(always)]
+    fn eval<L: Lanes + TableLanes>(y: L, x: L) -> (L, L) {
+        const SMALLEST: u64 = (1023 - 900) << 52;
+        const LARGEST: u64 = (1023 + 900) << 52;
+        const FLATTEST: u64 = (1023 - 27) << 52;
+        const LAST: f64 = 31.0 / 32.0;
+        let (ay, ax) = (y.abs(), x.abs());
+        // Bit patterns order the magnitudes, with NaN and infinity above every number.
+        let swapped = ax.sub_bits_lanes(ay).shr_bits::<63>();
+        let left = x.shr_bits::<63>();
+        let larger = L::blend(swapped, ax, ay);
+        let inside = larger.sub_bits(SMALLEST).ult_bit(LARGEST - SMALLEST);
+        // A lane left to the scalar path computes with ones and raises no exception.
+        let one = L::splat(1.0);
+        let d = L::blend(inside, one, larger);
+        let n = L::blend(inside, one, L::blend(swapped, ay, ax));
+        let q = n / d;
+        let steep = q
+            .sub_bits(FLATTEST)
+            .ult_bit(1.0_f64.to_bits() + 1 - FLATTEST);
+        let ordinary = inside.and(steep);
+
+        let nearest = L::blend(q.ult_bit(LAST.to_bits()), L::splat(LAST), q);
+        let shift = L::splat(6_755_399_441_055_744.0);
+        let index = nearest.fma(L::splat(32.0), shift);
+        let a = (index - shift) * L::splat(1.0 / 32.0);
+        let num = (-a).fma(d, n);
+        let (p, p_low) = a.two_prod(n);
+        let (den, den_low) = fast_two_sum(d, p);
+        let r = one / den;
+        let z = num * r;
+        let z_low = ((-z).fma(den, num) - z * (den_low + p_low)) * r;
+        let w = z * z;
+        let head = w.fma(L::splat(1.0 / 5.0), L::splat(-1.0 / 3.0));
+        let tail = w.fma(L::splat(-1.0 / 11.0), L::splat(1.0 / 9.0));
+        let series = (w * w).fma(w.fma(tail, L::splat(-1.0 / 7.0)), head);
+        let rest = (z * w).fma(series, z_low);
+
+        let (ah, al) = L::lookup32(index, &ATAN32);
+        let turned = swapped.add_bits(left);
+        let base = L::blend(swapped, L::pick(left, &PI_HI), L::splat(PI_2_HI));
+        let base_low = L::blend(swapped, L::pick(left, &PI_LO), L::splat(PI_2_LO));
+        // Each sum starts from zero or from its largest term.
+        let (s, e) = fast_two_sum(base, ah.negate_by_bit(turned, 0));
+        let (t, f) = fast_two_sum(s, z.negate_by_bit(turned, 0));
+        let low = (rest + al).negate_by_bit(turned, 0) + ((e + f) + base_low);
+        let (hi, lo) = fast_two_sum(t, low);
+        let moved = hi + lo * L::splat(MIDPOINT_BAND);
+        let settled = moved.sub_bits_lanes(hi).ult_bit(1);
+        (hi.negate_by_bit(y, 63), ordinary.and(settled))
+    }
+    #[inline(always)]
+    fn scalar(y: f64, x: f64) -> f64 {
+        crate::siam::atan2_certified(y, x)
+    }
+}
+
+/// The angle that [`Atan2`] gives, from the Taylor expansion about `a = i / 64`.
+///
+/// One operand at a time a table row costs less than a second division. The power 11 leaves
+/// `2^-77 / 11`, below `2^-73` of the angle, and rounding stays below `2^-65` of it.
 #[inline(always)]
-pub(crate) fn atan2_finite(y: f64, x: f64) -> f64 {
+pub(crate) fn atan2_expanded(y: f64, x: f64) -> Option<f64> {
+    let (ay, ax) = (abs_f64(y), abs_f64(x));
+    let swapped = ay > ax;
+    // One of the two limits refuses a NaN, which the selections below drop.
+    if !(ay < pow2_normal(900) && ax < pow2_normal(900)) {
+        return None;
+    }
+    let n = if ay < ax { ay } else { ax };
+    let d = if ay > ax { ay } else { ax };
+    if !(d > pow2_normal(-900) && n > d * pow2_normal(-27)) {
+        return None;
+    }
+    let r = 1.0 / d;
+    let q = n * r;
+    let shift = 6_755_399_441_055_744.0;
+    let index = fma_f64(q, 64.0, shift);
+    let row = &ATAN_ROWS[(index.to_bits() & 127) as usize];
+    let t = q - (index - shift) * (1.0 / 64.0);
+    let q_low = fma_f64(-q, d, n) * r;
+    let c = &row.rest;
+    let w = t * t;
+    let v = w * w;
+    let (c2, c4) = (fma_f64(t, c[1], c[0]), fma_f64(t, c[3], c[2]));
+    let (c6, c8) = (fma_f64(t, c[5], c[4]), fma_f64(t, c[7], c[6]));
+    let curve = fma_f64(v, fma_f64(v, c[8], fma_f64(w, c8, c6)), fma_f64(w, c4, c2));
+    let line = t * row.slope.0;
+    let line_low = fma_f64(t, row.slope.0, -line);
+    let slope = fma_f64(2.0 * t, c[0], row.slope.0);
+    let rest = fma_f64(
+        w,
+        curve,
+        fma_f64(q_low, slope, fma_f64(t, row.slope.1, line_low)),
+    );
+
+    let quadrant = &QUADRANTS[usize::from(swapped) + 2 * usize::from(x < 0.0)];
+    let turn = |v: f64| f64::from_bits(v.to_bits() ^ quadrant.sign);
+    // Each sum starts from zero or from its largest term.
+    let (s, e) = fast_two_sum(quadrant.base.0, turn(row.angle.0));
+    let (z, f) = fast_two_sum(s, turn(line));
+    let low = turn(rest + row.angle.1) + ((e + f) + quadrant.base.1);
+    let (hi, lo) = fast_two_sum(z, low);
+    (hi + lo * MIDPOINT_BAND == hi).then(|| copysign_f64(hi, y))
+}
+
+#[inline(always)]
+pub(crate) fn atan2_careful(y: f64, x: f64) -> f64 {
     let q = atan2_ratio(y, x);
     atan2_finish(y, x, q, atan_unit_hi_lo(q))
 }
 
-fn atan2_chunk(ys: &[f64], xs: &[f64], out: &mut [f64]) {
-    let n = ys.len();
-    let mut ratios = [0.0; 32];
-    let mut low = [0.0; 32];
-    for i in 0..n {
-        if xs[i].is_finite() && xs[i] != 0.0 && ys[i].is_finite() {
-            ratios[i] = atan2_ratio(ys[i], xs[i]);
-        }
-    }
-    map_slice::<AtanUnitPair, 2>(&ratios[..n], [out, &mut low[..n]]);
-    for i in 0..n {
-        out[i] = if xs[i].is_finite() && xs[i] != 0.0 && ys[i].is_finite() {
-            atan2_finish(ys[i], xs[i], ratios[i], (out[i], low[i]))
-        } else {
-            crate::siam::atan2_certified(ys[i], xs[i])
-        };
-    }
-}
-
 /// `out[i] = atan2_certified(ys[i], xs[i])`, with the same bits.
 ///
-/// Each vector shares the arctangent table. Signed axes and non-finite
-/// operands take the scalar special cases without changing other lanes.
+/// A lane on an axis, near a rounding midpoint or without a finite value takes the scalar
+/// path and leaves the other lanes unchanged.
 ///
 /// # Panics
 /// If the slices differ in length.
@@ -2596,12 +2796,7 @@ pub fn atan2_certified_slice(ys: &[f64], xs: &[f64], out: &mut [f64]) {
         ys.len() == xs.len() && ys.len() == out.len(),
         "slice lengths differ"
     );
-    let mut i = 0;
-    while i < ys.len() {
-        let n = (ys.len() - i).min(32);
-        atan2_chunk(&ys[i..i + n], &xs[i..i + n], &mut out[i..i + n]);
-        i += n;
-    }
+    map_slice2::<Atan2>(ys, xs, out);
 }
 
 /// [`atan2_certified_slice`] with the same bits. Threads of the pool share a slice that takes
@@ -2859,6 +3054,52 @@ mod tests {
         let mut out = [0.0; 65];
         atan2_certified_slice(&[y; 65], &[x; 65], &mut out);
         assert_eq!(out, [2.0 * expected; 65]);
+    }
+
+    #[test]
+    fn one_division_gives_the_angle_of_the_refined_path() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut unsettled = 0;
+        const COUNT: usize = 400_000;
+        for k in 0..COUNT {
+            let fraction = |bits: u64| f64::from_bits((bits >> 12) | 0x3ff0_0000_0000_0000);
+            // Ratios of all sizes up to 2^-26, then those next to the table steps.
+            let x = fraction(next()) * pow2_normal((next() % 1600) as i32 - 800);
+            let ratio = if k % 2 == 0 {
+                fraction(next()) * pow2_normal(-((next() % 26) as i32) - 1)
+            } else {
+                ((next() % 65) as f64 + 1.0e-9 * (fraction(next()) - 1.5)) * (1.0 / 64.0)
+            };
+            let (a, b) = if next() % 2 == 0 {
+                (x * ratio, x)
+            } else {
+                (x, x * ratio)
+            };
+            let y = if next() % 2 == 0 { a } else { -a };
+            let x = if next() % 2 == 0 { b } else { -b };
+            let (angle, settled) = Atan2::eval(y, x);
+            let expected = atan2_careful(y, x).to_bits();
+            if let Some(angle) = atan2_expanded(y, x) {
+                assert_eq!(angle.to_bits(), expected, "{y:e} {x:e}");
+            }
+            if settled.to_bits() == 0 {
+                unsettled += 1;
+            } else {
+                assert_eq!(
+                    angle.to_bits(),
+                    atan2_careful(y, x).to_bits(),
+                    "{y:e} {x:e}"
+                );
+            }
+        }
+        // Rows on an axis and those next to a midpoint are rare.
+        assert!(unsettled < COUNT / 20, "{unsettled}");
     }
 
     #[test]

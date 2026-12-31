@@ -9,7 +9,10 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 [ "$#" -gt 0 ] || set -- "${CXX:-c++}"
-headers=${RGSAFEMATH_HEADERS:-$(cd "$root/include" && ls)}
+# rgsafemath_lanes.hpp includes these two parts, once for each set of lanes.
+parts='-e rgsafemath_lanes_body.hpp -e rgsafemath_lanes_each.hpp'
+# shellcheck disable=SC2086
+headers=${RGSAFEMATH_HEADERS:-$(cd "$root/include" && ls | grep -v $parts)}
 warnings='-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror'
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT

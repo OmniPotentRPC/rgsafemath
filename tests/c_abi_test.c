@@ -111,6 +111,8 @@ static int check_rounding_modes(void) {
     return EXIT_SUCCESS;
 }
 
+static int check_assignment(void);
+
 int main(void) {
     CHECK(check_rounding_modes() == EXIT_SUCCESS);
     rgsafemath_version_t ver = rgsafemath_abi_version();
@@ -172,6 +174,22 @@ int main(void) {
     CHECK(fabs(rgsafemath_asin_certified(0.5) - asin(0.5)) < 1e-15);
     CHECK(fabs(rgsafemath_acos_certified(0.5) - acos(0.5)) < 1e-15);
     CHECK(fabs(rgsafemath_atan2_certified(1.0, 1.0) - atan2(1.0, 1.0)) < 1e-15);
+    /* atan2(1, -3) and atan2(-2, 5) to 40 digits, rounded to binary64. */
+    CHECK(rgsafemath_atan2_certified(1.0, -3.0) == 2.8198420991931510);
+    CHECK(rgsafemath_atan2_certified(-2.0, 5.0) == -0.38050637711236490);
+    CHECK(rgsafemath_atan2_certified(0.0, -1.0) == 3.14159265358979323846);
+    {
+        /* The three axes, and the same turned a quarter about z. */
+        const double h[9] = {0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0};
+        const double want[9] = {0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0};
+        double rotation[9], lambda = 0.0;
+        CHECK(rgsafemath_frame_kabsch_rotation(h, rotation, &lambda) == RGSAFEMATH_OK);
+        for (size_t i = 0; i < 9; ++i) CHECK(fabs(rotation[i] - want[i]) <= 1e-15);
+        CHECK(fabs(lambda - 3.0) <= 1e-15);
+        CHECK(rgsafemath_frame_kabsch_rotation(h, rotation, NULL) == RGSAFEMATH_OK);
+        CHECK(rgsafemath_frame_kabsch_rotation(NULL, rotation, NULL) == RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_frame_kabsch_rotation(h, NULL, NULL) == RGSAFEMATH_ERR_INVALID_ARG);
+    }
     CHECK(fabs(rgsafemath_half_minus_atan_over_pi(1.0e15) - 1.0 / (3.14159265358979323846 * 1.0e15)) < 1e-29);
 
     /* v0.2.0 AAA/Mobius & Sollya special functions */
@@ -787,6 +805,40 @@ int main(void) {
         CHECK(bwd < 1.0e-12);
     }
 
+    /* The product in working precision: 2 A B + C with a gap below each column of C, then the
+     * transposed operands, an unread old C and the refusals. */
+    {
+        /* A = [[1, 3, 5], [2, 4, 6]], B = [[1, 2], [0, -1], [3, 1]], A B = [[16, 4], [20, 6]]. */
+        const double a[6] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+        const double b[6] = {1.0, 0.0, 3.0, 2.0, -1.0, 1.0};
+        const double a_t[6] = {1.0, 3.0, 5.0, 2.0, 4.0, 6.0};
+        const double b_t[6] = {1.0, 2.0, 0.0, -1.0, 3.0, 1.0};
+        double c[6] = {1.0, 1.0, -7.0, 1.0, 1.0, -7.0};
+        CHECK(rgsafemath_gemm_plain(0, 0, 2, 2, 3, 2.0, a, 2, b, 3, 1.0, c, 3) == RGSAFEMATH_OK);
+        CHECK(c[0] == 33.0 && c[1] == 41.0 && c[2] == -7.0);
+        CHECK(c[3] == 9.0 && c[4] == 13.0 && c[5] == -7.0);
+        c[0] = NAN;
+        CHECK(rgsafemath_gemm_plain(1, 1, 2, 2, 3, 1.0, a_t, 3, b_t, 2, 0.0, c, 2) ==
+              RGSAFEMATH_OK);
+        CHECK(c[0] == 16.0 && c[1] == 20.0 && c[2] == 4.0 && c[3] == 6.0);
+        CHECK(rgsafemath_gemm_plain(0, 0, 2, 2, 3, 0.0, NULL, 2, NULL, 3, 0.0, c, 2) ==
+              RGSAFEMATH_OK);
+        CHECK(c[0] == 0.0 && c[3] == 0.0);
+        CHECK(rgsafemath_gemm_plain(0, 0, 0, 2, 3, 1.0, NULL, 1, NULL, 3, 0.0, NULL, 1) ==
+              RGSAFEMATH_OK);
+        CHECK(rgsafemath_gemm_plain(2, 0, 2, 2, 3, 1.0, a, 2, b, 3, 0.0, c, 2) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_gemm_plain(0, 0, 2, 2, 3, 1.0, a, 1, b, 3, 0.0, c, 2) ==
+              RGSAFEMATH_ERR_SHAPE);
+        CHECK(rgsafemath_gemm_plain(0, 0, 2, 2, 3, 1.0, NULL, 2, b, 3, 0.0, c, 2) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_gemm_plain(0, 0, 2, 2, 2, 1.0, c, 2, b, 3, 0.0, c, 2) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_gemm_plain(0, 0, 2, 2, SIZE_MAX, 1.0, a, 2, b, SIZE_MAX, 0.0, c, 2) ==
+              RGSAFEMATH_ERR_SHAPE);
+        CHECK(c[0] == 0.0 && c[3] == 0.0);
+    }
+
     /* v0.10.0: column-major (_cm) APIs, batched blue_norm2_rows, and sub-1e-154 angles */
     {
         /* A (2x3) = [[1e8, 2.0, -1e8], [1.0, 3.0, 4.0]] in column-major order */
@@ -1016,6 +1068,26 @@ int main(void) {
         CHECK(rgsafemath_proves_positive_definite_packed(a3_packed, 3, 0.0, &proved) ==
                   RGSAFEMATH_OK &&
               proved == 1);
+        const double floor3_ok[3] = {1.0, 1.0, 1.0};
+        const double floor3_bad[3] = {1.0, 1.0, 12.0};
+        const double a3_dense[9] = {4.0, 2.0, -2.0, 2.0, 5.0, 1.0, -2.0, 1.0, 11.0};
+        CHECK(rgsafemath_proves_noise_floor(
+                  a3_dense, 3, RGSAFEMATH_ORDER_COL_MAJOR, floor3_ok, &proved) ==
+                  RGSAFEMATH_OK &&
+              proved == 1);
+        CHECK(rgsafemath_proves_noise_floor(
+                  a3_dense, 3, RGSAFEMATH_ORDER_COL_MAJOR, floor3_bad, &proved) ==
+                  RGSAFEMATH_OK &&
+              proved == 0);
+        CHECK(rgsafemath_proves_noise_floor(
+                  a3_dense, 3, RGSAFEMATH_ORDER_COL_MAJOR, NULL, &proved) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_proves_noise_floor_packed(a3_packed, 3, floor3_ok, &proved) ==
+                  RGSAFEMATH_OK &&
+              proved == 1);
+        CHECK(rgsafemath_proves_noise_floor_packed(a3_packed, 3, floor3_bad, &proved) ==
+                  RGSAFEMATH_OK &&
+              proved == 0);
         rgsafemath_spd_factor_free(pf);
         rgsafemath_spd_factor_free(pf_tail);
     }
@@ -1152,6 +1224,161 @@ int main(void) {
         CHECK(srhs[0] > 0.0 && srhs[1] > 0.0);
     }
 
+    if (check_assignment() != EXIT_SUCCESS) {
+        return EXIT_FAILURE;
+    }
+
     printf("C11 ABI tests PASSED\n");
+    return EXIT_SUCCESS;
+}
+
+static int check_assignment(void) {
+    const double costs[9] = {4.0, 1.0, 3.0, 2.0, 0.0, 5.0, 3.0, 2.0, 2.0};
+    size_t rows[3], columns[3], count = 99, index = 99;
+    double total = -1.0, row_duals[3], column_duals[3];
+    int32_t unique = 7, solver = 7, certified = 7;
+    CHECK(rgsafemath_solve_assignment(
+              costs, 3, 3, NULL, rows, columns, 3, &count, &total, &unique, &solver, row_duals,
+              column_duals, &certified, &index) == RGSAFEMATH_OK);
+    CHECK(count == 3 && rows[0] == 0 && rows[1] == 1 && rows[2] == 2);
+    CHECK(columns[0] == 1 && columns[1] == 0 && columns[2] == 2);
+    CHECK(total == 5.0 && unique == -1 && solver == 1 && certified == 0);
+
+    const double wide[6] = {1.0, 2.0, 3.0, 4.0, 0.0, 5.0};
+    rgsafemath_assignment_config_t paths = {
+        RGSAFEMATH_ASSIGN_MINIMIZE, RGSAFEMATH_ASSIGN_SHORTEST_PATHS, 1,
+        RGSAFEMATH_ASSIGN_UNIQUENESS, RGSAFEMATH_ASSIGN_REJECT, RGSAFEMATH_ASSIGN_REFUSE,
+        RGSAFEMATH_ASSIGN_REPAIR,
+    };
+    CHECK(rgsafemath_solve_assignment(
+              wide, 2, 3, &paths, rows, columns, 3, &count, &total, &unique, &solver, NULL, NULL,
+              &certified, NULL) == RGSAFEMATH_OK);
+    CHECK(count == 2 && columns[0] == 0 && columns[1] == 1 && total == 1.0);
+    CHECK(unique == 1 && solver == 2);
+    double row_pad[3] = {42.0, 42.0, 42.0};
+    double column_pad[4] = {42.0, 42.0, 42.0, 42.0};
+    paths.detail = RGSAFEMATH_ASSIGN_CERTIFICATE;
+    CHECK(rgsafemath_solve_assignment(
+              wide, 2, 3, &paths, rows, columns, 2, &count, &total, &unique, &solver, row_pad,
+              column_pad, &certified, NULL) == RGSAFEMATH_OK);
+    CHECK(certified == 1 && row_pad[0] == 1.0 && row_pad[1] == 0.0 && row_pad[2] == 42.0);
+    CHECK(column_pad[0] == 0.0 && column_pad[1] == 0.0 && column_pad[2] == 0.0);
+    CHECK(column_pad[3] == 42.0);
+    paths.detail = RGSAFEMATH_ASSIGN_UNIQUENESS;
+
+    const double high[4] = {1.0, 5.0, 4.0, 2.0};
+    rgsafemath_assignment_config_t maximize = {
+        RGSAFEMATH_ASSIGN_MAXIMIZE, RGSAFEMATH_ASSIGN_KUHN_MUNKRES, 98,
+        RGSAFEMATH_ASSIGN_MATCHING, RGSAFEMATH_ASSIGN_REJECT, RGSAFEMATH_ASSIGN_FALLBACK,
+        RGSAFEMATH_ASSIGN_REPAIR,
+    };
+    CHECK(rgsafemath_solve_assignment(
+              high, 2, 2, &maximize, rows, columns, 2, &count, &total, NULL, &solver, NULL, NULL,
+              NULL, NULL) == RGSAFEMATH_OK);
+    CHECK(columns[0] == 1 && columns[1] == 0 && total == 9.0 && solver == 1);
+
+    const double blocked[4] = {INFINITY, 1.0, 2.0, INFINITY};
+    rgsafemath_assignment_config_t forbid = {
+        RGSAFEMATH_ASSIGN_MINIMIZE, RGSAFEMATH_ASSIGN_CROSSOVER, 1,
+        RGSAFEMATH_ASSIGN_CERTIFICATE, RGSAFEMATH_ASSIGN_FORBID, RGSAFEMATH_ASSIGN_FALLBACK,
+        RGSAFEMATH_ASSIGN_REPAIR,
+    };
+    CHECK(rgsafemath_solve_assignment(
+              blocked, 2, 2, &forbid, rows, columns, 2, &count, &total, &unique, &solver,
+              row_duals, column_duals, &certified, &index) == RGSAFEMATH_OK);
+    CHECK(columns[0] == 1 && columns[1] == 0 && total == 3.0 && unique == 1 && solver == 2);
+    CHECK(certified == 1);
+
+    const double tied[4] = {1.0, 1.0, 1.0, 1.0};
+    CHECK(rgsafemath_solve_assignment(
+              tied, 2, 2, &forbid, rows, columns, 2, &count, &total, &unique, &solver, row_duals,
+              column_duals, &certified, NULL) == RGSAFEMATH_OK);
+    CHECK(total == 2.0 && unique == 0 && certified == 0);
+
+    index = 77;
+    CHECK(rgsafemath_solve_assignment(
+              NULL, 2, 2, NULL, rows, columns, 2, &count, &total, NULL, NULL, NULL, NULL, NULL,
+              &index) == RGSAFEMATH_ERR_INVALID_ARG);
+    CHECK(index == 77);
+    CHECK(rgsafemath_solve_assignment(
+              costs, 3, 3, NULL, rows, columns, 2, &count, &total, NULL, NULL, NULL, NULL, NULL,
+              NULL) == RGSAFEMATH_ERR_SHAPE);
+    const double bad[4] = {1.0, NAN, 2.0, 3.0};
+    CHECK(rgsafemath_solve_assignment(
+              bad, 2, 2, NULL, rows, columns, 2, &count, &total, NULL, NULL, NULL, NULL, NULL,
+              &index) == RGSAFEMATH_ERR_INVALID_ARG);
+    CHECK(index == 1);
+    rgsafemath_assignment_config_t square = {
+        RGSAFEMATH_ASSIGN_MINIMIZE, RGSAFEMATH_ASSIGN_KUHN_MUNKRES, 98,
+        RGSAFEMATH_ASSIGN_MATCHING, RGSAFEMATH_ASSIGN_REJECT, RGSAFEMATH_ASSIGN_REFUSE,
+        RGSAFEMATH_ASSIGN_REPAIR,
+    };
+    index = 77;
+    CHECK(rgsafemath_solve_assignment(
+              wide, 2, 3, &square, rows, columns, 2, &count, &total, NULL, NULL, NULL, NULL, NULL,
+              &index) == RGSAFEMATH_ERR_INVALID_ARG);
+    CHECK(index == 77);
+    CHECK(rgsafemath_solve_assignment(
+              NULL, 0, 3, &square, rows, columns, 0, &count, &total, NULL, &solver, NULL, NULL,
+              NULL, NULL) == RGSAFEMATH_OK);
+    CHECK(count == 0 && total == 0.0 && solver == 1);
+    rgsafemath_assignment_config_t zeroed;
+    memset(&zeroed, 0, sizeof zeroed);
+    CHECK(rgsafemath_solve_assignment(
+              costs, 3, 3, &zeroed, rows, columns, 3, &count, &total, &unique, &solver, NULL, NULL,
+              &certified, NULL) == RGSAFEMATH_OK);
+    CHECK(columns[0] == 1 && columns[1] == 0 && columns[2] == 2 && total == 5.0);
+    CHECK(unique == -1 && solver == 1 && certified == 0);
+    double untouched = 4.0;
+    int32_t certified_empty = 7;
+    CHECK(rgsafemath_solve_assignment(
+              NULL, 0, (size_t)1 << (sizeof(size_t) * 8 - 4), &zeroed, NULL, NULL, 0, &count, &total,
+              NULL, &solver, NULL,
+              &untouched, &certified_empty, NULL) == RGSAFEMATH_OK);
+    CHECK(count == 0 && total == 0.0 && solver == 1 && certified_empty == 0 && untouched == 4.0);
+    double sentinel[16];
+    for (size_t index = 0; index < 16; ++index) {
+        sentinel[index] = (double)(index % 7);
+    }
+    sentinel[0] = 1.0e100;
+    size_t wide_rows[4], wide_columns[4];
+    zeroed.guard = RGSAFEMATH_ASSIGN_PRESERVE;
+    CHECK(rgsafemath_solve_assignment(
+              sentinel, 4, 4, &zeroed, wide_rows, wide_columns, 4, &count, &total, NULL, &solver,
+              NULL, NULL, NULL, NULL) == RGSAFEMATH_OK);
+    CHECK(wide_columns[0] == 3 && wide_columns[1] == 2 && total == 16.0 && solver == 1);
+    zeroed.guard = RGSAFEMATH_ASSIGN_REPAIR;
+    CHECK(rgsafemath_solve_assignment(
+              sentinel, 4, 4, &zeroed, wide_rows, wide_columns, 4, &count, &total, NULL, &solver,
+              NULL, NULL, NULL, NULL) == RGSAFEMATH_OK);
+    CHECK(wide_columns[0] == 1 && wide_columns[1] == 3 && total == 2.0 && solver == 2);
+    const double huge[4] = {1e308, 1e308, 1e308, 1e308};
+    CHECK(rgsafemath_solve_assignment(
+              huge, 2, 2, NULL, rows, columns, 2, &count, &total, NULL, NULL, NULL, NULL, NULL,
+              NULL) == RGSAFEMATH_OK);
+    CHECK(count == 2 && columns[0] == 1 && columns[1] == 0 && isinf(total));
+    const double stalled[4] = {1e308, -1e308, 1e308, -1e308};
+    rgsafemath_assignment_config_t refuse_walk = {
+        RGSAFEMATH_ASSIGN_MINIMIZE, RGSAFEMATH_ASSIGN_KUHN_MUNKRES, 98,
+        RGSAFEMATH_ASSIGN_MATCHING, RGSAFEMATH_ASSIGN_REJECT, RGSAFEMATH_ASSIGN_REFUSE,
+        RGSAFEMATH_ASSIGN_REPAIR,
+    };
+    CHECK(rgsafemath_solve_assignment(
+              stalled, 2, 2, &refuse_walk, rows, columns, 2, &count, &total, NULL, NULL, NULL,
+              NULL, NULL, NULL) == RGSAFEMATH_ERR_NOT_CONVERGED);
+    refuse_walk.stall = RGSAFEMATH_ASSIGN_FALLBACK;
+    CHECK(rgsafemath_solve_assignment(
+              stalled, 2, 2, &refuse_walk, rows, columns, 2, &count, &total, NULL, NULL, NULL,
+              NULL, NULL, NULL) == RGSAFEMATH_ERR_RANGE);
+    const double none[4] = {INFINITY, INFINITY, INFINITY, INFINITY};
+    CHECK(rgsafemath_solve_assignment(
+              none, 2, 2, &forbid, rows, columns, 2, &count, &total, NULL, NULL, NULL, NULL, NULL,
+              NULL) == RGSAFEMATH_ERR_PIVOT);
+    square.solver = 9;
+    index = 77;
+    CHECK(rgsafemath_solve_assignment(
+              costs, 3, 3, &square, rows, columns, 3, &count, &total, NULL, NULL, NULL, NULL, NULL,
+              &index) == RGSAFEMATH_ERR_INVALID_ARG);
+    CHECK(index == 77);
     return EXIT_SUCCESS;
 }

@@ -26,7 +26,7 @@ const TRIANGLES: [Uplo; 2] = [Uplo::Upper, Uplo::Lower];
 ///
 /// The small blocks differ in which of the three block sizes is the smallest, and they
 /// take the assembly tile in turn.
-const TUNINGS: [GemmTuning; 6] = [
+const TUNINGS: [GemmTuning; 8] = [
     GemmTuning::DEFAULT,
     GemmTuning {
         kc: 3,
@@ -34,6 +34,7 @@ const TUNINGS: [GemmTuning; 6] = [
         nc: 8,
         unpacked: 0,
         asm: true,
+        avx512: true,
     },
     GemmTuning {
         kc: 5,
@@ -41,6 +42,7 @@ const TUNINGS: [GemmTuning; 6] = [
         nc: 16,
         unpacked: 0,
         asm: false,
+        avx512: true,
     },
     GemmTuning {
         kc: 4,
@@ -48,6 +50,7 @@ const TUNINGS: [GemmTuning; 6] = [
         nc: 24,
         unpacked: 0,
         asm: true,
+        avx512: true,
     },
     GemmTuning {
         kc: 7,
@@ -55,6 +58,7 @@ const TUNINGS: [GemmTuning; 6] = [
         nc: 8,
         unpacked: 0,
         asm: false,
+        avx512: true,
     },
     GemmTuning {
         kc: 256,
@@ -62,6 +66,23 @@ const TUNINGS: [GemmTuning; 6] = [
         nc: 4096,
         unpacked: usize::MAX,
         asm: false,
+        avx512: true,
+    },
+    GemmTuning {
+        kc: 5,
+        mc: 24,
+        nc: 8,
+        unpacked: 0,
+        asm: true,
+        avx512: false,
+    },
+    GemmTuning {
+        kc: 256,
+        mc: 288,
+        nc: 4096,
+        unpacked: usize::MAX,
+        asm: true,
+        avx512: false,
     },
 ];
 

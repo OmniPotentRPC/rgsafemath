@@ -110,6 +110,14 @@ int32_t rgsafemath_gemm_dot2(
     const double *a, const double *b, size_t m, size_t k, size_t n, double *out);
 int32_t rgsafemath_gemm_dot2_cm(
     const double *a, const double *b, size_t m, size_t k, size_t n, double *out);
+/* C = alpha * op(A) * op(B) + beta * C in working precision, column-major. op(A) is m by k and
+ * op(B) is k by n. A trans flag of 1 transposes that operand. Each entry of C has a rounding error
+ * of at most (k + 2) * 2^-53 times the sum of the magnitudes, to first order. The bits depend on
+ * the instruction set and the caches of the CPU, not on the addresses. With beta == 0 the old
+ * entries of C are not read. No output/input overlap. */
+int32_t rgsafemath_gemm_plain(uint32_t trans_a, uint32_t trans_b, size_t m, size_t n, size_t k,
+    double alpha, const double *a, size_t lda, const double *b, size_t ldb,
+    double beta, double *c, size_t ldc);
 /* C - A*B for finite row-major or column-major (_cm) binary64, rounded once to nearest-even.
  * A[m*k], B[k*n], C[m*n], out[m*n]. No output/input overlap.
  * Zero-length buffers may be NULL. Exact zero is +0. */
@@ -275,6 +283,12 @@ double rgsafemath_atan_certified(double x);
 double rgsafemath_asin_certified(double x);
 double rgsafemath_acos_certified(double x);
 double rgsafemath_atan2_certified(double y, double x);
+
+/* The proper rotation R that brings the rows b_i R closest to the rows a_i, from the covariance
+   h[3 j + k] = sum_i a_i[j] b_i[k] of two centered frames. Both matrices are row by row. lambda,
+   when not null, is the trace of h R. A zero matrix gives the identity, and an entry that is not
+   finite makes the output NaN. */
+int32_t rgsafemath_frame_kabsch_rotation(const double *h, double *rotation, double *lambda);
 double rgsafemath_half_minus_atan_over_pi(double t);
 double rgsafemath_one_minus_sum(const double *probs, size_t n);
 
@@ -772,6 +786,12 @@ int32_t rgsafemath_spd_factor_border_packed_tail(
     size_t b, size_t *out_column, double *out_value);
 int32_t rgsafemath_proves_positive_definite_packed(
     const double *a_packed, size_t n, double shift, int32_t *out);
+/* Writes 1 when A - diag(floor) is proved strictly positive definite (A > diag(floor)).
+ * 0 is no statement. */
+int32_t rgsafemath_proves_noise_floor(
+    const double *a, size_t n, int32_t order, const double *floor, int32_t *out);
+int32_t rgsafemath_proves_noise_floor_packed(
+    const double *a_packed, size_t n, const double *floor, int32_t *out);
 /* trans: 0 solves L x = b, 1 solves L^T x = b. x may alias b; lower_packed must not overlap x. */
 int32_t rgsafemath_packed_trsm_dot2(
     uint32_t trans, const double *lower_packed, size_t n,
@@ -1233,6 +1253,67 @@ int32_t rgsafemath_ozaki_fp8_e4m3_gemm(
 int32_t rgsafemath_ozaki_fp8_e5m2_gemm(
     const double *a, const double *b, size_t m, size_t k, size_t n,
     size_t slices, double *out_val, double *out_bound);
+
+/* Rectangular assignment. A null config, and a zero-initialized config, are the
+ * default: minimize, crossover at 98, matching only, reject non-finite entries,
+ * fall back when Kuhn-Munkres gives up, and repair a coarse walk.
+ * objective: 0 minimize, 1 maximize.
+ * solver: 0 crossover, 1 Kuhn-Munkres, 2 shortest paths.
+ * crossover_from: 0 means 98. Any other value is that square order.
+ * detail: 0 matching, 1 uniqueness, 2 certificate.
+ * non_finite: 0 reject, 1 forbid +inf under minimize and -inf under maximize.
+ * stall: 0 fall back to shortest paths, 1 refuse.
+ * guard: 0 repair, 1 preserve the unguarded walk.
+ * costs has rows * columns entries. matched_rows and matched_columns need
+ * matched_cap >= min(rows, columns) entries. matched_count and total are required.
+ * unique, solver_used, the dual pointers, has_certificate, and non_finite_index
+ * may be null. When the smaller side is not empty, a non-null row_duals has rows
+ * entries and a non-null column_duals has columns entries. An empty side does not
+ * read either dual pointer, and it returns no pairs.
+ * Written buffers do not overlap each other or costs.
+ * unique receives -1, 0, or 1. solver_used receives 1 or 2. has_certificate
+ * receives 1 only when a certificate exists, and only then are the dual buffers
+ * written. A unique value of 1 can leave has_certificate at 0.
+ * For a maximum, those duals are the duals of the negated costs.
+ * A matched sum that is not finite is still status 0.
+ * RGSAFEMATH_ERR_SHAPE: the dimension product overflows, or matched_cap is short.
+ * RGSAFEMATH_ERR_RANGE: the solver's arithmetic left binary64.
+ * RGSAFEMATH_ERR_PIVOT: no matching of the smaller side exists.
+ * RGSAFEMATH_ERR_NOT_CONVERGED: Kuhn-Munkres gave up.
+ * RGSAFEMATH_ERR_INVALID_ARG: a pointer, an overlap, an enumerator, a refused
+ * non-finite entry, or a solver that does not apply. non_finite_index is written
+ * only for a refused non-finite entry, and then receives that row-major index. */
+#define RGSAFEMATH_ASSIGN_MINIMIZE 0
+#define RGSAFEMATH_ASSIGN_MAXIMIZE 1
+#define RGSAFEMATH_ASSIGN_CROSSOVER 0
+#define RGSAFEMATH_ASSIGN_KUHN_MUNKRES 1
+#define RGSAFEMATH_ASSIGN_SHORTEST_PATHS 2
+#define RGSAFEMATH_ASSIGN_MATCHING 0
+#define RGSAFEMATH_ASSIGN_UNIQUENESS 1
+#define RGSAFEMATH_ASSIGN_CERTIFICATE 2
+#define RGSAFEMATH_ASSIGN_REJECT 0
+#define RGSAFEMATH_ASSIGN_FORBID 1
+#define RGSAFEMATH_ASSIGN_FALLBACK 0
+#define RGSAFEMATH_ASSIGN_REFUSE 1
+#define RGSAFEMATH_ASSIGN_REPAIR 0
+#define RGSAFEMATH_ASSIGN_PRESERVE 1
+
+typedef struct rgsafemath_assignment_config {
+    int32_t objective;
+    int32_t solver;
+    uint32_t crossover_from;
+    int32_t detail;
+    int32_t non_finite;
+    int32_t stall;
+    int32_t guard;
+} rgsafemath_assignment_config_t;
+
+int32_t rgsafemath_solve_assignment(
+    const double *costs, size_t rows, size_t columns,
+    const rgsafemath_assignment_config_t *config, size_t *matched_rows,
+    size_t *matched_columns, size_t matched_cap, size_t *matched_count, double *total,
+    int32_t *unique, int32_t *solver_used, double *row_duals, double *column_duals,
+    int32_t *has_certificate, size_t *non_finite_index);
 
 #ifdef __cplusplus
 }

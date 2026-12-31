@@ -27,6 +27,7 @@ const SMALL: GemmTuning = GemmTuning {
     nc: 8,
     unpacked: 0,
     asm: false,
+    avx512: true,
 };
 
 /// Products where the operands lie.
@@ -36,6 +37,7 @@ const IN_PLACE: GemmTuning = GemmTuning {
     nc: 4096,
     unpacked: usize::MAX,
     asm: true,
+    avx512: true,
 };
 
 /// The default blocks, blocks around the eight columns of a solve kernel, every system by
@@ -67,6 +69,7 @@ const TUNINGS: [TrsmTuning; 9] = [
             nc: 16,
             unpacked: 0,
             asm: true,
+            avx512: true,
         },
     },
     // Blocks of three solve kernels and a part of a fourth.

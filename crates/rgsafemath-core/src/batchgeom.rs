@@ -935,14 +935,18 @@ mod avx512 {
             let op = out.as_mut_ptr();
             let r = l.map(|x| _mm512_set1_pd(1.0 / x));
             let most = l.map(|x| _mm512_set1_pd(SAME_IMAGE * x));
-            let step = steps(l).map(|x| _mm512_set1_pd(x));
+            let edges = l;
             let l = l.map(|x| _mm512_set1_pd(x));
             let abs = |d: [V; 3]| d.map(|d| _mm512_abs_pd(d));
             let quotients = |a: [V; 3]| [0, 1, 2].map(|k| _mm512_mul_pd(a[k], r[k]));
-            let any_image = |d: [V; 3], a: [V; 3], q: [V; 3]| match image_dist2(step, most, a, q) {
-                Some(d2) => d2,
-                None => divided_dist2(l, d),
-            };
+            // Only a far batch needs the steps, so a near one does not form them.
+            let far = || steps(edges).map(|x| _mm512_set1_pd(x));
+            let any_image =
+                |step: [V; 3], d: [V; 3], a: [V; 3], q: [V; 3]| match image_dist2(step, most, a, q)
+                {
+                    Some(d2) => d2,
+                    None => divided_dist2(l, d),
+                };
             let group = |i: usize| apart(to_axes([at(3 * i), at(3 * i + 8), at(3 * i + 16)]));
             if n <= 8 {
                 let last = |to: usize| {
@@ -963,7 +967,7 @@ mod avx512 {
                 };
                 let d2 = match near {
                     Some(d2) => d2,
-                    None => any_image(d, a, q),
+                    None => any_image(far(), d, a, q),
                 };
                 store_lanes(op, ((1u32 << n) - 1) as M, d2);
                 return;
@@ -980,9 +984,10 @@ mod avx512 {
                     d = group(i);
                 }
             }
+            let step = far();
             loop {
                 let a = abs(d);
-                _mm512_storeu_pd(op.add(i), any_image(d, a, quotients(a)));
+                _mm512_storeu_pd(op.add(i), any_image(step, d, a, quotients(a)));
                 if i + 8 == n {
                     return;
                 }
@@ -1205,10 +1210,15 @@ mod avx512 {
         ]
     }
 
-    /// The engine wrap of four general-cell differences, halves away from zero.
+    /// The wrap of four general-cell differences, halves away from zero. With
+    /// `SIGNED`, a zero keeps its sign, which a squared length does not show.
     #[target_feature(enable = "avx512f,avx512dq")]
     #[inline]
-    fn short_wrap(h: &[[f64; 3]; 3], hinv: &[[f64; 3]; 3], d: [W; 3]) -> [W; 3] {
+    fn short_wrap<const SIGNED: bool>(
+        h: &[[f64; 3]; 3],
+        hinv: &[[f64; 3]; 3],
+        d: [W; 3],
+    ) -> [W; 3] {
         let mul = |m: &[[f64; 3]; 3], v: [W; 3]| -> [W; 3] {
             [0, 1, 2].map(|k| {
                 _mm256_add_pd(
@@ -1228,7 +1238,12 @@ mod avx512 {
                 v, signed,
             ));
             // The integer zero has no sign, so `-0.0` stays `-0.0`.
-            _mm256_sub_pd(v, _mm256_add_pd(n, _mm256_setzero_pd()))
+            let n = if SIGNED {
+                _mm256_add_pd(n, _mm256_setzero_pd())
+            } else {
+                n
+            };
+            _mm256_sub_pd(v, n)
         });
         mul(h, r)
     }
@@ -1250,7 +1265,7 @@ mod avx512 {
             let q = load_short(qs);
             let p = load_short(ps);
             let d = short_axes([0, 1, 2].map(|k| _mm256_sub_pd(q[k], p[k])));
-            let [x, y, z] = short_wrap(h, hinv, d);
+            let [x, y, z] = short_wrap::<false>(h, hinv, d);
             let s = _mm256_add_pd(
                 _mm256_add_pd(_mm256_mul_pd(x, x), _mm256_mul_pd(y, y)),
                 _mm256_mul_pd(z, z),
@@ -1281,7 +1296,7 @@ mod avx512 {
             if n == 0 {
                 return;
             }
-            let [a, b, c] = short_rows(short_wrap(h, hinv, short_axes(load_short(diffs))));
+            let [a, b, c] = short_rows(short_wrap::<true>(h, hinv, short_axes(load_short(diffs))));
             let o = out.as_mut_ptr().cast::<f64>();
             match n {
                 1 => {

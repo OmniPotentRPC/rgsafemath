@@ -5,6 +5,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+mod assignment;
 mod binary128;
 mod buffers;
 mod ordered;
@@ -15,6 +16,7 @@ use buffers::{
     Span, area, elem_span, load, map_f64_slice, map_f64_slice_parallel, map_slices, optional_span,
     separate, status, store, store_optional, value, view, view_beside, view_mut,
 };
+use rgsafemath_core::dense::{Op, gemm_raw};
 use rgsafemath_core::{
     CenterMode, DenseResidualError, DispatchPolicy, EXACT_TRIPLE_ACC_WIRE_BYTES, ExactGemmSelect,
     ExactGevError, ExactTripleAcc, GevRefineReport, GoalCertError, GoalCertGpBounds,
@@ -38,11 +40,11 @@ use rgsafemath_core::{
     output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
     output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
     packed_lower_len, packed_trsm_dot2, parallel_workers, phi1_certified, phi2_certified,
-    proves_positive_definite, proves_positive_definite_packed, repro_dot, repro_dot_rows,
-    repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified, student_t_cdf_certified,
-    student_t_quantile_certified, student_t_sf_certified, sum_bf16_certified, sum_f16_certified,
-    sum_k, sum2, sum2_rows, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
-    verify_no_fp_contraction,
+    proves_noise_floor, proves_noise_floor_packed, proves_positive_definite,
+    proves_positive_definite_packed, repro_dot, repro_dot_rows, repro_sum, repro_sum_bf16,
+    repro_sum_f16, sinpi_certified, student_t_cdf_certified, student_t_quantile_certified,
+    student_t_sf_certified, sum_bf16_certified, sum_f16_certified, sum_k, sum2, sum2_rows,
+    sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
 };
 
 /// Status code: operation succeeded.
@@ -455,6 +457,66 @@ pub unsafe extern "C" fn rgsafemath_gemm_dot2_cm(
     out: *mut f64,
 ) -> i32 {
     unsafe { gemm(a, b, [m, k, n], out, gemm_dot2_colmajor) }
+}
+
+/// Values from the first to the last entry of a column-major matrix.
+fn extent(rows: usize, cols: usize, ld: usize) -> Result<usize, i32> {
+    if ld < rows.max(1) {
+        return Err(RGSAFEMATH_ERR_SHAPE);
+    }
+    if rows == 0 || cols == 0 {
+        return Ok(0);
+    }
+    area(ld, cols - 1)?
+        .checked_add(rows)
+        .ok_or(RGSAFEMATH_ERR_SHAPE)
+}
+
+/// `C <- alpha * op(A) * op(B) + beta * C` in working precision, column-major.
+///
+/// `op(A)` is `m` by `k` and `op(B)` is `k` by `n`. A flag of 1 transposes its operand.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gemm_plain(
+    trans_a: u32,
+    trans_b: u32,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f64,
+    a: *const f64,
+    lda: usize,
+    b: *const f64,
+    ldb: usize,
+    beta: f64,
+    c: *mut f64,
+    ldc: usize,
+) -> i32 {
+    let op = |flag| match flag {
+        0 => Ok(Op::NoTrans),
+        1 => Ok(Op::Trans),
+        _ => Err(RGSAFEMATH_ERR_INVALID_ARG),
+    };
+    status(|| {
+        let (op_a, op_b) = (op(trans_a)?, op(trans_b)?);
+        let (a_rows, a_cols) = if op_a == Op::Trans { (k, m) } else { (m, k) };
+        let (b_rows, b_cols) = if op_b == Op::Trans { (n, k) } else { (k, n) };
+        let a_len = extent(a_rows, a_cols, lda)?;
+        let b_len = extent(b_rows, b_cols, ldb)?;
+        let c_len = extent(m, n, ldc)?;
+        if c_len == 0 {
+            return Ok(());
+        }
+        // Neither operand is read when `alpha` is zero.
+        let [a_len, b_len] = if alpha == 0.0 { [0; 2] } else { [a_len, b_len] };
+        separate(
+            &[elem_span(c, c_len)?],
+            &[elem_span(a, a_len)?, elem_span(b, b_len)?],
+        )?;
+        // SAFETY: the caller gives matrices of these shapes, and `c` overlaps neither operand.
+        unsafe { gemm_raw(op_a, op_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc) };
+        Ok(())
+    })
 }
 
 type ExactResidual =
@@ -1463,6 +1525,25 @@ pub extern "C" fn rgsafemath_acos_certified(x: f64) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn rgsafemath_atan2_certified(y: f64, x: f64) -> f64 {
     rgsafemath_core::atan2_certified(y, x)
+}
+
+/// `h` and `rotation` hold nine values, row by row. `lambda` can be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_frame_kabsch_rotation(
+    h: *const f64,
+    rotation: *mut f64,
+    lambda: *mut f64,
+) -> i32 {
+    status(|| {
+        separate(&[elem_span(rotation, 9)?, optional_span(lambda, 1)?], &[])?;
+        // The fit reads the matrix in place. A copy would hold up its first loads.
+        let h = unsafe { view(h.cast::<[[f64; 3]; 3]>(), 1) }?;
+        let fit = rgsafemath_core::frameops::frame_kabsch_rotation(&h[0]);
+        unsafe {
+            store(rotation, fit.rotation.as_flattened())?;
+            store_optional(lambda, &[fit.lambda])
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -4219,6 +4300,58 @@ pub unsafe extern "C" fn rgsafemath_proves_positive_definite_packed(
         separate(&[elem_span(out, 1)?], &[elem_span(a_packed, len)?])?;
         let a = unsafe { view(a_packed, len) }?;
         let proved = proves_positive_definite_packed(a, n, shift).map_err(spd_status)?;
+        unsafe { store(out, &[i32::from(proved)]) }
+    })
+}
+
+/// Proves that `A - diag(floor)` is strictly positive definite (`A > diag(floor)` in Loewner
+/// order), subtracting each `floor[j]` from `A_jj` without rounding error. `0` is no statement.
+///
+/// # Safety
+/// `a` addresses `n * n` readable values, `floor` addresses `n` readable values, and `out` is
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_proves_noise_floor(
+    a: *const f64,
+    n: usize,
+    order: i32,
+    floor: *const f64,
+    out: *mut i32,
+) -> i32 {
+    status(|| {
+        let out_span = elem_span(out, 1)?;
+        let order = storage_order(order)?;
+        let a_len = area(n, n)?;
+        let inputs = [elem_span(a, a_len)?, elem_span(floor, n)?];
+        separate(&[out_span], &inputs)?;
+        let a = unsafe { view(a, a_len) }?;
+        let floor = unsafe { view(floor, n) }?;
+        let proved = proves_noise_floor(a, n, order, floor).map_err(spd_status)?;
+        unsafe { store(out, &[i32::from(proved)]) }
+    })
+}
+
+/// Proves that `A - diag(floor)` is strictly positive definite from its row-major packed lower
+/// triangle. `0` is no statement.
+///
+/// # Safety
+/// `a_packed` addresses `n * (n + 1) / 2` readable values, `floor` addresses `n` readable values,
+/// and `out` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_proves_noise_floor_packed(
+    a_packed: *const f64,
+    n: usize,
+    floor: *const f64,
+    out: *mut i32,
+) -> i32 {
+    status(|| {
+        let out_span = elem_span(out, 1)?;
+        let len = packed_lower_len(n).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let inputs = [elem_span(a_packed, len)?, elem_span(floor, n)?];
+        separate(&[out_span], &inputs)?;
+        let a = unsafe { view(a_packed, len) }?;
+        let floor = unsafe { view(floor, n) }?;
+        let proved = proves_noise_floor_packed(a, n, floor).map_err(spd_status)?;
         unsafe { store(out, &[i32::from(proved)]) }
     })
 }

@@ -1595,6 +1595,8 @@ impl Kernel<1> for CosPi {
 struct SinCosPi;
 
 impl Kernel<2> for SinCosPi {
+    const SHORTEST: usize = 2;
+
     #[inline(always)]
     fn covers<L: Lanes>(x: L) -> bool {
         SinPi::covers(x)

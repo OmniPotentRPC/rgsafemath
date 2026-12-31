@@ -472,6 +472,10 @@ pub(crate) trait Kernel<const OUT: usize> {
     /// The slice loop stays a short branch. A large body in that loop falls out of
     /// the instruction cache and slows the fast branch along with the slow one.
     const SEPARATE: bool = false;
+
+    /// The fewest numbers that [`map_slice`] gives to a vector on x86-64. Two pay off for a kernel
+    /// whose scalar form takes longer than the check of the CPU.
+    const SHORTEST: usize = 4;
 }
 
 /// Runs `A`, then `B`, then `C`, on the vectors those kernels cover.
@@ -577,19 +581,16 @@ pub(crate) fn map_slice<F: Kernel<OUT>, const OUT: usize>(xs: &[f64], mut outs: 
     );
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
-        // Lengths below 4 stay scalar. Skipping the flag load keeps that path short.
-        if xs.len() < 4 {
+        // Short slices stay scalar. Skipping the flag load keeps that path short.
+        if xs.len() < F::SHORTEST {
             map_scalar::<F, OUT>(xs, &mut outs, 0..xs.len());
             return;
         }
-        if xs.len() >= 8 && std::is_x86_feature_detected!("avx512f") {
+        if xs.len() > 4 && std::is_x86_feature_detected!("avx512f") {
             // Safety: the CPU has AVX-512F, and the slices have one length.
             return unsafe { x86::map_slice_avx512::<F, OUT>(xs, &mut outs) };
         }
-        if xs.len() >= 4
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-        {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             // Safety: the CPU has AVX2 and FMA, and the slices have one length.
             return unsafe { x86::map_slice_avx2::<F, OUT>(xs, &mut outs) };
         }
@@ -605,6 +606,44 @@ pub(crate) fn map_slice<F: Kernel<OUT>, const OUT: usize>(xs: &[f64], mut outs: 
         return unsafe { wasm::map_slice_simd128::<F, OUT>(xs, &mut outs) };
     }
     map_scalar::<F, OUT>(xs, &mut outs, 0..xs.len());
+}
+
+/// A function of two numbers.
+pub(crate) trait Kernel2 {
+    /// The values, and a mask with bit 0 set in the lanes that hold [`Kernel2::scalar`].
+    fn eval<L: Lanes + TableLanes>(a: L, b: L) -> (L, L);
+    fn scalar(a: f64, b: f64) -> f64;
+}
+
+/// `out[i] = F::scalar(a[i], b[i])`, in vectors where the CPU has them.
+///
+/// # Panics
+/// If the slices differ in length.
+#[inline]
+pub(crate) fn map_slice2<F: Kernel2>(a: &[f64], b: &[f64], out: &mut [f64]) {
+    assert!(
+        a.len() == b.len() && a.len() == out.len(),
+        "slice lengths differ"
+    );
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if a.len() >= 2 {
+        if a.len() > 4 && std::is_x86_feature_detected!("avx512f") {
+            // Safety: the CPU has AVX-512F, and the slices have one length.
+            return unsafe { x86::map_slice2_avx512::<F>(a, b, out) };
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // Safety: the CPU has AVX2 and FMA, and the slices have one length.
+            return unsafe { x86::map_slice2_avx2::<F>(a, b, out) };
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if a.len() >= 2 {
+        // Safety: this binary was compiled with NEON, and the slices have one length.
+        return unsafe { neon::map_slice2_neon::<F>(a, b, out) };
+    }
+    for ((a, b), out) in a.iter().zip(b).zip(out) {
+        *out = F::scalar(*a, *b);
+    }
 }
 
 /// [`map_slice`] with the same bits. Threads of the pool share a slice that takes long.
@@ -726,7 +765,8 @@ pub(crate) fn assert_isas_match_scalar<F: Kernel<OUT>, const OUT: usize>(xs: &[f
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 pub(crate) mod x86 {
     use super::{
-        Add, Div, Kernel, Lanes, Mul, Neg, Pair, Sub, Table32, Table128, map_scalar, sealed,
+        Add, Div, Kernel, Kernel2, Lanes, Mul, Neg, Pair, Sub, Table32, Table128, map_scalar,
+        sealed,
     };
     use core::arch::x86_64::*;
 
@@ -1487,6 +1527,52 @@ pub(crate) mod x86 {
         unsafe { map_vectors::<Ymm, F, OUT, 256>(xs, outs) }
     }
 
+    /// One vector at a time. A lane without the value of `F::scalar` is repeated alone.
+    ///
+    /// # Safety
+    /// The CPU must have the instructions of `V`, and the slices one length.
+    #[inline(always)]
+    unsafe fn map_vectors2<V: Vector, F: Kernel2>(a: &[f64], b: &[f64], out: &mut [f64]) {
+        let mut i = 0;
+        while i < a.len() {
+            let n = (a.len() - i).min(V::WIDTH);
+            let mut exact = [0.0_f64; 8];
+            let all = unsafe {
+                let (value, mask) =
+                    F::eval(V::load(a.as_ptr().add(i), n), V::load(b.as_ptr().add(i), n));
+                value.store(out.as_mut_ptr().add(i), n);
+                // Zero minus one sets the sign bit.
+                let all = V::splat(0.0).sub_bits_lanes(mask).all_negative();
+                if !all {
+                    mask.store(exact.as_mut_ptr(), n);
+                }
+                all
+            };
+            if !all {
+                for (lane, exact) in exact[..n].iter().enumerate() {
+                    if exact.to_bits() == 0 {
+                        out[i + lane] = F::scalar(a[i + lane], b[i + lane]);
+                    }
+                }
+            }
+            i += n;
+        }
+    }
+
+    /// # Safety
+    /// The CPU must have AVX-512F, and the slices one length.
+    #[target_feature(enable = "avx512f")]
+    pub(crate) unsafe fn map_slice2_avx512<F: Kernel2>(a: &[f64], b: &[f64], out: &mut [f64]) {
+        unsafe { map_vectors2::<Zmm, F>(a, b, out) }
+    }
+
+    /// # Safety
+    /// The CPU must have AVX2 and FMA, and the slices one length.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(crate) unsafe fn map_slice2_avx2<F: Kernel2>(a: &[f64], b: &[f64], out: &mut [f64]) {
+        unsafe { map_vectors2::<Ymm, F>(a, b, out) }
+    }
+
     /// One vector, loaded and then stored in the same buffer.
     ///
     /// # Safety
@@ -1874,7 +1960,8 @@ pub(crate) mod wasm {
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod neon {
     use super::{
-        Add, Div, Kernel, Lanes, Mul, Neg, Pair, Sub, Table32, Table128, map_scalar, sealed,
+        Add, Div, Kernel, Kernel2, Lanes, Mul, Neg, Pair, Sub, Table32, Table128, map_scalar,
+        sealed,
     };
     use core::arch::aarch64::*;
 
@@ -2260,6 +2347,34 @@ pub(crate) mod neon {
                 }
                 i += n;
             }
+        }
+    }
+
+    /// One vector at a time. A lane without the value of `F::scalar` is repeated alone.
+    ///
+    /// # Safety
+    /// This binary was compiled with NEON, and the slices have one length.
+    pub(crate) unsafe fn map_slice2_neon<F: Kernel2>(a: &[f64], b: &[f64], out: &mut [f64]) {
+        let mut i = 0;
+        while i < a.len() {
+            let n = (a.len() - i).min(V64x2::WIDTH);
+            let mut exact = [0.0_f64; V64x2::WIDTH];
+            let all = unsafe {
+                let y = V64x2::load(a.as_ptr().add(i), n);
+                let (value, mask) = F::eval(y, V64x2::load(b.as_ptr().add(i), n));
+                value.store(out.as_mut_ptr().add(i), n);
+                mask.store(exact.as_mut_ptr(), n);
+                // Zero minus one sets the sign bit.
+                V64x2::splat(0.0).sub_bits_lanes(mask).all_negative()
+            };
+            if !all {
+                for (lane, exact) in exact[..n].iter().enumerate() {
+                    if exact.to_bits() == 0 {
+                        out[i + lane] = F::scalar(a[i + lane], b[i + lane]);
+                    }
+                }
+            }
+            i += n;
         }
     }
 

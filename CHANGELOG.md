@@ -4,6 +4,90 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-31
+
+### Added
+- `rgsafemath-algo` adds dense linear assignment.
+  `solve_assignment` takes square and rectangular costs.
+  `minimum_cost_assignment` takes a square matrix.
+  The objective can maximize the total.
+  Forbidden pairs, uniqueness, and certificates are optional.
+  C11 and Python export `solve_assignment`.
+  The guide is `docs/orgmode/howto/assignment.org`.
+- The default assignment guard replaces a Kuhn-Munkres matching that
+  costs more than successive shortest paths by more than the repair slack.
+  The slack uses the largest remaining magnitude.
+  Above `1e11` the compared entries are summed exactly.
+  `Guard::Preserve` keeps the unguarded walk.
+- A shortest-path certificate bounds every other matching, including a
+  free row or free column, from the stored duals.
+  The threshold is the measured dual violation plus reduced-cost rounding,
+  the dual gap of an exchanged free row or column, and the uniqueness slack.
+  The check accepts after one pass when every unmatched reduced cost
+  clears that margin, and searches only otherwise.
+- A Kuhn-Munkres certificate is issued whenever the square separation
+  holds.
+  Both detail settings report that optimum as unique.
+- Frame alignment reports the four Horn eigenpairs
+  (`frame_horn_spectrum`), the rotation of a quaternion
+  (`frame_quaternion_rotation`), and the eigenpairs of a symmetric block
+  of order at most four (`frame_symmetric_eigen`).
+- `rgsafemath.hpp` has inline forms of functions in `<cmath>`.
+  Rounding: `floor_inline`, `ceil_inline`, `trunc_inline` and `round_inline`.
+  Rounding to even is `rint_inline`.
+  Remainders: `fmod_inline` and `remainder_inline`.
+  Exponents: `ldexp_inline` and `frexp_exponent_inline`.
+  They return the same values without a call.
+- `rgsafemath_frame_kabsch_rotation` in C and C++ aligns two centered frames.
+- `rgsafemath_gemm_plain` in C and C++ is a matrix product in working precision.
+  It takes the flags and the steps of `dgemm`.
+- `two_prod_split_inline` gives the exact error of a product without FMA.
+  `split_inline` splits a repeated factor once.
+  Four plain sums have a fixed order.
+  They are `dot_fixed`, `sum_plain`, `dot_plain` and `hermitian_plain`.
+- The header `rgsafemath_geometry.hpp` has vectors, cells and small matrices.
+  It works on the host and in offload code.
+- The header `rgsafemath_lanes.hpp` has loops over many points.
+  They give distances, wraps, boxes, bins and sort orders.
+  Each call takes the widest instructions of the processor.
+  The results have the same bits at every width.
+- `proves_noise_floor` and `proves_noise_floor_packed` prove a diagonal floor.
+  They check `A - diag(d) > 0` in Rust, C11, and C++20.
+- `rgsafemath_solve.hpp` adds `compensated_spd_residual_cm`.
+  It also adds `rounded_spd_queries_cm` and `rounded_spd_queries_diag_cm`.
+  `certify_spd_queries_dual_cm` certifies signed dual-residual contraction.
+  Each rounds `q_j^T A^-1 b` to nearest binary64 under a noise floor.
+  `VerifiedSystem::refine_queries` exposes the query ledger in `gpu_ozaki`.
+
+### Fixed
+- `frame_kabsch_rotation` is accurate when its two largest eigenvalues are close.
+  A mirror image and a line of points have such a pair.
+  The eigenvalue of a mirror image was off by up to 1 percent.
+  Most fits take less time than before, also those of mirror images.
+  The last bits of the rotation change.
+- A strided DLPack tensor that is too large to copy raises `MemoryError`.
+  The failed allocation ended the process before.
+
+### Changed
+- `sincospi_certified_slice` takes vector instructions from two numbers on.
+- `atan2_certified` and its slice divide less often, with the same bits.
+- `angle_rad` and `acute_angle_rad` handle vectors of length 3 in one function.
+  The bits stay the same.
+- Batches of 3 to 8 squared distances in a straight cell take fewer steps.
+  A row forms the steps of far images only when it needs them.
+  The bits stay the same.
+- The dense matrix product has a kernel for AVX2 and FMA.
+  Processors without AVX-512 used the portable loop before.
+  The last bits of a product change on such a processor.
+- The dense matrix product packs operands above half of the second-level cache.
+  The limit was nine eighths of it.
+- The DLPack reductions copy a strided tensor row by row and loop over slices.
+  The bits stay the same.
+  These times are for a thousand and a million elements, against v0.25.0.
+  A strided tensor takes about `0.2` to `0.7` times as long.
+  A contiguous `float32` tensor takes about `0.2` to `0.85` times as long.
+  The exact dot of contiguous 16-bit ones takes `0.7` to `0.9` times as long.
+
 ## [0.25.0] - 2026-12-30
 
 ### Added

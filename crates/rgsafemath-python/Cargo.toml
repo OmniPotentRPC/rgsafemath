@@ -1,6 +1,6 @@
 [package]
 name = "rgsafemath-python"
-version = "0.25.0"
+version = "0.26.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -22,6 +22,7 @@ abi3 = ["pyo3/abi3-py310"]
 par = ["rgsafemath-core/par"]
 
 [dependencies]
+rgsafemath-algo = { path = "../rgsafemath-algo" }
 rgsafemath-core = { path = "../rgsafemath-core", features = ["std"] }
 pyo3 = { version = "0.30", features = ["extension-module"] }
 numpy = "0.30"

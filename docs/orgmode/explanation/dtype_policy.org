@@ -58,8 +58,7 @@ The error is =TypeError=.
 =sum2_dim=, =mean2=, =mean2_by=, =mean2_dim=, and =dot2_dim= do too.
 So do =log_sum_exp_dim= and =log_softmax_dim=.
 =erfcx= and =erfcx_deriv= have CUDA kernels too.
-A non-float64 CUDA tensor on one of those raises =TypeError= before library
-lookup.
+A non-float64 CUDA tensor on those raises =TypeError= before library lookup.
 The message says the CUDA kernel requires float64.
 =lambert_w0=, =log_sum_exp=, =log_sigmoid=, and =sigmoid= are CPU-only.
 =ozaki2_matmul= and =gemm_exact_residual= are CPU-only too.

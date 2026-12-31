@@ -261,6 +261,9 @@ def calls() -> dict:
         "flyvbjerg_petersen_certified_se": lambda: sm.flyvbjerg_petersen_certified_se(y),
         "suffix_scatter_equilibration": lambda: sm.suffix_scatter_equilibration(y),
         "ruiz_equilibrate": lambda: sm.ruiz_equilibrate(a, 5, 1.0e-8),
+        "solve_assignment": lambda: sm.solve_assignment(
+            [[4.0, 1.0, 3.0], [2.0, 0.0, 5.0], [3.0, 2.0, 2.0]]
+        ),
         "solve_quadratic_real": lambda: sm.solve_quadratic_real(1.0, -3.0, 2.0),
         "kahan_triangle_area": lambda: sm.kahan_triangle_area(3.0, 4.0, 5.0),
         "comp_horner": lambda: sm.comp_horner([1.0, 2.0, 3.0], 0.5),

@@ -480,6 +480,8 @@ Other parts of the library are not in every language:
 - =fused_norm_dot= and =place_local= are in Rust and C11.
 - The functions for frames, the batches of distances, and the Simpson rule are
   in Rust.
+- The Horn spectrum is in Rust only.
+- Assignment is in Rust, C11, and Python.
 
 | Family | Rust | C11 | C++20 | Fortran 2008 | Python |
 |--------+------+-----+-------+--------------+--------|
@@ -588,6 +590,9 @@ The functions of =frameops=, =batchgeom= and =binary128= are the exception.
   =frame_exact_sqdist=.
   Two frames: =frame_rmsd=, =frame_rotate=, =frame_kabsch_rotation=,
   =frame_singular_values=.
+  Horn spectrum: =frame_horn_spectrum=, =FrameSpectrum=,
+  =frame_quaternion_rotation=, and =frame_symmetric_eigen=.
+  The Horn spectrum section below states the order and the NaN rule.
 - =rgsafemath_core::batchgeom=: squared distances and wraps of many rows.
   Open cell: =open_dist2_many= and =open_pair_distances=.
   Orthorhombic cell: =dist2_ortho_many=, =dist2_ortho_pairs=, =wrap_ortho_many=.
@@ -736,6 +741,50 @@ These names have no public module of their own:
   =norm2_plain_unguarded3=, =dot_plain_unguarded3=.
   =place_local= asks for memory next to the calling thread.
   =l1d_bytes= and =l1_stream_elems= tell the size of the L1 cache.
+
+* C++ headers for pair loops and small matrices
+
+These headers cover the arithmetic of particle codes.
+The first three need C++17 and no library.
+
+- =rgsafemath_lanes.hpp= has loops over structure-of-arrays input.
+  Distances come from =squares=, =within= and =farthest=.
+  =wrap= is for straight and tilted cells, and =extent= gives the box.
+  Histograms take =line_bins= or =periodic_bins=.
+  =ascending= orders a short list of keys.
+  The functions in =lanes= call the widest set of the processor.
+  The sets =sse2=, =avx2= and =avx512= are namespaces, with =scalar= off x86.
+  The type =Pack= of a set is for kernels of your own.
+  Every set returns the same bits, because no sum fuses with a product.
+  =mul_add= and =mul_sub= round once in every set.
+  =bytes_below= compares one byte for each lane.
+  =store_positions= lists the lanes of a mask.
+- =rgsafemath_lanes_each.hpp= compiles a file of the caller once per set.
+  Define =RGSAFEMATH_LANES_EACH= as that file before the include.
+  =RGSAFEMATH_LANES_PICK= then calls the widest set.
+- =rgsafemath_geometry.hpp= has vectors, cells and small matrices.
+  Products: =dot3=, =cross3=, =triple3= and =add_outer3=.
+  Directions: =project3=, =reject3= and =move_along3=.
+  =invert3= inverts a matrix, and =LowerCell= wraps into a tilted cell.
+  =symmetric_eigen<N>= solves a small symmetric matrix by Jacobi rotations.
+  =horn_matrix= and =quaternion_matrix= give a rotation fit.
+  =matrix_quaternion= goes back to the quaternion.
+  The functions also run under CUDA and HIP.
+  OpenMP offload code defines =RGSAFEMATH_OFFLOAD=.
+- =rgsafemath.hpp= has inline forms of functions that libm provides.
+  A build without SSE4.1 calls libm for the rounding functions.
+  Rounding: =floor_inline=, =ceil_inline=, =trunc_inline=, =round_inline=.
+  Rounding to even is =rint_inline=.
+  Remainders: =fmod_inline= and =remainder_inline=.
+  Exponents: =ldexp_inline= and =frexp_exponent_inline=.
+  =sqrt_inline= is the square root.
+  =split_inline= splits a repeated factor once.
+  =two_prod_split_inline= gives the exact error of a product.
+  =gemm_plain= is the matrix product in working precision.
+  Its last bits depend on the processor, unlike those of =gemm_dot2=.
+
+=benchmarks/bench_cpp_headers.cpp= times each kernel.
+Beside it runs the plain loop, the library function or the Eigen solver.
 
 * Speed of the bindings and of the exchange between processes
 
@@ -1129,6 +1178,44 @@ The reported device medians include transfers and synchronization.
 Factorization is timed separately and each checked solve includes all POTRS
 calls.
 
+** Adaptive correctly-rounded linear queries
+
+When only linear predictions \(q_j^\top A^{-1} b\) (such as GP posterior mean
+and gradient predictions) need correct binary64 rounding,
+=rounded_spd_queries_cm= and =rounded_spd_queries_diag_cm= avoid certifying
+every weight component.
+Both retain the exact sum of trial query contributions in =ExactAccumulator<2>=
+and bound the query error with the \(L_2\) Cauchy-Schwarz inequality using
+either a verified scalar floor \(A \succeq g I > 0\) or a heterogeneous positive
+diagonal floor \(A \succeq \operatorname{diag}(d) > 0\) (verified via
+=proves_positive_definite= or =proves_noise_floor= when =options.verify_floor=
+is true).
+
+The refinement ledger begins with =compensated_spd_residual_cm=, a twofold
+compensated residual \(r = b - A x \approx h + l \pm \mathrm{rad}\) with
+contraction-safe outward componentwise error radii for orders up to \(2^{20}\).
+Because componentwise rounding bars never decrease under cheap updates, the
+parameter-free impossibility test detects when twice the resulting minimum
+possible radius exceeds the rounding-cell width of any undecided query.
+When triggered on pass 0, only the initial residual is recomputed with
+=ExactAccumulator<2>= before continuing cheap updates from the reduced residual
+scale; if a later pass stalls or overflows, the ledger escalates to exact
+incremental residual accumulation for the remaining passes.
+
+=certify_spd_queries_dual_cm= certifies one-shot primal and dual solves
+\(x \approx A^{-1} b\), \(Z \approx A^{-1} Q\) via the sharp signed contraction
+interval
+\[
+s_j^\top A^{-1} r \in
+\left[\frac{r^\top s_j - \|r\|_2 \|s_j\|_2}{2 g},\;
+      \frac{r^\top s_j + \|r\|_2 \|s_j\|_2}{2 g}\right],
+\]
+which has half the width of ordinary symmetric Cauchy-Schwarz and preserves the
+sign of \(r^\top s_j\).
+For one-off right-hand sides, =rounded_spd_queries_cm= is faster because it
+avoids forming the \(k\) dual solves and dual residuals; dual certification
+amortizes only when \((A, Q, Z)\) is reused across many right-hand sides.
+
 * Correct rounding of simple symmetric eigenpairs
 
 A host, cuSOLVER or rocSOLVER routine supplies a full basis and ascending
@@ -1313,3 +1400,67 @@ Code 0 is the magnitude minimum, 1 the mask, and 2 the rescan.
 Code 3 is the repaired step, 4 the dropped-product mask, and 5 the xored bits.
 Any other code, and an omitted code, selects the repaired step.
 Lane and block shares stay on Knuth's two-sum and do not read that code.
+
+* Horn spectrum
+
+=frame_horn_spectrum= returns =FrameSpectrum= for the covariance =H= of
+=frame_kabsch_rotation=.
+=H[j][k]= is the sum over =i= of =w_i * a_i[j] * b_i[k]=.
+The rotation =R= brings the rows =b_i R= onto the rows =a_i=.
+=values= holds four eigenvalues in descending order, in the units of =H=.
+=vectors[k]= is the quaternion =(w, x, y, z)= of =values[k]=.
+Read as a map of column vectors, =R= is the standard right-handed (Hamilton)
+rotation matrix of the stored quaternion =(w, x, y, z)=.
+Because =R= multiplies rows from the right, the stored quaternion equals the
+right-handed quaternion of the inverse rotation, which takes =a_i= onto =b_i=.
+The right-handed quaternion of the rotation from =b_i= onto =a_i= is its
+conjugate =(w, -x, -y, -z)=.
+For example, a right-handed quarter turn about =z= from =b = (1, 0, 0)= onto
+=a = (0, 1, 0)= is stored as =(sqrt(1/2), 0, 0, -sqrt(1/2))=.
+Each eigenvalue is =trace(H R)= of its quaternion.
+The last eigenpair is the proper rotation =R= of the best improper map =-R=.
+=rotation(k)= is the row-form matrix of quaternion =k=, and =k= above 3 returns
+NaN.
+=frame_quaternion_rotation= maps one quaternion to the same matrix.
+=signed_singular_values= returns =s0=, =s1=, and =s2=, with =s0= at least =s1=
+and =s1= at least =s2=.
+=s2= is negative when the determinant of =H= is negative.
+A zero matrix gives four zero values, and =rotation(0)= is the identity.
+An entry that is not finite gives NaN in every value and every vector.
+The solver scales =H= by a power of two and scales the eigenvalues back.
+Multiplying =H= by a power of two leaves the vectors unchanged when every
+nonzero entry of the product stays normal.
+The vectors are unit length and orthonormal, including inside a tie.
+The first nonzero component of each vector is positive.
+Exact ties keep that sign and a fixed order.
+When the largest eigenvalue is separated from the next, that eigenpair agrees
+with =frame_kabsch_rotation=.
+The tests reject an eigenvalue error above 32 roundoff units.
+A unit is roundoff of the largest absolute entry.
+They reject a residual above the same bound.
+The functions do not allocate and do not panic.
+=frame_symmetric_eigen= solves the leading =n= by =n= block of a symmetric
+matrix, =n= at most 4, and reads the upper triangle.
+It is the block solve used when a frame alignment refits a tie.
+It is not a general symmetric eigensolver.
+Values past that block are zero, and the matching vectors are unit vectors.
+=n= above 4, or an entry that is not finite, gives NaN in every value and every
+vector.
+There is no C entry and no Python entry.
+@@rst::cite:`hornClosedFormAbsoluteOrientation1987`@@, @@rst::cite:`kabschSolutionBestRotation1976`@@,
+and @@rst::cite:`theobaldQuaternionCharacteristicPolynomial2005`@@ are the
+sources.
+=frame_symmetric_eigen= uses cyclic Jacobi and the relative rule of @@rst::cite:`demmelJacobiMethodMoreAccurate1992`@@.
+The calls are in @@rst::doc:`../howto/assignment`@@.
+
+* Assignment
+
+=rgsafemath_algo::assignment= solves a dense linear assignment problem.
+The functions are =solve_assignment= and =minimum_cost_assignment=.
+The types are =Assignment=, =AssignmentConfig=, =AssignmentWork=, =Certificate=,
+and =AssignmentError=.
+The choices are =Objective=, =Solver=, =Detail=, =NonFinite=, =Stall=, and
+=Guard=.
+=SHORTEST_PATH_FROM= is 98.
+C11 and Python export =solve_assignment=.
+See @@rst::doc:`../howto/assignment`@@.

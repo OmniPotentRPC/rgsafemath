@@ -666,6 +666,18 @@ fn pairs_of_results() {
 }
 
 #[test]
+fn frame_rotation() {
+    let h = [0.5, 2.0, 0.0, -1.0, 0.25, 0.0, 0.0, 0.0, 1.5];
+    for side in [1.0, -1.0] {
+        let lambda = output::<f64>(1).or_null();
+        let buffers = [input(&h.map(|x| side * x)), output::<f64>(9), lambda];
+        check("frame_kabsch_rotation", &buffers, |p| unsafe {
+            rgsafemath_frame_kabsch_rotation(p[0].cast(), p[1].cast(), p[2].cast())
+        });
+    }
+}
+
+#[test]
 fn accumulators() {
     let empty = rgsafemath_repro_acc_init();
     let mut filled = empty;
@@ -796,6 +808,26 @@ fn dense_products() {
             &[x, output::<f64>(rows * cols)],
             |p| unsafe { rgsafemath_log_softmax_rows(p[0].cast(), rows, cols, p[1].cast()) },
         );
+    }
+}
+
+#[test]
+fn plain_products() {
+    for [m, k, n] in SHAPES.into_iter().filter(|[m, _, n]| m * n > 0) {
+        for flags in 0..4 {
+            let (trans_a, trans_b) = (flags & 1, flags >> 1);
+            let (lda, ldb) = ([m, k][trans_a].max(1), [k, n][trans_b].max(1));
+            let buffers = [
+                input(&reals(m * k)),
+                input(&reals(k * n)),
+                change(&reals(m * n)),
+            ];
+            check("gemm_plain", &buffers, |p| unsafe {
+                let (a, b, c) = (p[0].cast(), p[1].cast(), p[2].cast());
+                let (trans_a, trans_b) = (trans_a as u32, trans_b as u32);
+                rgsafemath_gemm_plain(trans_a, trans_b, m, n, k, 0.5, a, lda, b, ldb, 2.0, c, m)
+            });
+        }
     }
 }
 
@@ -1425,6 +1457,14 @@ fn cholesky_factors() {
                 &[input(&a), output::<i32>(1)],
                 |p| unsafe {
                     rgsafemath_proves_positive_definite(p[0].cast(), n, order, 0.5, p[1].cast())
+                },
+            );
+            let floor = vec![0.1; n];
+            check(
+                "proves_noise_floor",
+                &[input(&a), input(&floor), output::<i32>(1)],
+                |p| unsafe {
+                    rgsafemath_proves_noise_floor(p[0].cast(), n, order, p[1].cast(), p[2].cast())
                 },
             );
             let mut factor = null_mut();
@@ -2120,6 +2160,10 @@ fn sizes_without_buffers() {
         check_sizes("gemm_dot2_cm", |[m, k, n]| {
             rgsafemath_gemm_dot2_cm(x, x, m, k, n, out)
         });
+        check_sizes("gemm_plain", |[m, k, n]| {
+            let (lda, ldb, ldc) = (m.max(1), k.max(1), m.max(1));
+            rgsafemath_gemm_plain(0, 0, m, n, k, 1.0, x, lda, x, ldb, 0.0, out, ldc)
+        });
         check_sizes("gemm_f16", |[m, k, n]| {
             rgsafemath_gemm_f16(u, u, m, k, n, out)
         });
@@ -2262,6 +2306,12 @@ fn sizes_without_buffers() {
         });
         check_sizes("proves_positive_definite", |[n]| {
             rgsafemath_proves_positive_definite(x, n, 0, 0.0, flag)
+        });
+        check_sizes("proves_noise_floor", |[n]| {
+            rgsafemath_proves_noise_floor(x, n, 0, x, flag)
+        });
+        check_sizes("proves_noise_floor_packed", |[n]| {
+            rgsafemath_proves_noise_floor_packed(x, n, x, flag)
         });
         check_sizes("binary128_sum", |[n]| {
             rgsafemath_binary128_sum(w, n, null(), quad)

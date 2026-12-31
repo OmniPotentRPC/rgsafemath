@@ -14,7 +14,7 @@
        and gives the same bits on x86-64 and on 64-bit Arm.
      </p>
      <div class="rgsm-hero-pills">
-       <span>v0.25.0</span>
+       <span>v0.26.0</span>
        <span>Same Bits on Every CPU</span>
        <span>Exact Sums and Products</span>
        <span>Integer CRT Recovery</span>
@@ -308,6 +308,7 @@ or MPFR.
    howto/ml_compiler_ad_integrations
    howto/pytorch_after_torchscript
    howto/binary128
+   howto/assignment
 
 .. toctree::
    :maxdepth: 2

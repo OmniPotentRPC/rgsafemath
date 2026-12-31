@@ -46,6 +46,19 @@ namespace rgsafemath {
 
 namespace detail {
 
+#if defined(__SSE2__)
+/// Two numbers that no later operation fuses with.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline __m128d round_barrier(__m128d x) noexcept {
+#if defined(__GNUC__)
+    __asm__("" : "+x"(x));
+#endif
+    return x;
+}
+#endif
+
 #if defined(__x86_64__) && defined(__GNUC__)
 /// `vaddsd` with `a` as the first source. A commuted add selects the other NaN.
 static inline double add_ord(double a, double b) noexcept {
@@ -145,6 +158,168 @@ static inline EftPair two_sum_inline(double a, double b) noexcept {
 }
 
 namespace detail {
+/// `x` rounded to an integer, ties to even, for `|x| < 2^51`. The sum with `3 * 2^51` has a
+/// spacing of one, so the addition rounds and the subtraction is exact.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double nearest_even_small(double x) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const double shift = 6755399441055744.0;
+    return round_barrier(round_barrier(x + shift) - shift);
+}
+
+/// Largest magnitude for `nearest_even_small`, exclusive. NaN and infinity fail the test.
+static inline bool rounds_small(double x) noexcept {
+#if defined(__GNUC__)
+    return __builtin_isless(std::fabs(x), 2251799813685248.0); // no exception for NaN
+#else
+    return std::fabs(x) < 2251799813685248.0;
+#endif
+}
+} // namespace detail
+
+/// `std::floor(x)` without a call or a branch on the fraction, for wraps in pair loops.
+/// A build without SSE4.1 calls libm for `std::floor`. The result differs in one case:
+/// `-0` becomes `+0`.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double floor_inline(double x) noexcept {
+    if (!detail::rounds_small(x)) return std::floor(x);
+    const double near = detail::nearest_even_small(x);
+    // The bits of near - x, read as an integer, are above zero where the rounding went up.
+    // Half of all inputs do, so this is a comparison and not a branch.
+    const auto gap = static_cast<std::int64_t>(detail::f64_bits(detail::round_barrier(near - x)));
+    const std::uint64_t up = std::uint64_t{0} - static_cast<std::uint64_t>(gap > 0);
+    double one = 0.0;
+    const std::uint64_t bits = 0x3ff0000000000000ULL & up;
+    std::memcpy(&one, &bits, sizeof(one));
+    return near - one;
+}
+
+/// `std::round(x)`: the nearest integer, halves away from zero, with the sign of `x`.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double round_inline(double x) noexcept {
+    if (!detail::rounds_small(x)) return std::round(x);
+    const double size = std::fabs(x);
+    const double near = detail::nearest_even_small(size);
+    const double gap = detail::round_barrier(size - near);
+    return std::copysign(near + (gap == 0.5 ? 1.0 : 0.0), x);
+}
+
+/// The nearest integer for `|x| < 2^52`, halves away from zero, through a conversion to an
+/// integer. It has the value of `round_inline` in fewer steps. A negative `x` that rounds to zero
+/// gives `+0`.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double round_below_2p52_inline(double x) noexcept {
+    // The largest double below one half. With one half itself the sum could round up to one.
+    const double t = x + std::copysign(0.49999999999999994, x);
+    return static_cast<double>(static_cast<long long>(t));
+}
+
+/// `std::ceil(x)` without a call, with the sign of `x`.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double ceil_inline(double x) noexcept {
+    if (!detail::rounds_small(x)) return std::ceil(x);
+    const double near = detail::nearest_even_small(x);
+#if defined(__SSE2__)
+    const __m128d at = _mm_set_sd(near), from = _mm_set_sd(x);
+    const __m128d one = _mm_and_pd(_mm_cmplt_sd(at, from), _mm_set_sd(1.0));
+    // The result is zero or has the sign of x already.
+    return _mm_cvtsd_f64(_mm_or_pd(_mm_add_sd(at, one), _mm_and_pd(from, _mm_set_sd(-0.0))));
+#else
+    return std::copysign(near + (near < x ? 1.0 : 0.0), x);
+#endif
+}
+
+/// `std::trunc(x)` without a call, with the sign of `x`.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double trunc_inline(double x) noexcept {
+    if (!detail::rounds_small(x)) return std::trunc(x);
+    return std::copysign(static_cast<double>(static_cast<long long>(x)), x);
+}
+
+/// `std::rint(x)` in the default rounding mode, which is also `std::nearbyint(x)`: the nearest
+/// integer, halves to the even one, with the sign of `x`.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double rint_inline(double x) noexcept {
+    if (!detail::rounds_small(x)) return std::rint(x);
+    return std::copysign(detail::nearest_even_small(x), x);
+}
+
+namespace detail {
+/// `size - whole * step` for a positive whole number, where that has a double and `whole * step`
+/// lies between half and twice `size`. The first difference is then exact.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double take_multiple(double size, double whole, double step) noexcept {
+    const double split = 134217729.0; // 2^27 + 1
+    const double wt = round_barrier(split * whole);
+    const double wh = round_barrier(wt - round_barrier(wt - whole));
+    const double wl = round_barrier(whole - wh);
+    const double st = round_barrier(split * step);
+    const double sh = round_barrier(st - round_barrier(st - step));
+    const double sl = round_barrier(step - sh);
+    const double p = round_barrier(whole * step);
+    double tail = round_barrier(round_barrier(wh * sh) - p);
+    tail = round_barrier(tail + round_barrier(wh * sl));
+    tail = round_barrier(tail + round_barrier(wl * sh));
+    tail = round_barrier(tail + round_barrier(wl * sl));
+    return round_barrier(size - p) - tail;
+}
+
+/// The range in which `take_multiple` neither overflows nor loses a bit.
+static inline bool steps_inline(double size, double step, double ratio) noexcept {
+    return ratio < 2251799813685248.0 && step > 0x1p-900 && size < 0x1p900;
+}
+} // namespace detail
+
+/// `std::fmod(x, y)`, which is exact. It is inline while the quotient is below 2^51.
+static inline double fmod_inline(double x, double y) noexcept {
+    const double size = std::fabs(x);
+    const double step = std::fabs(y);
+    if (size < step) return x;
+    const double ratio = size / step;
+    if (!detail::steps_inline(size, step, ratio)) return std::fmod(x, y);
+    // The rounded quotient can reach the next integer, which leaves a negative rest.
+    double rest = detail::take_multiple(size, floor_inline(ratio), step);
+    if (rest < 0.0) rest += step;
+    return std::copysign(rest, x);
+}
+
+/// `std::remainder(x, y)`, which is exact. It is inline while the quotient is below 2^51.
+static inline double remainder_inline(double x, double y) noexcept {
+    const double size = std::fabs(x);
+    const double step = std::fabs(y);
+    const double ratio = size / step;
+    if (!detail::steps_inline(size, step, ratio)) return std::remainder(x, y);
+    const double whole = detail::nearest_even_small(ratio);
+    double rest = whole > 0.0 ? detail::take_multiple(size, whole, step) : size;
+    // The rounded quotient can lie on the other side of a half integer.
+    const double half = 0.5 * step;
+    const double off = std::fabs(rest);
+    if (off > half || (off == half && 2.0 * floor_inline(0.5 * whole) != whole)) {
+        rest -= std::copysign(step, rest);
+    }
+    if (rest == 0.0) return std::copysign(0.0, x);
+    return std::signbit(x) ? -rest : rest;
+}
+
+namespace detail {
 /// `two_sum_inline` that also holds for `b = ±DBL_MAX`, where `s - a` can overflow and makes the
 /// error NaN. It cannot once the operands are swapped. The barriers keep the swap on that path.
 #if defined(__GNUC__)
@@ -179,6 +354,176 @@ static inline EftPair two_prod_fma_inline(double a, double b) noexcept {
     const double p = detail::round_barrier(a * b);
     const double e = detail::round_barrier(detail::fused(a, b, -p));
     return {p, e};
+}
+
+/// A double as the sum of two parts with at most 26 significant bits each.
+struct SplitParts {
+    double hi = 0.0;
+    double lo = 0.0;
+};
+
+/// Veltkamp's split of `a`, for `|a| < 2^996`.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline SplitParts split_inline(double a) noexcept {
+#if defined(FP_FAST_FMA) || defined(__FMA__) || defined(__aarch64__)
+    const double c = detail::round_barrier(134217729.0 * a); // 2^27 + 1
+#else
+    const double c = 134217729.0 * a;
+#endif
+    const double hi = c - (c - a);
+    return {hi, a - hi};
+}
+
+/// `v` as one rounded number. The compiler cannot fuse the product that gave `v` into the next
+/// sum.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double rounded_inline(double v) noexcept { return detail::round_barrier(v); }
+
+/// `two_sum_inline` for terms that are already rounded: loaded numbers, sums, and products that
+/// went through `rounded_inline`. No term can then fuse with a product, so the compiler may keep
+/// several of these sums in one vector register.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline EftPair two_sum_rounded(double a, double b) noexcept {
+    const double s = a + b;
+    const double v = s - a;
+    return {s, (a - (s - v)) + (b - v)};
+}
+
+/// `a * b` and its rounding error from the parts of both factors (Dekker). A build with FMA
+/// instructions takes the error from one of them. A build without them has no library call here,
+/// unlike `two_prod_fma_inline`, and a factor that repeats is split once.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline EftPair two_prod_split_inline(double a, SplitParts as, double b,
+                                            SplitParts bs) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const double p = detail::round_barrier(a * b);
+#if defined(FP_FAST_FMA) || defined(__FMA__) || defined(__aarch64__)
+    (void)as;
+    (void)bs;
+    return {p, std::fma(a, b, -p)};
+#else
+    return {p, ((as.hi * bs.hi - p) + as.hi * bs.lo + as.lo * bs.hi) + as.lo * bs.lo};
+#endif
+}
+
+/// The correctly rounded square root in one instruction, without the library call that sets
+/// `errno` for a negative number.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double sqrt_inline(double x) noexcept {
+#if defined(__SSE2__)
+    return _mm_cvtsd_f64(_mm_sqrt_pd(_mm_set1_pd(x)));
+#else
+    return std::sqrt(x);
+#endif
+}
+
+/// `d` less the multiple of `period` that brings it to `[-period / 2, period / 2)`, up to
+/// rounding.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double nearest_period_inline(double d, double period) noexcept {
+    return d - period * floor_inline(d / period + 0.5);
+}
+
+/// The dot product of two short vectors of fixed length in binary64. The products add up in a
+/// balanced tree, so the longest chain of additions is about `log2(N)`.
+template <int N>
+static inline double dot_fixed(const double *x, const double *y) noexcept {
+    static_assert(N > 0, "a dot product needs an element");
+    if constexpr (N == 1) {
+        return rounded_inline(x[0] * y[0]);
+    } else {
+        constexpr int half = (N + 1) / 2;
+        return dot_fixed<half>(x, y) + dot_fixed<N - half>(x + half, y + half);
+    }
+}
+
+/// The sum from left to right in binary64, one number at a time.
+static inline double sum_plain(const double *x, std::size_t n) noexcept {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < n; ++i) sum += x[i];
+    return sum;
+}
+
+/// The dot product from left to right in binary64, one product at a time. No sum fuses with a
+/// product.
+static inline double dot_plain(const double *x, const double *y, std::size_t n) noexcept {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < n; ++i) sum += rounded_inline(x[i] * y[i]);
+    return sum;
+}
+
+/// The plain sums of a Hermitian product and the sums of the magnitudes of their terms.
+struct HermitianSums {
+    double re = 0.0;       ///< real part of `sum a conj(b)`
+    double im = 0.0;       ///< imaginary part of `sum a conj(b)`
+    double square_a = 0.0; ///< `sum |a|^2`
+    double square_b = 0.0; ///< `sum |b|^2`
+    double size_re = 0.0;  ///< sum of the magnitudes in `re`
+    double size_im = 0.0;  ///< sum of the magnitudes in `im`
+};
+
+/// Products of two complex rows, given as real and imaginary parts in turn. Each sum runs from
+/// left to right in binary64, so `re`, `square_a` and `square_b` have the bits of `dot_plain`
+/// over the `2 n` parts.
+static inline HermitianSums hermitian_plain(const double *a, const double *b,
+                                            std::size_t n) noexcept {
+#if defined(__SSE2__)
+    // Two sums to a register: the products, the squares and the magnitudes.
+    const __m128d second_minus = _mm_set_pd(-0.0, 0.0);
+    const __m128d minus = _mm_set1_pd(-0.0);
+    __m128d sums = _mm_setzero_pd();
+    __m128d squares = _mm_setzero_pd();
+    __m128d sizes = _mm_setzero_pd();
+    for (std::size_t i = 0; i < n; ++i) {
+        const __m128d x = _mm_loadu_pd(a + 2 * i);
+        const __m128d y = _mm_loadu_pd(b + 2 * i);
+        const __m128d along = detail::round_barrier(_mm_mul_pd(x, y));
+        const __m128d across = detail::round_barrier(_mm_mul_pd(_mm_shuffle_pd(x, x, 1), y));
+        const __m128d xx = detail::round_barrier(_mm_mul_pd(x, x));
+        const __m128d yy = detail::round_barrier(_mm_mul_pd(y, y));
+        const __m128d p = _mm_unpacklo_pd(along, across);
+        const __m128d q = _mm_unpackhi_pd(along, across);
+        sums = _mm_add_pd(_mm_add_pd(sums, p), _mm_xor_pd(q, second_minus));
+        squares = _mm_add_pd(_mm_add_pd(squares, _mm_unpacklo_pd(xx, yy)), _mm_unpackhi_pd(xx, yy));
+        sizes = _mm_add_pd(sizes, _mm_add_pd(_mm_andnot_pd(minus, p), _mm_andnot_pd(minus, q)));
+    }
+    const auto low = [](__m128d v) { return _mm_cvtsd_f64(v); };
+    const auto high = [](__m128d v) { return _mm_cvtsd_f64(_mm_unpackhi_pd(v, v)); };
+    return {low(sums), high(sums), low(squares), high(squares), low(sizes), high(sizes)};
+#else
+    HermitianSums out;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double ar = a[2 * i];
+        const double ai = a[2 * i + 1];
+        const double br = b[2 * i];
+        const double bi = b[2 * i + 1];
+        const double rr = rounded_inline(ar * br);
+        const double ii = rounded_inline(ai * bi);
+        const double ir = rounded_inline(ai * br);
+        const double ri = rounded_inline(ar * bi);
+        out.re = (out.re + rr) + ii;
+        out.im = (out.im + ir) - ri;
+        out.square_a = (out.square_a + rounded_inline(ar * ar)) + rounded_inline(ai * ai);
+        out.square_b = (out.square_b + rounded_inline(br * br)) + rounded_inline(bi * bi);
+        out.size_re += std::fabs(rr) + std::fabs(ii);
+        out.size_im += std::fabs(ir) + std::fabs(ri);
+    }
+    return out;
+#endif
 }
 
 /// Inline header-only streaming compensated Sum2 accumulator (zero FFI overhead).
@@ -551,6 +896,12 @@ static inline double blue_norm2_short(const double *x, std::size_t n) noexcept {
     return blue_norm2_scaled_short(x, n);
 }
 } // namespace detail
+
+/// `std::ldexp(x, exp)` without a call: `x * 2^exp`, rounded once.
+static inline double ldexp_inline(double x, int exp) noexcept { return detail::ldexp_f64(x, exp); }
+
+/// The exponent that `std::frexp(x, &exp)` stores for a finite `x`, zero for zero.
+static inline int frexp_exponent_inline(double x) noexcept { return x == 0.0 ? 0 : detail::frexp_exp(x); }
 
 /// Dot product. Lengths below 8 run inline on every x86-64 unit whose CPU has
 /// FMA, including a baseline unit that did not pass `-mfma`.
@@ -1219,6 +1570,20 @@ inline double acos_certified(double x) noexcept { return rgsafemath_acos_certifi
 inline double atan2_certified(double y, double x) noexcept {
     return rgsafemath_atan2_certified(y, x);
 }
+
+/// The proper rotation `R`, for row vectors, that brings one centered frame closest to another.
+struct FrameAlign {
+    double rotation[3][3];
+    /// The trace of `h R`.
+    double lambda;
+};
+
+/// Align the rows `b_i R` with the rows `a_i`, from `h[j][k] = sum_i a_i[j] b_i[k]`.
+inline FrameAlign frame_kabsch_rotation(const double h[3][3]) noexcept {
+    FrameAlign fit;
+    rgsafemath_frame_kabsch_rotation(h[0], fit.rotation[0], &fit.lambda);
+    return fit;
+}
 inline double half_minus_atan_over_pi(double t) noexcept {
     return rgsafemath_half_minus_atan_over_pi(t);
 }
@@ -1783,6 +2148,27 @@ inline void gemm_dot2_cm(
     detail::require_disjoint(a, mk, out, mn, sizeof(double), what);
     detail::require_disjoint(b, kn, out, mn, sizeof(double), what);
     detail::require_ok(rgsafemath_gemm_dot2_cm(a, b, m, k, n, out), what);
+}
+
+/// `C = alpha * op(A) * op(B) + beta * C` in working precision, column-major, with `op(A)` of
+/// `m` by `k` and `op(B)` of `k` by `n`.
+inline void gemm_plain(
+    bool trans_a,
+    bool trans_b,
+    std::size_t m,
+    std::size_t n,
+    std::size_t k,
+    double alpha,
+    const double *a,
+    std::size_t lda,
+    const double *b,
+    std::size_t ldb,
+    double beta,
+    double *c,
+    std::size_t ldc) {
+    detail::require_ok(
+        rgsafemath_gemm_plain(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc),
+        "rgsafemath::gemm_plain failed");
 }
 
 /// Move-only RAII wrapper for opt-in logical-order binary64 reductions (`RGO1`).
@@ -4055,6 +4441,28 @@ inline bool proves_positive_definite_packed(
     detail::require_ok(
         rgsafemath_proves_positive_definite_packed(a_packed, n, shift, &proved),
         "rgsafemath::proves_positive_definite_packed failed");
+    return proved == 1;
+}
+
+/// Proves that `A - diag(floor)` is strictly positive definite, from its lower triangle.
+/// `false` is no statement.
+inline bool proves_noise_floor(
+    const double *a, std::size_t n, int order, const double *floor) {
+    int32_t proved = 0;
+    detail::require_ok(
+        rgsafemath_proves_noise_floor(a, n, order, floor, &proved),
+        "rgsafemath::proves_noise_floor failed");
+    return proved == 1;
+}
+
+/// Proves that `A - diag(floor)` is strictly positive definite from a row-major packed lower
+/// triangle. `false` is no statement.
+inline bool proves_noise_floor_packed(
+    const double *a_packed, std::size_t n, const double *floor) {
+    int32_t proved = 0;
+    detail::require_ok(
+        rgsafemath_proves_noise_floor_packed(a_packed, n, floor, &proved),
+        "rgsafemath::proves_noise_floor_packed failed");
     return proved == 1;
 }
 

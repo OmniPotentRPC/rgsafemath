@@ -70,7 +70,94 @@ static int check_binary128_short_sqrt() {
     return EXIT_SUCCESS;
 }
 
+// floor_inline and round_inline against the C library around every integer and
+// half integer they can meet, and on random bits.
+int check_inline_rounding() {
+    const double inf = std::numeric_limits<double>::infinity();
+    std::vector<double> xs = {0.0, 5e-324, 2.2250738585072014e-308, inf,
+                              std::numeric_limits<double>::max(), 0.49999999999999994};
+    for (int e = -3; e <= 54; ++e) {
+        const double base = std::ldexp(1.0, e);
+        for (const double step : {-1.0, -0.5, 0.0, 0.5, 1.0, 1.5}) {
+            xs.push_back(std::fabs(base + step));
+            xs.push_back(std::fabs(std::nextafter(base + step, inf)));
+            xs.push_back(std::fabs(std::nextafter(base + step, -inf)));
+        }
+    }
+    std::uint64_t state = 0x9e3779b97f4a7c15ULL;
+    for (int i = 0; i < 200000; ++i) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        // Exponents from 2^-60 to 2^60.
+        const std::uint64_t bits = (state & 0xfffffffffffffULL) | ((963 + (state >> 52) % 121) << 52);
+        double x = 0.0;
+        std::memcpy(&x, &bits, sizeof(x));
+        xs.push_back(x);
+    }
+    for (const double size : xs) {
+        for (const double x : {size, -size}) {
+            CHECK(rgsafemath::floor_inline(x) == std::floor(x));
+            CHECK(rgsafemath::round_inline(x) == std::round(x));
+            CHECK(std::signbit(rgsafemath::round_inline(x)) == std::signbit(std::round(x)));
+        }
+    }
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    CHECK(std::isnan(rgsafemath::floor_inline(nan)) && std::isnan(rgsafemath::round_inline(nan)));
+    return EXIT_SUCCESS;
+}
+
+int check_scalar_atan2() {
+    const double inf = std::numeric_limits<double>::infinity();
+    const std::vector<double> parts = {0.0,  -0.0, 1.0,    -1.0,  0.3, -2.5, 1e-300,
+                                       -1e-300, 1e300, 5e-324, inf, -inf, 7.0, -1e17};
+    for (const double y : parts) {
+        for (const double x : parts) {
+            const double one = rgsafemath::atan2_certified(y, x);
+            double slice = 0.0;
+            rgsafemath::atan2_certified_slice(&y, &x, &slice, 1);
+            CHECK(std::memcmp(&one, &slice, sizeof(one)) == 0);
+            CHECK(std::fabs(one - std::atan2(y, x)) <= 4e-16 * std::fabs(one));
+        }
+    }
+    return EXIT_SUCCESS;
+}
+
+// A turned frame gives its rotation back, and a mirrored one a proper rotation.
+int check_frame_rotation() {
+    const double turn[3][3] = {{2.0 / 3, -1.0 / 3, 2.0 / 3}, {2.0 / 3, 2.0 / 3, -1.0 / 3}, {-1.0 / 3, 2.0 / 3, 2.0 / 3}};
+    const double frame[4][3] = {{1.0, 0.5, -0.25}, {-0.75, 1.5, 0.5}, {0.25, -1.0, 2.0}, {-0.5, -1.0, -2.25}};
+    for (const double mirror : {1.0, -1.0}) {
+        double h[3][3] = {}, squares = 0.0;
+        for (const auto &b : frame) {
+            for (int j = 0; j < 3; ++j) {
+                double a = 0.0;
+                for (int k = 0; k < 3; ++k) a += mirror * b[k] * turn[k][j];
+                for (int k = 0; k < 3; ++k) h[j][k] += a * b[k];
+                squares += b[j] * b[j];
+            }
+        }
+        const rgsafemath::FrameAlign fit = rgsafemath::frame_kabsch_rotation(h);
+        const auto &r = fit.rotation;
+        const double determinant = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) -
+                                   r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) +
+                                   r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+        CHECK(std::fabs(determinant - 1.0) <= 1e-15 * 8);
+        double trace = 0.0;
+        for (int j = 0; j < 3; ++j) {
+            for (int k = 0; k < 3; ++k) {
+                trace += h[j][k] * r[k][j];
+                if (mirror > 0.0) CHECK(std::fabs(r[j][k] - turn[j][k]) <= 1e-15 * 8);
+            }
+        }
+        CHECK(std::fabs(trace - fit.lambda) <= 1e-14 * squares);
+        CHECK(mirror > 0.0 ? std::fabs(fit.lambda - squares) <= 1e-14 * squares : fit.lambda < squares);
+    }
+    return EXIT_SUCCESS;
+}
+
 int main() {
+    CHECK(check_frame_rotation() == EXIT_SUCCESS);
     CHECK(rgsafemath::verify_no_fp_contraction());
 
     const std::vector<double> xs = {1.0e16, 1.0, -1.0e16, 2.0};
@@ -167,6 +254,9 @@ int main() {
     CHECK(std::fabs(rgsafemath::asin_certified(0.5) - std::asin(0.5)) < 1e-15);
     CHECK(std::fabs(rgsafemath::acos_certified(0.5) - std::acos(0.5)) < 1e-15);
     CHECK(std::fabs(rgsafemath::atan2_certified(1.0, 1.0) - std::atan2(1.0, 1.0)) < 1e-15);
+    if (check_inline_rounding() != EXIT_SUCCESS || check_scalar_atan2() != EXIT_SUCCESS) {
+        return EXIT_FAILURE;
+    }
     CHECK(std::fabs(rgsafemath::half_minus_atan_over_pi(1.0e8) - 1.0 / (M_PI * 1.0e8)) < 1e-22);
 
     CHECK(std::fabs(rgsafemath::erfcx_certified(1.0) - 0.42758357615580706) < 1e-15);
@@ -1011,6 +1101,23 @@ int main() {
             false));
     }
 
+    {
+        const std::vector<double> a = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+        const std::vector<double> b = {1.0, 0.0, 3.0, 2.0, -1.0, 1.0};
+        std::vector<double> c(4, 1.0);
+        rgsafemath::gemm_plain(false, false, 2, 2, 3, 2.0, a.data(), 2, b.data(), 3, 1.0, c.data(),
+                               2);
+        CHECK(c == std::vector<double>({33.0, 41.0, 9.0, 13.0}));
+        bool refused = false;
+        try {
+            rgsafemath::gemm_plain(true, false, 2, 2, 3, 1.0, a.data(), 2, b.data(), 3, 0.0,
+                                   c.data(), 2);
+        } catch (const std::invalid_argument &) {
+            refused = true;
+        }
+        CHECK(refused);
+    }
+
     /* v0.10.0: column-major C++20 APIs, blue_norm2_rows, sub-1e-154 angles, and dd64 under -O3 -ffp-contract=fast */
     {
         const std::vector<double> a_cm = {1.0e8, 1.0, 2.0, 3.0, -1.0e8, 4.0};
@@ -1123,6 +1230,13 @@ int main() {
         pf2.border_packed_tail(a3_packed + 1, 2);
         CHECK(pf2.lower_packed() == lp);
         CHECK(rgsafemath::proves_positive_definite_packed(a3_packed, 3));
+        const double floor3_ok[3] = {1.0, 1.0, 1.0};
+        const double floor3_bad[3] = {1.0, 1.0, 12.0};
+        const double a3_dense[9] = {4.0, 2.0, -2.0, 2.0, 5.0, 1.0, -2.0, 1.0, 11.0};
+        CHECK(rgsafemath::proves_noise_floor(a3_dense, 3, SpdFactor::col_major, floor3_ok));
+        CHECK(!rgsafemath::proves_noise_floor(a3_dense, 3, SpdFactor::col_major, floor3_bad));
+        CHECK(rgsafemath::proves_noise_floor_packed(a3_packed, 3, floor3_ok));
+        CHECK(!rgsafemath::proves_noise_floor_packed(a3_packed, 3, floor3_bad));
         double rhs3[3] = {2.0, 6.0, 10.0};
         double ref3[3];
         pf.solve(rhs3, ref3);

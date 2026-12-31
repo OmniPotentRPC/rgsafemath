@@ -16,40 +16,6 @@ use super::round::{
 };
 use super::u256::{U256, widening_mul};
 
-#[inline]
-pub(super) fn add(a: Binary128, b: Binary128) -> Binary128 {
-    add_mode(a, b, RoundMode::NearestEven)
-}
-
-#[inline]
-pub(super) fn sub(a: Binary128, b: Binary128) -> Binary128 {
-    add(a, neg(b))
-}
-
-#[inline]
-pub(super) fn mul(a: Binary128, b: Binary128) -> Binary128 {
-    mul_mode(a, b, RoundMode::NearestEven)
-}
-
-#[inline]
-pub(super) fn div(a: Binary128, b: Binary128) -> Binary128 {
-    div_fast(a, b, RoundMode::NearestEven)
-}
-
-#[inline]
-pub(super) fn sqrt(a: Binary128) -> Binary128 {
-    sqrt_mode(a, RoundMode::NearestEven)
-}
-
-#[inline(always)]
-pub(super) fn fma(a: Binary128, b: Binary128, c: Binary128) -> Binary128 {
-    if let Some(value) = fma_acc_ge(a, b, c) {
-        value
-    } else {
-        fma_cold(a, b, c)
-    }
-}
-
 #[cold]
 #[inline(never)]
 fn fma_cold(a: Binary128, b: Binary128, c: Binary128) -> Binary128 {
@@ -529,54 +495,6 @@ pub(super) fn fma_mode(a: Binary128, b: Binary128, c: Binary128, mode: RoundMode
     }
 }
 
-pub(super) fn add_with(a: Binary128, b: Binary128, arith: u32) -> Binary128 {
-    match arith {
-        1 => super::approx::approx_add(a, b),
-        2 => add_toward_zero(a, b),
-        _ => add(a, b),
-    }
-}
-
-pub(super) fn sub_with(a: Binary128, b: Binary128, arith: u32) -> Binary128 {
-    match arith {
-        1 => super::approx::approx_sub(a, b),
-        2 => add_toward_zero(a, neg(b)),
-        _ => sub(a, b),
-    }
-}
-
-pub(super) fn mul_with(a: Binary128, b: Binary128, arith: u32) -> Binary128 {
-    match arith {
-        1 => super::approx::approx_mul(a, b),
-        2 => mul_toward_zero(a, b),
-        _ => mul(a, b),
-    }
-}
-
-pub(super) fn div_with(a: Binary128, b: Binary128, arith: u32) -> Binary128 {
-    match arith {
-        1 => super::approx::approx_div(a, b),
-        2 => div_toward_zero(a, b),
-        _ => div(a, b),
-    }
-}
-
-pub(super) fn sqrt_with(a: Binary128, arith: u32) -> Binary128 {
-    match arith {
-        1 => super::approx::approx_sqrt(a),
-        2 => sqrt_toward_zero(a),
-        _ => sqrt(a),
-    }
-}
-
-pub(super) fn fma_with(a: Binary128, b: Binary128, c: Binary128, arith: u32) -> Binary128 {
-    match arith {
-        1 => super::approx::approx_fma(a, b, c),
-        2 => fma_toward_zero(a, b, c),
-        _ => fma(a, b, c),
-    }
-}
-
 /// Toward-zero arithmetic. The public default stays nearest-even.
 pub(super) fn add_toward_zero(a: Binary128, b: Binary128) -> Binary128 {
     add_mode(a, b, RoundMode::TowardZero)
@@ -584,14 +502,6 @@ pub(super) fn add_toward_zero(a: Binary128, b: Binary128) -> Binary128 {
 
 pub(super) fn mul_toward_zero(a: Binary128, b: Binary128) -> Binary128 {
     mul_mode(a, b, RoundMode::TowardZero)
-}
-
-pub(super) fn div_toward_zero(a: Binary128, b: Binary128) -> Binary128 {
-    div_fast(a, b, RoundMode::TowardZero)
-}
-
-pub(super) fn sqrt_toward_zero(a: Binary128) -> Binary128 {
-    sqrt_mode(a, RoundMode::TowardZero)
 }
 
 pub(super) fn fma_toward_zero(a: Binary128, b: Binary128, c: Binary128) -> Binary128 {
@@ -707,40 +617,6 @@ struct Acc {
     exp: i32,
     sig0: u64,
     sig1: u64,
-}
-
-/// Positive normals whose product is at most 60 binades above `c`.
-/// The accumulator in a long dot sits in this region after the first terms.
-#[inline(always)]
-fn fma_acc_ge(a: Binary128, b: Binary128, c: Binary128) -> Option<Binary128> {
-    let prod = mul_pos(a, b)?;
-    if c.lo == 0 && c.hi == 0 {
-        return Some(pack_acc(round_prod(prod)?));
-    }
-    let acc = acc_from(c)?;
-    Some(pack_acc(add_prod(acc, prod)?))
-}
-
-#[inline(always)]
-/// Finite normals whose product is a finite normal.
-/// Subnormals, specials, and overflow return `None`.
-/// x86_64 slices use the register product. This path remains for NEON.
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-pub(super) fn mul_normals(a: Binary128, b: Binary128) -> Option<Binary128> {
-    let sign = (a.hi ^ b.hi) & (1u64 << 63);
-    let a = Binary128 {
-        lo: a.lo,
-        hi: a.hi & !(1u64 << 63),
-    };
-    let b = Binary128 {
-        lo: b.lo,
-        hi: b.hi & !(1u64 << 63),
-    };
-    let prod = mul_pos(a, b)?;
-    let acc = round_prod(prod)?;
-    let mut out = pack_acc(acc);
-    out.hi |= sign;
-    Some(out)
 }
 
 #[inline(always)]
@@ -1479,7 +1355,7 @@ fn bits_below(lo: u128, hi: u128, pos: u32) -> bool {
 
 #[cfg(test)]
 mod fast_fma_tests {
-    use super::{RoundMode, fma, fma_acc_ge, fma_mode, fma_normals};
+    use super::{RoundMode, fma_cold, fma_mode, fma_normals};
     use crate::binary128::Binary128;
     use alloc::vec::Vec;
 
@@ -1507,7 +1383,7 @@ mod fast_fma_tests {
                 c.hi = (c.hi & 0x7fff_ffff_ffff_ffff) | sign;
                 c
             };
-            let got = fma(a, b, c);
+            let got = fma_cold(a, b, c);
             let expect = fma_mode(a, b, c, RoundMode::NearestEven);
             assert_eq!(got, expect, "{a:?} {b:?} {c:?}");
         }
@@ -1516,7 +1392,7 @@ mod fast_fma_tests {
         for i in 0..200 {
             let x = Binary128::from_bits(i * 17, 0x3fff_0000_0000_0000 | (i * 3));
             let y = Binary128::from_bits(i * 9, 0x3fff_0000_0000_0000 | (i * 5));
-            acc = fma(x, y, acc);
+            acc = fma_cold(x, y, acc);
             slow = fma_mode(x, y, slow, RoundMode::NearestEven);
         }
         assert_eq!(acc, slow);
@@ -1524,7 +1400,7 @@ mod fast_fma_tests {
         for i in 0..80 {
             let x = Binary128::from_bits(i * 17 + 1, 0x3fff_0000_0000_0000 | (i * 3));
             let y = Binary128::from_bits(i * 9 + 3, 0x3fff_0000_0000_0000 | (i * 5));
-            let got = fma_acc_ge(x, y, acc).expect("unit interval stays on the short path");
+            let got = fma_normals(x, y, acc).expect("unit interval stays on the short path");
             acc = fma_mode(x, y, acc, RoundMode::NearestEven);
             assert_eq!(got, acc);
         }

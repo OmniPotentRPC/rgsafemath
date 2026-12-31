@@ -13,6 +13,7 @@
 //! overflow or precision loss.
 
 use crate::eft::Sum2;
+use crate::environment::in_default;
 use crate::repro::ReproAcc;
 
 /// Losslessly convert IEEE 754 `binary16` (`u16` bits) to `binary64` (`f64`).
@@ -212,11 +213,14 @@ pub fn repro_sum_f16(bits: &[u16]) -> f64 {
 /// Bit-exact, rank-invariant sum of `bfloat16` values.
 #[inline]
 pub fn repro_sum_bf16(bits: &[u16]) -> f64 {
-    let mut acc = ReproAcc::new();
-    for &b in bits {
-        acc.add(bf16_to_f64(b));
-    }
-    acc.finalize()
+    // The conversion of a NaN can raise an exception.
+    in_default(|| {
+        let mut acc = ReproAcc::new();
+        for &b in bits {
+            acc.add(bf16_to_f64(b));
+        }
+        acc.finalize()
+    })
 }
 
 /// 106-bit compensated dot product of two IEEE 754 `binary16` slices.

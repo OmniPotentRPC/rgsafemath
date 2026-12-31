@@ -372,7 +372,7 @@ pub(super) fn sqrt_scaled(sig: u128) -> (u128, bool) {
 #[cfg(test)]
 mod tests {
     use super::super::Binary128;
-    use super::super::arith::{sqrt_toward_zero, sqrt_with};
+    use super::super::arith::sqrt_mode;
     use super::super::round::{Class, RoundMode, classify, round_mag};
     use super::super::u256::U256;
     use super::super::wide::isqrt_u256;
@@ -463,8 +463,11 @@ mod tests {
         }
         for x in values {
             assert_eq!(x.sqrt(), reference(x, false), "nearest {x:?}");
-            assert_eq!(sqrt_toward_zero(x), reference(x, true), "toward zero {x:?}");
-            assert_eq!(sqrt_with(x, 2), reference(x, true), "arith 2 {x:?}");
+            assert_eq!(
+                sqrt_mode(x, RoundMode::TowardZero),
+                reference(x, true),
+                "toward zero {x:?}"
+            );
         }
     }
 }

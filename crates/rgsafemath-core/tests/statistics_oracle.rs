@@ -418,6 +418,24 @@ fn ln_beta_at_the_ends_of_its_domain() {
     ] {
         assert!(f(a, b).is_nan() && f(b, a).is_nan(), "{a} {b}");
     }
+    // For tiny subnormal a <= b, B(a, b) = (a + b) / (a * b) * (1 + O(a * b)),
+    // so ln B(a, a) = ln(2) - ln(a) with no reciprocal overflow on 1 / b.
+    let min_sub = f64::from_bits(1);
+    let got_min = f(min_sub, min_sub);
+    let want_min = 1075.0 * core::f64::consts::LN_2;
+    assert!(
+        (got_min - want_min).abs() <= ulp(want_min),
+        "ln_beta(min_sub, min_sub) = {got_min}, want {want_min}"
+    );
+    let a_sub = f64::from_bits(3);
+    let b_sub = f64::from_bits(5);
+    let got_pair = f(a_sub, b_sub);
+    let want_pair = rg::ln_certified(8.0 / 5.0) - rg::ln_certified(a_sub);
+    assert!(
+        (got_pair - want_pair).abs() <= 2.0 * ulp(want_pair),
+        "ln_beta(3*min_sub, 5*min_sub) = {got_pair}, want {want_pair}"
+    );
+    assert_eq!(got_pair.to_bits(), f(b_sub, a_sub).to_bits());
 }
 
 /// Parameters on every branch of the algorithms for the beta distribution.

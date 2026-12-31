@@ -22,32 +22,11 @@ pub(super) fn approx_add(a: Binary128, b: Binary128) -> Binary128 {
     from_pair(h, l)
 }
 
-pub(super) fn approx_sub(a: Binary128, b: Binary128) -> Binary128 {
-    approx_add(a, -b)
-}
-
 pub(super) fn approx_mul(a: Binary128, b: Binary128) -> Binary128 {
     let Some((ah, al, bh, bl)) = pairs(a, b) else {
         return a * b;
     };
     let (h, l) = dd_mul(ah, al, bh, bl);
-    from_pair(h, l)
-}
-
-pub(super) fn approx_div(a: Binary128, b: Binary128) -> Binary128 {
-    let Some((ah, al, bh, bl)) = pairs(a, b) else {
-        return a / b;
-    };
-    let (h, l) = dd_div(ah, al, bh, bl);
-    from_pair(h, l)
-}
-
-pub(super) fn approx_sqrt(a: Binary128) -> Binary128 {
-    if !in_dd(a) {
-        return a.sqrt();
-    }
-    let (ah, al) = to_dd(a);
-    let (h, l) = dd_sqrt(ah, al);
     from_pair(h, l)
 }
 
@@ -129,10 +108,6 @@ fn dd_add(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
     fast_two_sum(h, l)
 }
 
-fn dd_sub(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
-    dd_add(ah, al, -bh, -bl)
-}
-
 fn dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
     let (p, e) = two_prod(ah, bh);
     let cross = ah * bl;
@@ -142,82 +117,4 @@ fn dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
     let err = err + e;
     let err = err + tiny;
     fast_two_sum(p, err)
-}
-
-fn dd_div(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
-    if bh == 0.0 {
-        return (ah / bh, 0.0);
-    }
-    let q1 = ah / bh;
-    let (p, e) = two_prod(q1, bh);
-    let prod_lo = e + q1 * bl;
-    let (ph, pl) = fast_two_sum(p, prod_lo);
-    let (rh, rl) = dd_sub(ah, al, ph, pl);
-    let q2 = rh / bh;
-    let extra = rl / bh;
-    fast_two_sum(q1, q2 + extra)
-}
-
-fn dd_sqrt(ah: f64, al: f64) -> (f64, f64) {
-    if ah == 0.0 {
-        return (signed_zero(ah), 0.0);
-    }
-    if ah < 0.0 {
-        return (f64::NAN, 0.0);
-    }
-    let s = sqrt_f64(ah);
-    let (p, e) = two_prod(s, s);
-    let (rh, rl) = dd_sub(ah, al, p, e);
-    let corr = rh / s;
-    let corr_lo = rl / s;
-    let half = 0.5 * corr;
-    let half_lo = 0.5 * corr_lo;
-    let (h, l) = fast_two_sum(s, half);
-    fast_two_sum(h, l + half_lo)
-}
-
-fn signed_zero(x: f64) -> f64 {
-    if x.is_sign_negative() { -0.0 } else { 0.0 }
-}
-
-fn sqrt_f64(x: f64) -> f64 {
-    // `f64::sqrt` is not in `core` on this toolchain, so `no_std` uses Newton.
-    #[cfg(feature = "std")]
-    {
-        x.sqrt()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        sqrt_newton(x)
-    }
-}
-
-#[cfg(not(feature = "std"))]
-fn sqrt_newton(x: f64) -> f64 {
-    if x == 0.0 || x.is_nan() {
-        return x;
-    }
-    if x < 0.0 {
-        return f64::NAN;
-    }
-    if x.is_infinite() {
-        return x;
-    }
-    let subnormal = x.to_bits() < 0x0010_0000_0000_0000;
-    let scaled = if subnormal {
-        x * f64::from_bits(0x4330_0000_0000_0000)
-    } else {
-        x
-    };
-    let mut y = f64::from_bits((scaled.to_bits() >> 1).wrapping_add(0x1FF8_0000_0000_0000));
-    let mut i = 0;
-    while i < 6 {
-        y = 0.5 * (y + scaled / y);
-        i += 1;
-    }
-    if subnormal {
-        y * f64::from_bits(0x3E50_0000_0000_0000)
-    } else {
-        y
-    }
 }

@@ -634,7 +634,7 @@ fn dense_status(err: DenseResidualError) -> i32 {
     }
 }
 
-fn gev_status(err: ExactGevError) -> i32 {
+pub(crate) fn gev_status(err: ExactGevError) -> i32 {
     match err {
         ExactGevError::Shape => RGSAFEMATH_ERR_SHAPE,
         ExactGevError::NonFinite => RGSAFEMATH_ERR_INVALID_ARG,
@@ -3484,6 +3484,36 @@ pub unsafe extern "C" fn rgsafemath_sym_gev_subset_refine_cm(
         unsafe {
             refine_pairs([x, lambda], [nm, m], out, |x, lambda| {
                 rgsafemath_core::sym_gev_subset_refine_colmajor(
+                    a, b, x, lambda, n, m, max_iters, tol,
+                )
+            })
+        }
+    })
+}
+
+/// Column-major Compact-WY block subset eigenvector refinement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sym_gev_subset_refine_compact_wy_cm(
+    a: *const f64,
+    b: *const f64,
+    x: *mut f64,
+    lambda: *mut f64,
+    n: usize,
+    m: usize,
+    max_iters: usize,
+    tol: f64,
+    out_weyl_bounds: *mut f64,
+    out_kato_bounds: *mut f64,
+    out_max_rel_res: *mut f64,
+    out_iters: *mut usize,
+) -> i32 {
+    status(|| {
+        let (nn, nm) = (area(n, n)?, area(n, m)?);
+        let (a, b) = unsafe { (view(a, nn)?, view(b, nn)?) };
+        let out = (out_weyl_bounds, out_kato_bounds, out_max_rel_res, out_iters);
+        unsafe {
+            refine_pairs([x, lambda], [nm, m], out, |x, lambda| {
+                rgsafemath_core::sym_gev_subset_refine_compact_wy_colmajor(
                     a, b, x, lambda, n, m, max_iters, tol,
                 )
             })

@@ -561,6 +561,219 @@ fn spd_failed(err: rgsafemath_core::SpdFactorError) -> PyErr {
     }
 }
 
+/// Certified symmetric matrix exponential ``exp(a)`` with eigenvalue and error bounds.
+///
+/// Returns ``(matrix, eigenvalues, eig_bound, func_bound)``.
+///
+/// >>> m, eig, eb, fb = rgsafemath.sym_matrix_exp_certified([[0.0, 0.0], [0.0, 0.0]])
+/// >>> m
+/// array([[1., 0.],
+///        [0., 1.]])
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn sym_matrix_exp_certified<'py>(
+    a: &Bound<'py, PyAny>,
+) -> PyResult<(Array<'py>, Vector<'py>, f64, f64)> {
+    let py = a.py();
+    let arr = reals(a, "a")?;
+    let n = arr.square("a")?;
+    let slice = &arr[..];
+    let res = run(py, product_work(32, [n, n, n]), || {
+        rgsafemath_core::sym_matrix_exp_certified(slice, n)
+    })
+    .map_err(|err| failed(err, &[("a", slice)]))?;
+    Ok((
+        new_array(py, &[n, n], res.matrix)?,
+        res.eigenvalues.into_pyarray(py),
+        res.eig_bound,
+        res.func_bound,
+    ))
+}
+
+/// Certified symmetric positive semidefinite matrix square root ``a ** 0.5``.
+///
+/// Returns ``(matrix, eigenvalues, eig_bound, func_bound)``.
+///
+/// >>> m, eig, eb, fb = rgsafemath.sym_matrix_sqrt_certified([[4.0, 0.0], [0.0, 9.0]])
+/// >>> m
+/// array([[2., 0.],
+///        [0., 3.]])
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn sym_matrix_sqrt_certified<'py>(
+    a: &Bound<'py, PyAny>,
+) -> PyResult<(Array<'py>, Vector<'py>, f64, f64)> {
+    let py = a.py();
+    let arr = reals(a, "a")?;
+    let n = arr.square("a")?;
+    let slice = &arr[..];
+    let res = run(py, product_work(32, [n, n, n]), || {
+        rgsafemath_core::sym_matrix_sqrt_certified(slice, n)
+    })
+    .map_err(|err| failed(err, &[("a", slice)]))?;
+    Ok((
+        new_array(py, &[n, n], res.matrix)?,
+        res.eigenvalues.into_pyarray(py),
+        res.eig_bound,
+        res.func_bound,
+    ))
+}
+
+/// Compact-WY block subset eigenvector refinement for ``a @ x = lam * b @ x``.
+///
+/// >>> rep = rgsafemath.sym_gev_subset_refine_compact_wy(
+/// ...     [[1.0, 0.0], [0.0, 3.0]], np.eye(2), [[1.0], [0.1]], [1.0]
+/// ... )
+/// >>> bool(rep["converged"])
+/// True
+#[pyfunction]
+#[pyo3(signature = (a, b, x, lam, max_iters=4, tol=1e-13))]
+pub fn sym_gev_subset_refine_compact_wy<'py>(
+    a: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    lam: &Bound<'py, PyAny>,
+    max_iters: i64,
+    tol: f64,
+) -> PyResult<Refined<'py>> {
+    let max_iters = count(max_iters, "max_iters")?;
+    let (a, b, x, lam) = (
+        reals(a, "a")?,
+        reals(b, "b")?,
+        reals(x, "x")?,
+        reals(lam, "lam")?,
+    );
+    let n = same_square(&a, &b)?;
+    let (a, b) = (&a[..], &b[..]);
+    refine(n, &x, &lam, &[("a", a), ("b", b)], |x, lam, m| {
+        rgsafemath_core::sym_gev_subset_refine_compact_wy(a, b, x, lam, n, m, max_iters, tol)
+    })
+}
+
+/// Certified Davis-Kahan ``sin Theta`` bound for an approximate invariant subspace ``x``.
+///
+/// Returns ``(res_frob, res_spectral, orth_defect, effective_gap, sin_theta_frob,
+/// sin_theta_spectral, certified)``.
+///
+/// >>> out = rgsafemath.sym_gev_cluster_subspace_bound(
+/// ...     [[1.0, 0.0], [0.0, 5.0]], np.eye(2), [[1.0], [0.0]], [1.0], 3.0
+/// ... )
+/// >>> out[-1]
+/// True
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn sym_gev_cluster_subspace_bound(
+    a: &Bound<'_, PyAny>,
+    b: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    lam: &Bound<'_, PyAny>,
+    external_gap: f64,
+) -> PyResult<(f64, f64, f64, f64, f64, f64, bool)> {
+    let py = a.py();
+    let (a, b, x, lam) = (
+        reals(a, "a")?,
+        reals(b, "b")?,
+        reals(x, "x")?,
+        reals(lam, "lam")?,
+    );
+    let n = same_square(&a, &b)?;
+    let m = vectors(&x, &lam, n)?;
+    let (a, b, x, lam) = (&a[..], &b[..], &x[..], &lam[..]);
+    let bound = run(py, product_work(16, [n, n, m]), || {
+        let x_cm = transposed(x, n, m);
+        rgsafemath_core::sym_gev_cluster_subspace_bound(a, b, &x_cm, lam, n, m, external_gap)
+    })
+    .map_err(|err| failed(err, &[("a", a), ("b", b), ("x", x), ("lam", lam)]))?;
+    Ok((
+        bound.res_frob,
+        bound.res_spectral,
+        bound.orth_defect,
+        bound.effective_gap,
+        bound.sin_theta_frob,
+        bound.sin_theta_spectral,
+        bound.certified != 0,
+    ))
+}
+
+/// Certified residual, orthogonality, and angle perturbation bounds for a GSVD.
+///
+/// Returns ``(res_a_frob, res_b_frob, orth_u_frob, orth_v_frob, max_cs_norm_err,
+/// pair_angle_bound, certified)``.
+///
+/// >>> out = rgsafemath.gsvd_certified_bounds(
+/// ...     [[0.6, 0.0], [0.0, 0.8]],
+/// ...     [[0.8, 0.0], [0.0, 0.6]],
+/// ...     np.eye(2),
+/// ...     np.eye(2),
+/// ...     np.eye(2),
+/// ...     [0.6, 0.8],
+/// ...     [0.8, 0.6],
+/// ... )
+/// >>> out[-1]
+/// True
+#[pyfunction]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn gsvd_certified_bounds(
+    a: &Bound<'_, PyAny>,
+    b: &Bound<'_, PyAny>,
+    u: &Bound<'_, PyAny>,
+    v: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    c: &Bound<'_, PyAny>,
+    s: &Bound<'_, PyAny>,
+) -> PyResult<(f64, f64, f64, f64, f64, f64, bool)> {
+    let py = a.py();
+    let (a, b, u, v, x, c, s) = (
+        reals(a, "a")?,
+        reals(b, "b")?,
+        reals(u, "u")?,
+        reals(v, "v")?,
+        reals(x, "x")?,
+        reals(c, "c")?,
+        reals(s, "s")?,
+    );
+    let (m_a, n) = a.matrix("a")?;
+    let (m_b, n_b) = b.matrix("b")?;
+    if n_b != n {
+        return Err(value_error(format!(
+            "a and b must have the same number of columns, got {n} and {n_b}"
+        )));
+    }
+    let (_, k) = x.matrix("x")?;
+    x.check_shape("x", &[n, k])?;
+    u.check_shape("u", &[m_a, k])?;
+    v.check_shape("v", &[m_b, k])?;
+    c.check_len("c", k)?;
+    s.check_len("s", k)?;
+    let (a, b, u, v, x, c, s) = (&a[..], &b[..], &u[..], &v[..], &x[..], &c[..], &s[..]);
+    let bound = run(py, product_work(16, [m_a.max(m_b), n, k]), || {
+        rgsafemath_core::gsvd_certified_bounds(a, b, u, v, x, c, s, m_a, m_b, n, k)
+    })
+    .map_err(|err| {
+        failed(
+            err,
+            &[
+                ("a", a),
+                ("b", b),
+                ("u", u),
+                ("v", v),
+                ("x", x),
+                ("c", c),
+                ("s", s),
+            ],
+        )
+    })?;
+    Ok((
+        bound.res_a_frob,
+        bound.res_b_frob,
+        bound.orth_u_frob,
+        bound.orth_v_frob,
+        bound.max_cs_norm_err,
+        bound.pair_angle_bound,
+        bound.certified != 0,
+    ))
+}
+
 /// Runs `kernel` on copies of the vectors `x` and the values `lam`, and describes the result.
 fn refine<'py>(
     n: usize,

@@ -2177,6 +2177,216 @@ pub fn sincospi_certified_slice(xs: &[f64], s_out: &mut [f64], c_out: &mut [f64]
     map_slice::<SinCosPi, 2>(xs, [s_out, c_out]);
 }
 
+/// 12-point Gauss-Legendre positive nodes and weights on `[-1, 1]`, verified to 120 bits.
+const GL12_NODES: [f64; 6] = [
+    0.981_560_634_246_719_3,
+    0.904_117_256_370_474_9,
+    0.769_902_674_194_304_7,
+    0.587_317_954_286_617_5,
+    0.367_831_498_998_180_2,
+    0.125_233_408_511_468_92,
+];
+
+const GL12_WEIGHTS: [f64; 6] = [
+    0.047_175_336_386_511_83,
+    0.106_939_325_995_318_43,
+    0.160_078_328_543_346_23,
+    0.203_167_426_723_065_92,
+    0.233_492_536_538_354_8,
+    0.249_147_045_813_402_78,
+];
+
+/// Double-double split of `2 / sqrt(pi)`.
+const FRAC_2_SQRT_PI_HI: f64 = 1.128_379_167_095_512_6;
+const FRAC_2_SQRT_PI_LO: f64 = 1.474_514_954_580_286e-17;
+
+/// Evaluates `(2 / sqrt(pi)) * half_width * sum_k w_k * [exp(-(m + h x_k)^2) + exp(-(m - h x_k)^2)]`
+/// with exact midpoint exponent reduction so subnormal tails (`m <= 27.2`) do not underflow early.
+///
+/// Requires `m >= 0`, `half_width >= 0`, and `2 * m * half_width + half_width^2 <= 2.5`.
+fn erf_gl12_integral(m_hi: f64, m_lo: f64, h_hi: f64, h_lo: f64) -> f64 {
+    let (m2_hi, m2_lo) = two_prod_fma(m_hi, m_hi);
+    let (ms_hi, ms_lo) = two_sum(m2_hi, m2_lo + 2.0 * m_hi * m_lo);
+    if ms_hi > 750.0 {
+        return 0.0;
+    }
+    let k_pow = (ms_hi / crate::elem::LN2_HI) as i32;
+    let kf = k_pow as f64;
+    let (kl_hi, kl_lo) = two_prod_fma(kf, crate::elem::LN2_HI);
+    let rem = (ms_hi - kl_hi) + (ms_lo - kl_lo - kf * crate::elem::LN2_LO);
+
+    let mut q_sum = Sum2::new();
+    for (&xk, &wk) in GL12_NODES.iter().zip(&GL12_WEIGHTS) {
+        let u = h_hi * xk;
+        let two_m_u = 2.0 * m_hi * u;
+        let u2 = u * u;
+        let e_plus = exp_certified(-(two_m_u + u2 + rem));
+        let e_minus = exp_certified((two_m_u - u2) - rem);
+        q_sum.add(wk * (e_plus + e_minus));
+    }
+    let q = q_sum.value();
+    let (c_hi, c_lo) = dd_mul((FRAC_2_SQRT_PI_HI, FRAC_2_SQRT_PI_LO), (h_hi, h_lo));
+    let (p_hi, p_lo) = dd_mul((c_hi, c_lo), (q, 0.0));
+    crate::siam::ldexp_f64(p_hi + p_lo, -k_pow)
+}
+
+/// Cancellation-free certified difference `erf(a) - erf(b)`.
+///
+/// Avoids catastrophic cancellation both in the same-sign tail regime (`|a|, |b| >= 6`, where
+/// naive `erf(a)` and `erf(b)` both round to `+-1`) and for near-coincident arguments (`a ~ b`),
+/// using strictly positive 12-point Gauss-Legendre quadrature with exact midpoint exponent
+/// splitting when `|a^2 - b^2| <= 2` and certified `erfc` / `erf` differences otherwise.
+#[must_use]
+pub fn erf_diff_certified(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return quiet_nan();
+    }
+    if a == b {
+        return 0.0;
+    }
+    if a.is_infinite() {
+        if a > 0.0 {
+            if b == f64::NEG_INFINITY {
+                return 2.0;
+            }
+            return if b >= 0.0 {
+                erfc_certified(b)
+            } else {
+                (1.0 + erf_certified(-b)).min(2.0)
+            };
+        }
+        if b == f64::INFINITY {
+            return -2.0;
+        }
+        return -erf_diff_certified(f64::INFINITY, -b);
+    }
+    if b.is_infinite() {
+        return -erf_diff_certified(b, a);
+    }
+    if a > 0.0 && b < 0.0 {
+        return (erf_certified(a) + erf_certified(-b)).min(2.0);
+    }
+    if a < 0.0 && b > 0.0 {
+        return -(erf_certified(-a) + erf_certified(b)).min(2.0);
+    }
+    if b == 0.0 {
+        return erf_certified(a);
+    }
+    if a == 0.0 {
+        return -erf_certified(b);
+    }
+
+    // Both `a` and `b` are finite, nonzero, and have the same sign.
+    // Reduce to `0 < lo < hi` with odd symmetry `erf(-x) = -erf(x)`.
+    let (lo, hi, sign) = if a > 0.0 {
+        if a > b { (b, a, 1.0) } else { (a, b, -1.0) }
+    } else {
+        let aa = -a;
+        let bb = -b;
+        if aa > bb {
+            (bb, aa, -1.0)
+        } else {
+            (aa, bb, 1.0)
+        }
+    };
+
+    if lo > 27.3 {
+        return 0.0;
+    }
+
+    let (d_hi, d_lo) = two_sum(hi, -lo);
+    let (s_hi, s_lo) = two_sum(hi, lo);
+    let delta_sq = d_hi * s_hi;
+    let mag = if delta_sq <= 2.0 {
+        erf_gl12_integral(0.5 * s_hi, 0.5 * s_lo, 0.5 * d_hi, 0.5 * d_lo)
+    } else if lo >= 0.5 {
+        erfc_certified(lo) - erfc_certified(hi)
+    } else {
+        erf_certified(hi) - erf_certified(lo)
+    };
+    sign * mag
+}
+
+/// Certified Ewald range-separated Coulomb splitting kernel `[erf(alpha * r) - erf(beta * r)] / r`.
+///
+/// Smoothly removes both the `r -> 0` removable `0 / 0` singularity (exact limit
+/// `(2 / sqrt(pi)) * (alpha - beta)`) and tail/near-coincident cancellation (`alpha ~ beta` or
+/// large `alpha * r, beta * r`), preserving even symmetry in `r`.
+#[must_use]
+pub fn ewald_split_lambda_certified(alpha: f64, beta: f64, r: f64) -> f64 {
+    if !alpha.is_finite() || !beta.is_finite() || r.is_nan() {
+        return quiet_nan();
+    }
+    if alpha == beta {
+        return 0.0;
+    }
+    let ar = abs_f64(r);
+    if ar.is_infinite() {
+        return 0.0;
+    }
+    let (d_hi, d_lo) = two_sum(alpha, -beta);
+    if ar == 0.0 {
+        let (p_hi, p_lo) = dd_mul((FRAC_2_SQRT_PI_HI, FRAC_2_SQRT_PI_LO), (d_hi, d_lo));
+        return p_hi + p_lo;
+    }
+
+    let (s_hi, s_lo) = two_sum(alpha, beta);
+    let sign_ab = if d_hi >= 0.0 { 1.0 } else { -1.0 };
+    let abs_d_hi = abs_f64(d_hi);
+    let abs_d_lo = sign_ab * d_lo;
+    let abs_s_hi = abs_f64(s_hi);
+    let abs_s_lo = if s_hi >= 0.0 { s_lo } else { -s_lo };
+
+    // Use the denominator-free positive integral whenever `r * (alpha - beta)` and `r * (alpha + beta)`
+    // satisfy `|r^2 * (alpha^2 - beta^2)| <= 2.0` and `alpha`, `beta` have the same sign (or `r` is
+    // small enough that the full integrand stays within `<= 2.0` of the midpoint).
+    let ar_d = ar * abs_d_hi;
+    let ar_s = ar * abs_s_hi;
+    let same_sign_or_zero = (alpha >= 0.0 && beta >= 0.0) || (alpha <= 0.0 && beta <= 0.0);
+    let use_integral = if same_sign_or_zero {
+        ar_d.is_finite() && ar_s.is_finite() && (ar_d * ar_s) <= 2.0
+    } else {
+        let max_ab = abs_f64(alpha).max(abs_f64(beta));
+        let bound = ar * max_ab;
+        bound.is_finite() && bound <= 1.25
+    };
+
+    if use_integral {
+        // `(2 / sqrt(pi)) * (alpha - beta) * 0.5 * int_{-1}^1 exp(-r^2 * (m + h * xi)^2) dxi`
+        // where `m = 0.5 * (alpha + beta)`, `h = 0.5 * (alpha - beta)`.
+        let (rm_hi, rm_lo) = two_prod_fma(ar, 0.5 * abs_s_hi);
+        let rm_err = rm_lo + ar * (0.5 * abs_s_lo);
+        let rh = ar * (0.5 * abs_d_hi);
+        let (m2_hi, m2_lo) = two_prod_fma(rm_hi, rm_hi);
+        let (ms_hi, ms_lo) = two_sum(m2_hi, m2_lo + 2.0 * rm_hi * rm_err);
+        if ms_hi > 750.0 {
+            return 0.0;
+        }
+        let k_pow = (ms_hi / crate::elem::LN2_HI) as i32;
+        let kf = k_pow as f64;
+        let (kl_hi, kl_lo) = two_prod_fma(kf, crate::elem::LN2_HI);
+        let rem = (ms_hi - kl_hi) + (ms_lo - kl_lo - kf * crate::elem::LN2_LO);
+
+        let mut q_sum = Sum2::new();
+        for (&xk, &wk) in GL12_NODES.iter().zip(&GL12_WEIGHTS) {
+            let u = rh * xk;
+            let two_m_u = 2.0 * rm_hi * u;
+            let u2 = u * u;
+            let e_plus = exp_certified(-(two_m_u + u2 + rem));
+            let e_minus = exp_certified((two_m_u - u2) - rem);
+            q_sum.add(wk * (e_plus + e_minus));
+        }
+        let half_q = 0.5 * q_sum.value();
+        let (c_hi, c_lo) = dd_mul((FRAC_2_SQRT_PI_HI, FRAC_2_SQRT_PI_LO), (d_hi, d_lo));
+        let (p_hi, p_lo) = dd_mul((c_hi, c_lo), (half_q, 0.0));
+        return crate::siam::ldexp_f64(p_hi + p_lo, -k_pow);
+    }
+
+    let ar_a = alpha * ar;
+    let ar_b = beta * ar;
+    erf_diff_certified(ar_a, ar_b) / ar
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2840,5 +3050,56 @@ mod tests {
         assert_eq!(sinpi_certified(x), sinpi_certified(0.125));
         assert_eq!(cospi_certified(x), cospi_certified(0.125));
         assert!(sinpi_certified(f64::INFINITY).is_nan() && cospi_certified(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn erf_diff_and_ewald_split_lambda_cancellation_free() {
+        assert_eq!(erf_diff_certified(3.0, 3.0), 0.0);
+        assert_eq!(erf_diff_certified(f64::INFINITY, f64::INFINITY), 0.0);
+        assert_eq!(erf_diff_certified(f64::INFINITY, f64::NEG_INFINITY), 2.0);
+        assert_eq!(erf_diff_certified(f64::NEG_INFINITY, f64::INFINITY), -2.0);
+        assert!(erf_diff_certified(f64::NAN, 1.0).is_nan());
+
+        // Odd & antisymmetry.
+        let d_pos = erf_diff_certified(4.2, 3.9);
+        assert_eq!(erf_diff_certified(3.9, 4.2), -d_pos);
+        assert_eq!(erf_diff_certified(-4.2, -3.9), -d_pos);
+
+        // Large same-sign tail where naive `erf(10) - erf(10 - 1e-10)` is identically 0.0.
+        let a = 10.0;
+        let b = 10.0 - 1.0e-10;
+        let exact_approx =
+            core::f64::consts::FRAC_2_SQRT_PI * (a - b) * exp_certified(-0.25 * (a + b) * (a + b));
+        let got = erf_diff_certified(a, b);
+        assert!(got > 0.0, "got={got:e}");
+        assert!(
+            (got - exact_approx).abs() <= 1.0e-13 * exact_approx,
+            "got={got:e} expected={exact_approx:e}"
+        );
+
+        // Separated tail agrees with `erfc(b) - erfc(a)`.
+        let sep = erf_diff_certified(5.0, 3.0);
+        let ref_sep = erfc_certified(3.0) - erfc_certified(5.0);
+        assert!((sep - ref_sep).abs() <= 4.0 * f64::EPSILON * ref_sep);
+
+        // Subnormal tail does not prematurely underflow.
+        let sub = erf_diff_certified(26.8, 26.79);
+        assert!(sub > 0.0 && sub.is_finite(), "sub={sub:e}");
+
+        // Ewald split lambda: exact removable singularity at r = 0 and tiny r.
+        let lim = core::f64::consts::FRAC_2_SQRT_PI * (1.7 - 0.5);
+        assert!((ewald_split_lambda_certified(1.7, 0.5, 0.0) - lim).abs() <= 4.0 * f64::EPSILON);
+        assert!(
+            (ewald_split_lambda_certified(1.7, 0.5, 1.0e-150) - lim).abs() <= 4.0 * f64::EPSILON
+        );
+        // Even in r.
+        let lam_r = ewald_split_lambda_certified(2.5, 0.7, 1.3);
+        assert_eq!(ewald_split_lambda_certified(2.5, 0.7, -1.3), lam_r);
+        // Tail cancellation eliminated in Ewald split.
+        let lam_tail = ewald_split_lambda_certified(10.0, 10.0 - 1.0e-10, 1.0);
+        assert!(
+            (lam_tail - exact_approx).abs() <= 1.0e-13 * exact_approx,
+            "lam_tail={lam_tail:e} expected={exact_approx:e}"
+        );
     }
 }

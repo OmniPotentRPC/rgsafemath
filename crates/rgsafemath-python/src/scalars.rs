@@ -499,3 +499,21 @@ pub fn cos_deg_certified(deg: f64) -> f64 {
 pub fn sincos_deg_certified(deg: f64) -> (f64, f64) {
     rgsafemath_core::sincos_deg_certified(deg)
 }
+
+/// Cancellation-free certified difference ``erf(a) - erf(b)``.
+///
+/// >>> rgsafemath.erf_diff_certified(3.0, 3.0)
+/// 0.0
+#[pyfunction]
+pub fn erf_diff_certified(a: f64, b: f64) -> f64 {
+    rgsafemath_core::erf_diff_certified(a, b)
+}
+
+/// Certified Ewald Coulomb splitting ``(erf(alpha * r) - erf(beta * r)) / r``.
+///
+/// >>> round(rgsafemath.ewald_split_lambda_certified(1.0, 0.0, 0.0), 6)
+/// 1.128379
+#[pyfunction]
+pub fn ewald_split_lambda_certified(alpha: f64, beta: f64, r: f64) -> f64 {
+    rgsafemath_core::ewald_split_lambda_certified(alpha, beta, r)
+}

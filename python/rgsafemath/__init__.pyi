@@ -791,6 +791,43 @@ def sym_gev_subset_refine_block2(
 ) -> GevRefineReport:
     """``sym_gev_subset_refine`` for a ``b`` that has the matrix ``s11`` twice on its diagonal."""
 
+def erf_diff_certified(a: float, b: float) -> float:
+    """Cancellation-free certified difference ``erf(a) - erf(b)``."""
+
+def ewald_split_lambda_certified(alpha: float, beta: float, r: float) -> float:
+    """Certified Ewald Coulomb splitting ``(erf(alpha * r) - erf(beta * r)) / r``."""
+
+def sym_matrix_exp_certified(
+    a: ArrayLike,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float, float]:
+    """Certified symmetric matrix exponential ``exp(a)`` with eigenvalue and error bounds."""
+
+def sym_matrix_sqrt_certified(
+    a: ArrayLike,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float, float]:
+    """Certified symmetric positive semidefinite matrix square root ``a ** 0.5``."""
+
+def sym_gev_subset_refine_compact_wy(
+    a: ArrayLike, b: ArrayLike, x: ArrayLike, lam: ArrayLike, max_iters: int = 4, tol: float = 1e-13
+) -> GevRefineReport:
+    """Compact-WY block subset eigenvector refinement for ``a @ x = lam * b @ x``."""
+
+def sym_gev_cluster_subspace_bound(
+    a: ArrayLike, b: ArrayLike, x: ArrayLike, lam: ArrayLike, external_gap: float
+) -> tuple[float, float, float, float, float, float, bool]:
+    """Certified Davis-Kahan ``sin Theta`` bound for an approximate invariant subspace ``x``."""
+
+def gsvd_certified_bounds(
+    a: ArrayLike,
+    b: ArrayLike,
+    u: ArrayLike,
+    v: ArrayLike,
+    x: ArrayLike,
+    c: ArrayLike,
+    s: ArrayLike,
+) -> tuple[float, float, float, float, float, float, bool]:
+    """Certified residual, orthogonality, and angle perturbation bounds for a GSVD."""
+
 # Numbers in the format binary128
 
 def binary128_add(
@@ -940,6 +977,7 @@ __all__ = [
     "erf_certified",
     "erf_certified_slice",
     "erf_certified_slice_parallel",
+    "erf_diff_certified",
     "erfc_certified",
     "erfc_certified_slice",
     "erfc_certified_slice_parallel",
@@ -948,6 +986,7 @@ __all__ = [
     "erfcx_deriv_certified",
     "erfcx_deriv_certified_slice",
     "erfcx_deriv_slice",
+    "ewald_split_lambda_certified",
     "exact_dot",
     "exact_dot3",
     "exact_fma",
@@ -973,6 +1012,7 @@ __all__ = [
     "gram_upper_f64_simd",
     "gram_upper_ozaki_ii",
     "gram_upper_u64",
+    "gsvd_certified_bounds",
     "half_minus_atan_over_pi",
     "hardware_topology",
     "hypot_certified",
@@ -1042,10 +1082,14 @@ __all__ = [
     "sum_f16",
     "sum_k",
     "sym_gev_b_orthonormalize",
+    "sym_gev_cluster_subspace_bound",
     "sym_gev_exact_rayleigh",
     "sym_gev_exact_residual",
     "sym_gev_subset_refine",
     "sym_gev_subset_refine_block2",
+    "sym_gev_subset_refine_compact_wy",
+    "sym_matrix_exp_certified",
+    "sym_matrix_sqrt_certified",
     "tan_certified",
     "tanh_certified",
     "tanh_certified_slice",

@@ -119,11 +119,14 @@ pub use eft::{
     two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
 };
 pub use eig_cert::{
-    ExactGevError, GevRefineReport, TRIPLE_LIMBS, ogita_aishima_sygev_refine,
+    ClusterSubspaceBound, ExactGevError, GevRefineReport, GsvdCertBound, SymMatrixFnResult,
+    TRIPLE_LIMBS, gsvd_certified_bounds, ogita_aishima_sygev_refine,
     ogita_aishima_sygev_refine_colmajor, spd_solve_refine, spd_solve_refine_colmajor,
-    sym_gev_b_orthonormalize_colmajor, sym_gev_exact_rayleigh, sym_gev_exact_residual,
-    sym_gev_exact_residual_colmajor, sym_gev_subset_refine, sym_gev_subset_refine_block2_colmajor,
-    sym_gev_subset_refine_colmajor,
+    sym_gev_b_orthonormalize_colmajor, sym_gev_cluster_subspace_bound, sym_gev_exact_rayleigh,
+    sym_gev_exact_residual, sym_gev_exact_residual_colmajor, sym_gev_subset_refine,
+    sym_gev_subset_refine_block2_colmajor, sym_gev_subset_refine_colmajor,
+    sym_gev_subset_refine_compact_wy, sym_gev_subset_refine_compact_wy_colmajor,
+    sym_matrix_exp_certified, sym_matrix_sqrt_certified,
 };
 pub use elem::{
     ATAN_POLY_REL_BOUND, ELEM_CERTIFIED_MAX_ULP, EXP_POLY_REL_BOUND, EXPM1_POLY_REL_BOUND,
@@ -238,13 +241,14 @@ pub use spd::{
 };
 pub use special::{
     ERFCX_MOBIUS_REL_BOUND, cos_deg_certified, cospi_certified, cospi_certified_slice,
-    erf_certified, erf_certified_slice, erf_certified_slice_parallel, erfc_certified,
-    erfc_certified_slice, erfc_certified_slice_parallel, erfcx_certified, erfcx_certified_slice,
-    erfcx_deriv, erfcx_deriv_certified, erfcx_deriv_certified_slice, erfcx_deriv_slice,
-    lambert_w0_certified, lambert_wm1_certified, log_add_exp_certified, log_sum_exp_certified,
-    phi1_certified, phi1_certified_slice, phi2_certified, phi2_certified_slice, sin_deg_certified,
-    sincos_deg_certified, sincospi_certified, sincospi_certified_slice, sinhc_pair_certified,
-    sinpi_certified, sinpi_certified_slice,
+    erf_certified, erf_certified_slice, erf_certified_slice_parallel, erf_diff_certified,
+    erfc_certified, erfc_certified_slice, erfc_certified_slice_parallel, erfcx_certified,
+    erfcx_certified_slice, erfcx_deriv, erfcx_deriv_certified, erfcx_deriv_certified_slice,
+    erfcx_deriv_slice, ewald_split_lambda_certified, lambert_w0_certified, lambert_wm1_certified,
+    log_add_exp_certified, log_sum_exp_certified, phi1_certified, phi1_certified_slice,
+    phi2_certified, phi2_certified_slice, sin_deg_certified, sincos_deg_certified,
+    sincospi_certified, sincospi_certified_slice, sinhc_pair_certified, sinpi_certified,
+    sinpi_certified_slice,
 };
 pub use statistics::{
     PebayCovState, beta_inc_certified, beta_quantile_certified, brier_score_certified,

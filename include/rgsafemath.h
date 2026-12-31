@@ -667,6 +667,11 @@ int32_t rgsafemath_sym_gev_subset_refine_cm(
     size_t n, size_t m, size_t max_iters, double tol,
     double *out_weyl_bounds, double *out_kato_bounds,
     double *out_max_rel_res, size_t *out_iters);
+int32_t rgsafemath_sym_gev_subset_refine_compact_wy_cm(
+    const double *a, const double *b, double *x, double *lambda,
+    size_t n, size_t m, size_t max_iters, double tol,
+    double *out_weyl_bounds, double *out_kato_bounds,
+    double *out_max_rel_res, size_t *out_iters);
 /* B = blkdiag(S11, S11), n = 2 * nb. l11_cm is column-major L of D_s S11 D_s. */
 int32_t rgsafemath_sym_gev_subset_refine_block2_cm(
     const double *a, const double *s11, const double *l11_cm, const double *d_scale,
@@ -1107,6 +1112,44 @@ int32_t rgsafemath_schur_rank1_update_certified(
 int32_t rgsafemath_dpp_greedy_map_certified(
     const double *kernel, size_t n, int32_t order, size_t max_select, double min_gain,
     size_t *out_selected, double *out_gains, size_t *out_count, double *out_log_det);
+
+typedef struct {
+    double res_frob;
+    double res_spectral;
+    double orth_defect;
+    double effective_gap;
+    double sin_theta_frob;
+    double sin_theta_spectral;
+    uint32_t certified;
+    uint32_t reserved;
+} rgsafemath_cluster_subspace_bound_t;
+
+typedef struct {
+    double res_a_frob;
+    double res_b_frob;
+    double orth_u_frob;
+    double orth_v_frob;
+    double max_cs_norm_err;
+    double pair_angle_bound;
+    uint32_t certified;
+    uint32_t reserved;
+} rgsafemath_gsvd_cert_bound_t;
+
+double rgsafemath_erf_diff_certified(double a, double b);
+double rgsafemath_ewald_split_lambda_certified(double alpha, double beta, double r);
+int32_t rgsafemath_sym_matrix_exp_certified(
+    const double *a, size_t n, double *out_matrix, double *out_eigenvalues,
+    double *out_eig_bound, double *out_func_bound);
+int32_t rgsafemath_sym_matrix_sqrt_certified(
+    const double *a, size_t n, double *out_matrix, double *out_eigenvalues,
+    double *out_eig_bound, double *out_func_bound);
+int32_t rgsafemath_sym_gev_cluster_subspace_bound(
+    const double *a, const double *b, const double *x_cm, const double *lambda,
+    size_t n, size_t m, double external_gap, rgsafemath_cluster_subspace_bound_t *out);
+int32_t rgsafemath_gsvd_certified_bounds(
+    const double *a, const double *b, const double *u_mat, const double *v_mat,
+    const double *x_mat, const double *c, const double *s,
+    size_t m_a, size_t m_b, size_t n, size_t k, rgsafemath_gsvd_cert_bound_t *out);
 
 /* Subtraction-free dense GTH (I - L)(S - U), symmetric conductance LDL^T,
  * and compensated Dot2 column-major triangular solves.

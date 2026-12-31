@@ -12,17 +12,19 @@
 use core::cmp::Ordering;
 
 use rgsafemath_core::{
-    BlockingLevel, CellGeometry, ERFCX_MOMENTS_MAX_ORDER, EquilibrationResult, PebayCovState,
-    ResidualBoundError, ResidualDims, TriclinicCell, WeightedWelfordState, affine_norm_sq_cmp,
-    brier_score_certified, cell_geometry_certified, cos_deg_certified, division_cutoff_ge,
-    dpp_greedy_map_certified, entropy_bits_certified, erfcx_gap_certified, erfcx_moments_certified,
-    exact_weighted_dot, flyvbjerg_petersen_blocking, flyvbjerg_petersen_certified_se,
-    fma_residual_bound_colmajor, inverse_residual_bound, l1_distance_certified,
-    lag1_autocorr_certified, log_loss_certified, logdet_moment_bounds, lp_distance_certified,
-    lp_norm_certified, pebay_cov_stats, row_abs_upper_colmajor, schur_rank1_residual_certified,
-    schur_rank1_update_certified, sin_deg_certified, sincos_deg_certified,
-    suffix_scatter_equilibration, triclinic_cell_certified, weighted_chan_merge,
-    weighted_welford_stats,
+    BlockingLevel, CellGeometry, ClusterSubspaceBound, ERFCX_MOMENTS_MAX_ORDER,
+    EquilibrationResult, GsvdCertBound, PebayCovState, ResidualBoundError, ResidualDims,
+    TriclinicCell, WeightedWelfordState, affine_norm_sq_cmp, brier_score_certified,
+    cell_geometry_certified, cos_deg_certified, division_cutoff_ge, dpp_greedy_map_certified,
+    entropy_bits_certified, erf_diff_certified, erfcx_gap_certified, erfcx_moments_certified,
+    ewald_split_lambda_certified, exact_weighted_dot, flyvbjerg_petersen_blocking,
+    flyvbjerg_petersen_certified_se, fma_residual_bound_colmajor, gsvd_certified_bounds,
+    inverse_residual_bound, l1_distance_certified, lag1_autocorr_certified, log_loss_certified,
+    logdet_moment_bounds, lp_distance_certified, lp_norm_certified, pebay_cov_stats,
+    row_abs_upper_colmajor, schur_rank1_residual_certified, schur_rank1_update_certified,
+    sin_deg_certified, sincos_deg_certified, suffix_scatter_equilibration,
+    sym_gev_cluster_subspace_bound, sym_matrix_exp_certified, sym_matrix_sqrt_certified,
+    triclinic_cell_certified, weighted_chan_merge, weighted_welford_stats,
 };
 
 use crate::buffers::{
@@ -31,7 +33,7 @@ use crate::buffers::{
 };
 use crate::{
     RGSAFEMATH_ERR_INVALID_ARG, RGSAFEMATH_ERR_NOT_CONVERGED, RGSAFEMATH_ERR_RANGE,
-    RGSAFEMATH_ERR_SHAPE, spd_status, storage_order,
+    RGSAFEMATH_ERR_SHAPE, gev_status, spd_status, storage_order,
 };
 
 #[inline]
@@ -767,6 +769,172 @@ pub unsafe extern "C" fn rgsafemath_dpp_greedy_map_certified(
     })
 }
 
+/// Cancellation-free certified difference `erf(a) - erf(b)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_erf_diff_certified(a: f64, b: f64) -> f64 {
+    erf_diff_certified(a, b)
+}
+
+/// Certified Ewald range-separated screening kernel `[erf(alpha * r) - erf(beta * r)] / r`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_ewald_split_lambda_certified(alpha: f64, beta: f64, r: f64) -> f64 {
+    ewald_split_lambda_certified(alpha, beta, r)
+}
+
+/// Certified symmetric matrix exponential `exp(A)` for row-major symmetric `n x n` `a`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sym_matrix_exp_certified(
+    a: *const f64,
+    n: usize,
+    out_matrix: *mut f64,
+    out_eigenvalues: *mut f64,
+    out_eig_bound: *mut f64,
+    out_func_bound: *mut f64,
+) -> i32 {
+    status(|| {
+        let nn = area(n, n)?;
+        separate(
+            &[
+                elem_span(out_matrix, nn)?,
+                optional_span(out_eigenvalues, n)?,
+                optional_span(out_eig_bound, 1)?,
+                optional_span(out_func_bound, 1)?,
+            ],
+            &[elem_span(a, nn)?],
+        )?;
+        let sa = unsafe { view(a, nn) }?;
+        let res = sym_matrix_exp_certified(sa, n).map_err(gev_status)?;
+        unsafe {
+            store(out_matrix, &res.matrix)?;
+            store_optional(out_eigenvalues, &res.eigenvalues)?;
+            store_optional(out_eig_bound, &[res.eig_bound])?;
+            store_optional(out_func_bound, &[res.func_bound])
+        }
+    })
+}
+
+/// Certified symmetric positive semidefinite matrix square root `A^{1/2}`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sym_matrix_sqrt_certified(
+    a: *const f64,
+    n: usize,
+    out_matrix: *mut f64,
+    out_eigenvalues: *mut f64,
+    out_eig_bound: *mut f64,
+    out_func_bound: *mut f64,
+) -> i32 {
+    status(|| {
+        let nn = area(n, n)?;
+        separate(
+            &[
+                elem_span(out_matrix, nn)?,
+                optional_span(out_eigenvalues, n)?,
+                optional_span(out_eig_bound, 1)?,
+                optional_span(out_func_bound, 1)?,
+            ],
+            &[elem_span(a, nn)?],
+        )?;
+        let sa = unsafe { view(a, nn) }?;
+        let res = sym_matrix_sqrt_certified(sa, n).map_err(gev_status)?;
+        unsafe {
+            store(out_matrix, &res.matrix)?;
+            store_optional(out_eigenvalues, &res.eigenvalues)?;
+            store_optional(out_eig_bound, &[res.eig_bound])?;
+            store_optional(out_func_bound, &[res.func_bound])
+        }
+    })
+}
+
+/// Certified generalized Davis-Kahan `sin Theta` subspace bound for a column-major cluster `x_cm`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sym_gev_cluster_subspace_bound(
+    a: *const f64,
+    b: *const f64,
+    x_cm: *const f64,
+    lambda: *const f64,
+    n: usize,
+    m: usize,
+    external_gap: f64,
+    out: *mut ClusterSubspaceBound,
+) -> i32 {
+    status(|| {
+        let (nn, nm) = (area(n, n)?, area(n, m)?);
+        separate(
+            &[elem_span(out, 1)?],
+            &[
+                elem_span(a, nn)?,
+                elem_span(b, nn)?,
+                elem_span(x_cm, nm)?,
+                elem_span(lambda, m)?,
+            ],
+        )?;
+        let (sa, sb, sx, slam) = unsafe {
+            (
+                view(a, nn)?,
+                view(b, nn)?,
+                view(x_cm, nm)?,
+                view(lambda, m)?,
+            )
+        };
+        let bound = sym_gev_cluster_subspace_bound(sa, sb, sx, slam, n, m, external_gap)
+            .map_err(gev_status)?;
+        unsafe { store(out, &[bound]) }
+    })
+}
+
+/// Certified a posteriori GSVD residual, orthogonality, and angle-pair perturbation bounds.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gsvd_certified_bounds(
+    a: *const f64,
+    b: *const f64,
+    u_mat: *const f64,
+    v_mat: *const f64,
+    x_mat: *const f64,
+    c: *const f64,
+    s: *const f64,
+    m_a: usize,
+    m_b: usize,
+    n: usize,
+    k: usize,
+    out: *mut GsvdCertBound,
+) -> i32 {
+    status(|| {
+        let (la, lb, lu, lv, lx) = (
+            area(m_a, n)?,
+            area(m_b, n)?,
+            area(m_a, k)?,
+            area(m_b, k)?,
+            area(n, k)?,
+        );
+        separate(
+            &[elem_span(out, 1)?],
+            &[
+                elem_span(a, la)?,
+                elem_span(b, lb)?,
+                elem_span(u_mat, lu)?,
+                elem_span(v_mat, lv)?,
+                elem_span(x_mat, lx)?,
+                elem_span(c, k)?,
+                elem_span(s, k)?,
+            ],
+        )?;
+        let (sa, sb, su, sv, sx, sc, ss) = unsafe {
+            (
+                view(a, la)?,
+                view(b, lb)?,
+                view(u_mat, lu)?,
+                view(v_mat, lv)?,
+                view(x_mat, lx)?,
+                view(c, k)?,
+                view(s, k)?,
+            )
+        };
+        let bound = gsvd_certified_bounds(sa, sb, su, sv, sx, sc, ss, m_a, m_b, n, k)
+            .map_err(gev_status)?;
+        unsafe { store(out, &[bound]) }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1102,6 +1270,100 @@ mod tests {
             );
             assert_eq!(d2_step[1], 0.0);
             assert_eq!(d2_step[0], 1.0);
+
+            assert_eq!(rgsafemath_erf_diff_certified(3.0, 3.0), 0.0);
+            assert!(rgsafemath_erf_diff_certified(10.0, 10.0 - 1.0e-10) > 0.0);
+            assert!(
+                (rgsafemath_ewald_split_lambda_certified(1.0, 0.0, 0.0)
+                    - core::f64::consts::FRAC_2_SQRT_PI)
+                    .abs()
+                    <= 4.0 * f64::EPSILON
+            );
+
+            let mat = [4.0, 0.0, 0.0, 9.0];
+            let mut out_m = [0.0; 4];
+            let mut out_e = [0.0; 2];
+            let mut eb = 0.0;
+            let mut fb = 0.0;
+            assert_eq!(
+                rgsafemath_sym_matrix_sqrt_certified(
+                    mat.as_ptr(),
+                    2,
+                    out_m.as_mut_ptr(),
+                    out_e.as_mut_ptr(),
+                    &mut eb,
+                    &mut fb,
+                ),
+                RGSAFEMATH_OK
+            );
+            assert!((out_m[0] - 2.0).abs() <= 1e-14 && (out_m[3] - 3.0).abs() <= 1e-14);
+            assert_eq!(
+                rgsafemath_sym_matrix_exp_certified(
+                    [0.0; 4].as_ptr(),
+                    2,
+                    out_m.as_mut_ptr(),
+                    out_e.as_mut_ptr(),
+                    &mut eb,
+                    &mut fb,
+                ),
+                RGSAFEMATH_OK
+            );
+            assert!((out_m[0] - 1.0).abs() <= 1e-14 && (out_m[3] - 1.0).abs() <= 1e-14);
+
+            let mut csb = ClusterSubspaceBound {
+                res_frob: 0.0,
+                res_spectral: 0.0,
+                orth_defect: 0.0,
+                effective_gap: 0.0,
+                sin_theta_frob: 0.0,
+                sin_theta_spectral: 0.0,
+                certified: 0,
+                reserved: 0,
+            };
+            assert_eq!(
+                rgsafemath_sym_gev_cluster_subspace_bound(
+                    [1.0, 0.0, 0.0, 5.0].as_ptr(),
+                    [1.0, 0.0, 0.0, 1.0].as_ptr(),
+                    [1.0, 0.0].as_ptr(),
+                    [1.0].as_ptr(),
+                    2,
+                    1,
+                    3.0,
+                    &mut csb,
+                ),
+                RGSAFEMATH_OK
+            );
+            assert_eq!(csb.certified, 1);
+
+            let mut gsb = GsvdCertBound {
+                res_a_frob: 0.0,
+                res_b_frob: 0.0,
+                orth_u_frob: 0.0,
+                orth_v_frob: 0.0,
+                max_cs_norm_err: 0.0,
+                pair_angle_bound: 0.0,
+                certified: 0,
+                reserved: 0,
+            };
+            let eye2 = [1.0, 0.0, 0.0, 1.0];
+            assert_eq!(
+                rgsafemath_gsvd_certified_bounds(
+                    [0.6, 0.0, 0.0, 0.8].as_ptr(),
+                    [0.8, 0.0, 0.0, 0.6].as_ptr(),
+                    eye2.as_ptr(),
+                    eye2.as_ptr(),
+                    eye2.as_ptr(),
+                    [0.6, 0.8].as_ptr(),
+                    [0.8, 0.6].as_ptr(),
+                    2,
+                    2,
+                    2,
+                    2,
+                    &mut gsb,
+                ),
+                RGSAFEMATH_OK
+            );
+            assert_eq!(gsb.certified, 1);
         }
     }
 }

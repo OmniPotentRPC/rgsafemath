@@ -65,6 +65,10 @@ pub mod outward;
 pub mod ozaki;
 pub mod partial;
 pub mod power;
+#[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod quick;
+#[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod quick_tables;
 pub mod repro;
 pub mod residual_bounds;
 mod scan;

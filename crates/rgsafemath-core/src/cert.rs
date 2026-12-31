@@ -1096,6 +1096,9 @@ pub(crate) fn decode_f64(x: f64) -> (bool, u64, i32) {
 /// infinite-precision MPFR for auditing compensated summation kernels. It adds
 /// one value at a time. [`repro_sum`](crate::repro_sum) rounds the same sum
 /// once from vectors and is the one to call at run time.
+// Not inline: the compiler moved a sum out of a loop of the caller, and so in
+// front of the check of the environment.
+#[inline(never)]
 pub fn exact_sum_f64(values: &[f64]) -> f64 {
     in_default(|| {
         if values.iter().any(|x| !x.is_finite()) {
@@ -1117,6 +1120,8 @@ pub fn exact_sum_f64(values: &[f64]) -> f64 {
 ///
 /// A reference like [`exact_sum_f64`]. [`repro_dot`](crate::repro_dot) is the
 /// one to call at run time.
+// Not inline, like `exact_sum_f64`.
+#[inline(never)]
 pub fn exact_dot_f64(x: &[f64], y: &[f64]) -> f64 {
     in_default(|| {
         assert_eq!(x.len(), y.len());

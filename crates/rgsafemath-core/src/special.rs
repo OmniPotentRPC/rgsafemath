@@ -2022,6 +2022,13 @@ pub fn log_sum_exp_certified(xs: &[f64]) -> f64 {
     if xs.is_empty() {
         return f64::NEG_INFINITY;
     }
+    if xs.len() >= 16 {
+        // A NaN near the start costs no more than the look at it.
+        if xs[..16].iter().any(|x| x.is_nan()) {
+            return f64::NAN;
+        }
+        return log_sum_exp_vectors(xs);
+    }
     let mut max_idx = 0usize;
     let mut max_val = xs[0];
     if max_val.is_nan() {
@@ -2039,31 +2046,6 @@ pub fn log_sum_exp_certified(xs: &[f64]) -> f64 {
     if max_val.is_infinite() {
         return max_val;
     }
-    if xs.len() >= 16 {
-        let mut d_buf = [0.0_f64; 256];
-        let mut e_buf = [0.0_f64; 256];
-        let mut acc = Sum2::new();
-        let mut offset = 0usize;
-        while offset < xs.len() {
-            let chunk_n = (xs.len() - offset).min(256);
-            let mut has_any = false;
-            for k in 0..chunk_n {
-                let d = xs[offset + k] - max_val;
-                if offset + k == max_idx || d <= -746.0 {
-                    d_buf[k] = -1000.0;
-                } else {
-                    d_buf[k] = d;
-                    has_any = true;
-                }
-            }
-            if has_any {
-                exp_certified_slice(&d_buf[..chunk_n], &mut e_buf[..chunk_n]);
-                acc.step(sum2(&e_buf[..chunk_n]));
-            }
-            offset += chunk_n;
-        }
-        return max_val + ln1p_certified(acc.value());
-    }
     let mut acc = Sum2::new();
     for (i, &v) in xs.iter().enumerate() {
         if i == max_idx {
@@ -2075,6 +2057,257 @@ pub fn log_sum_exp_certified(xs: &[f64]) -> f64 {
         }
     }
     max_val + ln1p_certified(acc.value())
+}
+
+/// [`log_sum_exp_certified`] of 16 values or more, of which the first 16 are not NaN.
+///
+/// The frame of the blocks comes after the test of the others.
+#[inline(never)]
+fn log_sum_exp_vectors(xs: &[f64]) -> f64 {
+    match first_max(xs) {
+        None => f64::NAN,
+        Some(at) if xs.len() <= 32 => log_sum_exp_blocks::<32>(xs, at),
+        Some(at) if xs.len() <= 64 => log_sum_exp_blocks::<64>(xs, at),
+        Some(at) => log_sum_exp_blocks::<256>(xs, at),
+    }
+}
+
+/// [`log_sum_exp_vectors`] in blocks of 256.
+///
+/// A slice of at most `N` values is one block, so it can take a smaller frame. `at` is the
+/// place of the maximum.
+#[inline(never)]
+fn log_sum_exp_blocks<const N: usize>(xs: &[f64], at: usize) -> f64 {
+    let max = xs[at];
+    if max.is_infinite() {
+        return max;
+    }
+    let mut acc = Sum2::new();
+    let mut shifted = [0.0; N];
+    let mut terms = [0.0; N];
+    for (part, xs) in xs.chunks(N).enumerate() {
+        let (shifted, terms) = (&mut shifted[..xs.len()], &mut terms[..xs.len()]);
+        if shift(xs, max, at.checked_sub(N * part), shifted) {
+            exp_certified_slice(shifted, terms);
+            acc.step(sum2(terms));
+        }
+    }
+    max + ln1p_certified(acc.value())
+}
+
+/// A function whose loops the compiler puts into vectors, for AVX2 as well.
+macro_rules! in_vectors {
+    ($(#[$meta:meta])* fn $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty $body:block) => {
+        $(#[$meta])*
+        fn $name($($arg: $ty),+) -> $ret {
+            #[inline(always)]
+            fn plain($($arg: $ty),+) -> $ret $body
+            #[cfg(all(feature = "std", target_arch = "x86_64"))]
+            {
+                #[target_feature(enable = "avx2")]
+                fn with_avx2($($arg: $ty),+) -> $ret {
+                    plain($($arg),+)
+                }
+                if std::is_x86_feature_detected!("avx2") {
+                    // Safety: the CPU has AVX2.
+                    return unsafe { with_avx2($($arg),+) };
+                }
+            }
+            plain($($arg),+)
+        }
+    };
+}
+
+/// The two scans of [`log_sum_exp_certified`] in vectors of eight.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+mod scans_avx512 {
+    use core::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn load(xs: &[f64; 8]) -> __m512d {
+        // Safety: the array has eight values.
+        unsafe { _mm512_loadu_pd(xs.as_ptr()) }
+    }
+
+    /// The values of a slice shorter than eight, and `rest` in the other lanes.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn load_part(xs: &[f64], rest: __m512d) -> __m512d {
+        let lanes = (1 << xs.len().min(7)) - 1;
+        // Safety: the mask leaves out every lane past the end of `xs`.
+        unsafe { _mm512_mask_loadu_pd(rest, lanes, xs.as_ptr()) }
+    }
+
+    /// See [`super::first_max`].
+    #[target_feature(enable = "avx512f")]
+    pub(super) fn first_max(xs: &[f64]) -> Option<usize> {
+        let low = _mm512_set1_pd(f64::NEG_INFINITY);
+        let (mut first, mut top) = (0, f64::NEG_INFINITY);
+        for (part, xs) in xs.chunks(256).enumerate() {
+            let (xs, rest) = xs.as_chunks::<8>();
+            let (fours, few) = xs.as_chunks::<4>();
+            let mut max = [low; 4];
+            for xs in fours {
+                let x = [load(&xs[0]), load(&xs[1]), load(&xs[2]), load(&xs[3])];
+                let nan = _mm512_cmp_pd_mask::<_CMP_UNORD_Q>(x[0], x[1])
+                    | _mm512_cmp_pd_mask::<_CMP_UNORD_Q>(x[2], x[3]);
+                if nan != 0 {
+                    return None;
+                }
+                for (max, x) in max.iter_mut().zip(x) {
+                    *max = _mm512_max_pd(x, *max);
+                }
+            }
+            let [mut a, b, c, d] = max;
+            a = _mm512_max_pd(_mm512_max_pd(a, b), _mm512_max_pd(c, d));
+            let mut nan = 0;
+            for xs in few {
+                let x = load(xs);
+                nan |= _mm512_cmp_pd_mask::<_CMP_UNORD_Q>(x, x);
+                a = _mm512_max_pd(x, a);
+            }
+            if !rest.is_empty() {
+                let x = load_part(rest, low);
+                nan |= _mm512_cmp_pd_mask::<_CMP_UNORD_Q>(x, x);
+                a = _mm512_max_pd(x, a);
+            }
+            if nan != 0 {
+                return None;
+            }
+            let max = _mm512_reduce_max_pd(a);
+            if max > top {
+                (first, top) = (256 * part, max);
+            }
+        }
+        let top = _mm512_set1_pd(top);
+        let (eights, rest) = xs[first..].as_chunks::<8>();
+        for (i, xs) in eights.iter().enumerate() {
+            let found = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(load(xs), top);
+            if found != 0 {
+                return Some(first + 8 * i + found.trailing_zeros() as usize);
+            }
+        }
+        let x = load_part(rest, _mm512_set1_pd(f64::NAN));
+        let found = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(x, top);
+        (found != 0).then(|| first + 8 * eights.len() + found.trailing_zeros() as usize)
+    }
+
+    /// See [`super::shift`].
+    #[target_feature(enable = "avx512f")]
+    pub(super) fn shift(xs: &[f64], max: f64, at: Option<usize>, out: &mut [f64]) -> bool {
+        let (max, least) = (_mm512_set1_pd(max), _mm512_set1_pd(-746.0));
+        let sink = _mm512_set1_pd(-1000.0);
+        let mut left = 0;
+        let (xs, xs_rest) = xs.as_chunks::<8>();
+        let (outs, out_rest) = out.as_chunks_mut::<8>();
+        for (xs, out) in xs.iter().zip(outs) {
+            let d = _mm512_sub_pd(load(xs), max);
+            let keep = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(d, least);
+            // Safety: the array has eight values.
+            unsafe { _mm512_storeu_pd(out.as_mut_ptr(), _mm512_mask_blend_pd(keep, sink, d)) };
+            left += keep.count_ones();
+        }
+        let d = _mm512_sub_pd(load_part(xs_rest, _mm512_set1_pd(f64::NEG_INFINITY)), max);
+        let keep = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(d, least);
+        let lanes = (1 << out_rest.len().min(7)) - 1;
+        // Safety: the mask leaves out every lane past the end of `out`.
+        unsafe {
+            let d = _mm512_mask_blend_pd(keep, sink, d);
+            _mm512_mask_storeu_pd(out_rest.as_mut_ptr(), lanes, d);
+        }
+        left += keep.count_ones();
+        if let Some(out) = at.and_then(|at| out.get_mut(at)) {
+            // The distance of the maximum is zero, so it was counted.
+            *out = -1000.0;
+            left -= 1;
+        }
+        left != 0
+    }
+}
+
+/// The place of the first of the largest values. `None` with a NaN after the first 16 values,
+/// which the caller has tested.
+#[inline]
+fn first_max(xs: &[f64]) -> Option<usize> {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("avx512f") {
+        // Safety: the CPU has AVX-512F.
+        return unsafe { scans_avx512::first_max(xs) };
+    }
+    if xs.len() >= 64 {
+        return first_max_long(xs);
+    }
+    let (tested, rest) = xs.split_at(16);
+    let (mut at, mut max) = (0, xs[0]);
+    for (i, &x) in tested.iter().enumerate() {
+        if x > max {
+            (at, max) = (i, x);
+        }
+    }
+    for (i, &x) in (16..).zip(rest) {
+        if x.is_nan() {
+            return None;
+        }
+        if x > max {
+            (at, max) = (i, x);
+        }
+    }
+    Some(at)
+}
+
+in_vectors! {
+    /// [`first_max`] of a slice that repays the setup.
+    fn first_max_long(xs: &[f64]) -> Option<usize> {
+        let (mut first, mut top) = (0, f64::NEG_INFINITY);
+        for (part, xs) in xs.chunks(256).enumerate() {
+            let nans = |xs: &[f64]| xs.iter().fold(0, |any, x| any | u64::from(x.is_nan()));
+            if xs.chunks(32).any(|xs| nans(xs) != 0) {
+                return None;
+            }
+            let mut max = [f64::NEG_INFINITY; 16];
+            let mut step = |xs: &[f64]| {
+                for (max, &x) in max.iter_mut().zip(xs) {
+                    *max = if x > *max { x } else { *max };
+                }
+            };
+            let (lanes, rest) = xs.as_chunks::<16>();
+            lanes.iter().for_each(|xs| step(xs));
+            step(rest);
+            let max = max.into_iter().fold(top, f64::max);
+            if max > top {
+                (first, top) = (256 * part, max);
+            }
+        }
+        let at = xs[first..].iter().position(|&x| x == top)?;
+        Some(first + at)
+    }
+}
+
+/// `out = xs - max`, with -1000 for a term that underflows and for the entry `at`, if it is
+/// one of these. Returns whether another term is left.
+#[inline]
+fn shift(xs: &[f64], max: f64, at: Option<usize>, out: &mut [f64]) -> bool {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("avx512f") {
+        // Safety: the CPU has AVX-512F.
+        return unsafe { scans_avx512::shift(xs, max, at, out) };
+    }
+    shift_loop(xs, max, at, out)
+}
+
+in_vectors! {
+    /// [`shift`] one value at a time.
+    fn shift_loop(xs: &[f64], max: f64, at: Option<usize>, out: &mut [f64]) -> bool {
+        for (out, x) in out.iter_mut().zip(xs) {
+            let d = x - max;
+            *out = if d <= -746.0 { -1000.0 } else { d };
+        }
+        if let Some(out) = at.and_then(|at| out.get_mut(at)) {
+            *out = -1000.0;
+        }
+        out.iter().fold(0, |any, &d| any | u64::from(d > -746.0)) != 0
+    }
 }
 
 /// One [`log_sum_exp_certified`] per row of a C-contiguous `rows × width` matrix.
@@ -2430,6 +2663,68 @@ pub fn ewald_split_lambda_certified(alpha: f64, beta: f64, r: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::lanes::check_limits;
+
+    /// One value at a time, with the terms in the blocks of [`log_sum_exp_certified`].
+    fn log_sum_exp_scan(xs: &[f64]) -> f64 {
+        let (mut at, mut max) = (0, f64::NEG_INFINITY);
+        for (i, &x) in xs.iter().enumerate() {
+            if x.is_nan() {
+                return f64::NAN;
+            }
+            if x > max {
+                (at, max) = (i, x);
+            }
+        }
+        if max.is_infinite() {
+            return max;
+        }
+        let mut acc = Sum2::new();
+        let term = |(i, x): (usize, &f64)| match x - max {
+            d if i != at && d > -746.0 => exp_certified(d),
+            _ => 0.0,
+        };
+        let terms: alloc::vec::Vec<f64> = xs.iter().enumerate().map(term).collect();
+        for block in terms.chunks(if xs.len() < 16 { 1 } else { 256 }) {
+            if block.iter().any(|&term| term != 0.0) {
+                acc.step(sum2(block));
+            }
+        }
+        max + ln1p_certified(acc.value())
+    }
+
+    #[test]
+    fn log_sum_exp_matches_a_scalar_scan() {
+        let odd = [
+            0.0,
+            -0.0,
+            7.0,
+            7.0,
+            -739.5,
+            -800.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for n in (0..70).chain([255, 256, 257, 272, 1000]) {
+            let xs: alloc::vec::Vec<f64> = (0..n).map(|i| ((i * 17) % 101) as f64 * 0.05).collect();
+            for (seed, odd) in (0..).zip(odd) {
+                for zero in [false, true] {
+                    let mut xs = if zero {
+                        alloc::vec![-0.0; n]
+                    } else {
+                        xs.clone()
+                    };
+                    for place in [n / 2, (seed * 31) % n.max(1), n.saturating_sub(1)] {
+                        if let Some(x) = xs.get_mut(place) {
+                            *x = odd;
+                        }
+                        let (got, want) = (log_sum_exp_certified(&xs), log_sum_exp_scan(&xs));
+                        assert_eq!(got.to_bits(), want.to_bits(), "{n} {odd} {place} {zero}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn lanes_cover_their_intervals() {

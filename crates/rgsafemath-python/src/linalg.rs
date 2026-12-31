@@ -497,7 +497,7 @@ pub fn dpp_greedy_map_certified<'py>(
             )
         },
     )
-    .map_err(spd_failed)?;
+    .map_err(|err| spd_failed(err, &[("kernel", k_slice)]))?;
     Ok((res.selected, res.gains.into_pyarray(py), res.log_det))
 }
 
@@ -539,7 +539,7 @@ pub fn spd_factor_ozaki_adaptive<'py>(
             stats,
         ))
     })
-    .map_err(spd_failed)?;
+    .map_err(|err| spd_failed(err, &[("a", a_slice)]))?;
     Ok((
         new_array(py, &[n, n], lower)?,
         log_det,
@@ -553,11 +553,11 @@ pub fn spd_factor_ozaki_adaptive<'py>(
     ))
 }
 
-fn spd_failed(err: rgsafemath_core::SpdFactorError) -> PyErr {
+fn spd_failed(err: rgsafemath_core::SpdFactorError, inputs: &[(&str, &[f64])]) -> PyErr {
     match err {
         rgsafemath_core::SpdFactorError::Pivot { .. } => PyRuntimeError::new_err(err.to_string()),
         rgsafemath_core::SpdFactorError::Shape
-        | rgsafemath_core::SpdFactorError::NonFinite { .. } => value_error(err.to_string()),
+        | rgsafemath_core::SpdFactorError::NonFinite { .. } => refused(err, inputs),
     }
 }
 
@@ -783,14 +783,15 @@ pub fn gsvd_certified_bounds(
 /// >>> bool(np.allclose(x, [1.0, 2.0]))
 /// True
 #[pyfunction]
-#[pyo3(signature = (n_mat, u, v, b, trans=false))]
+#[pyo3(signature = (n_mat, u, v, b, trans=false, *, out=None))]
 pub fn gth_triplet_solve<'py>(
     n_mat: &Bound<'py, PyAny>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
     b: &Bound<'py, PyAny>,
     trans: bool,
-) -> PyResult<Vector<'py>> {
+    out: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Array<'py>> {
     let py = n_mat.py();
     let (n_mat, u, v, b) = (
         reals(n_mat, "n_mat")?,
@@ -802,6 +803,13 @@ pub fn gth_triplet_solve<'py>(
     u.check_len("u", n)?;
     v.check_len("v", n)?;
     b.check_len("b", n)?;
+    let inputs = [
+        addresses(&n_mat),
+        addresses(&u),
+        addresses(&v),
+        addresses(&b),
+    ];
+    let mut result = Output::<f64>::place(py, out, &[n], &inputs)?;
     let (sn, su, sv, sb) = (&n_mat[..], &u[..], &v[..], &b[..]);
     let res = run(py, product_work(8, [n, n, n]), || {
         if trans {
@@ -811,7 +819,8 @@ pub fn gth_triplet_solve<'py>(
         }
     })
     .map_err(|err| failed_gth(err, &[("n_mat", sn), ("u", su), ("v", sv), ("b", sb)]))?;
-    Ok(res.into_pyarray(py))
+    result.elements().copy_from_slice(&res);
+    result.finish()
 }
 
 /// Subtraction-free Friedkin-Johnsen opinion dynamics equilibrium solve.
@@ -824,22 +833,27 @@ pub fn gth_triplet_solve<'py>(
 /// >>> bool(np.allclose(x, [-0.2, -0.6]))
 /// True
 #[pyfunction]
+#[pyo3(signature = (w, anchor, s0, *, out=None))]
 pub fn gth_friedkin_johnsen_solve<'py>(
     w: &Bound<'py, PyAny>,
     anchor: &Bound<'py, PyAny>,
     s0: &Bound<'py, PyAny>,
-) -> PyResult<Vector<'py>> {
+    out: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Array<'py>> {
     let py = w.py();
     let (w, anchor, s0) = (reals(w, "w")?, reals(anchor, "anchor")?, reals(s0, "s0")?);
     let n = w.square("w")?;
     anchor.check_len("anchor", n)?;
     s0.check_len("s0", n)?;
+    let inputs = [addresses(&w), addresses(&anchor), addresses(&s0)];
+    let mut result = Output::<f64>::place(py, out, &[n], &inputs)?;
     let (sw, sa, ss) = (&w[..], &anchor[..], &s0[..]);
     let res = run(py, product_work(8, [n, n, n]), || {
         rgsafemath_core::gth_friedkin_johnsen_solve(sw, sa, ss, n)
     })
     .map_err(|err| failed_gth(err, &[("w", sw), ("anchor", sa), ("s0", ss)]))?;
-    Ok(res.into_pyarray(py))
+    result.elements().copy_from_slice(&res);
+    result.finish()
 }
 
 /// Subtraction-free GTH stationary distribution ``pi`` for a transition matrix ``w``.
@@ -851,16 +865,23 @@ pub fn gth_friedkin_johnsen_solve<'py>(
 /// >>> bool(np.allclose(pi, [12.0 / 53.0, 20.0 / 53.0, 21.0 / 53.0]))
 /// True
 #[pyfunction]
-pub fn gth_degroot_stationary<'py>(w: &Bound<'py, PyAny>) -> PyResult<Vector<'py>> {
+#[pyo3(signature = (w, *, out=None))]
+pub fn gth_degroot_stationary<'py>(
+    w: &Bound<'py, PyAny>,
+    out: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Array<'py>> {
     let py = w.py();
     let w = reals(w, "w")?;
     let n = w.square("w")?;
+    let inputs = [addresses(&w)];
+    let mut result = Output::<f64>::place(py, out, &[n], &inputs)?;
     let sw = &w[..];
     let pi = run(py, product_work(8, [n, n, n]), || {
         rgsafemath_core::gth_degroot_stationary(sw, n)
     })
     .map_err(|err| failed_gth(err, &[("w", sw)]))?;
-    Ok(pi.into_pyarray(py))
+    result.elements().copy_from_slice(&pi);
+    result.finish()
 }
 
 /// Certified outward interval enclosure for an interval triplet M-matrix system.
@@ -952,8 +973,8 @@ pub fn gth_triplet_interval_certify<'py>(
 #[pyfunction]
 pub fn graph_laplacian_effective_resistance(
     conductances: &Bound<'_, PyAny>,
-    s: isize,
-    t: isize,
+    s: i64,
+    t: i64,
 ) -> PyResult<f64> {
     let py = conductances.py();
     let conductances = reals(conductances, "conductances")?;
@@ -983,7 +1004,7 @@ pub fn graph_laplacian_effective_resistance(
 pub fn weiszfeld_geometric_median_certified<'py>(
     points: &Bound<'py, PyAny>,
     weights: Option<&Bound<'py, PyAny>>,
-    max_iters: isize,
+    max_iters: i64,
     tol: f64,
 ) -> PyResult<(Vector<'py>, f64, f64, f64, usize, bool)> {
     let py = points.py();

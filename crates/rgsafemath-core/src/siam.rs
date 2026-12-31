@@ -6874,8 +6874,7 @@ mod tests {
         let huge = [3.0e305, 4.0e305];
         assert!(((lp_norm_certified(&huge, 2.0) - 5.0e305) / 5.0e305).abs() < 1e-15);
         assert!(
-            ((lp_norm_certified(&huge, 3.0) - crate::special::cbrt_certified(91.0) * 1e305)
-                / 1e305)
+            ((lp_norm_certified(&huge, 3.0) - crate::power::cbrt_certified(91.0) * 1e305) / 1e305)
                 .abs()
                 < 1e-14
         );

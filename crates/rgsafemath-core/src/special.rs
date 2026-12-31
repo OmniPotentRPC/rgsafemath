@@ -2510,8 +2510,11 @@ fn erf_gl12_integral(m_hi: f64, m_lo: f64, h_hi: f64, h_lo: f64) -> f64 {
 /// splitting when `|a^2 - b^2| <= 2` and certified `erfc` / `erf` differences otherwise.
 #[must_use]
 pub fn erf_diff_certified(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        return quiet_nan();
+    if a.is_nan() {
+        return quiet_nan(a);
+    }
+    if b.is_nan() {
+        return quiet_nan(b);
     }
     if a == b {
         return 0.0;
@@ -2587,7 +2590,7 @@ pub fn erf_diff_certified(a: f64, b: f64) -> f64 {
 #[must_use]
 pub fn ewald_split_lambda_certified(alpha: f64, beta: f64, r: f64) -> f64 {
     if !alpha.is_finite() || !beta.is_finite() || r.is_nan() {
-        return quiet_nan();
+        return f64::NAN;
     }
     if alpha == beta {
         return 0.0;

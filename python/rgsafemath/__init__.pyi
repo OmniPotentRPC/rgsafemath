@@ -902,16 +902,28 @@ def gsvd_certified_bounds(
     """Certified residual, orthogonality, and angle perturbation bounds for a GSVD."""
 
 def gth_triplet_solve(
-    n_mat: ArrayLike, u: ArrayLike, v: ArrayLike, b: ArrayLike, trans: bool = False
+    n_mat: ArrayLike,
+    u: ArrayLike,
+    v: ArrayLike,
+    b: ArrayLike,
+    trans: bool = False,
+    *,
+    out: NDArray[np.float64] | None = None,
 ) -> NDArray[np.float64]:
     """Subtraction-free GTH solve for a triplet M-matrix ``(n_mat, u, v)``."""
 
 def gth_friedkin_johnsen_solve(
-    w: ArrayLike, anchor: ArrayLike, s0: ArrayLike
+    w: ArrayLike,
+    anchor: ArrayLike,
+    s0: ArrayLike,
+    *,
+    out: NDArray[np.float64] | None = None,
 ) -> NDArray[np.float64]:
     """Subtraction-free Friedkin-Johnsen opinion dynamics equilibrium solve."""
 
-def gth_degroot_stationary(w: ArrayLike) -> NDArray[np.float64]:
+def gth_degroot_stationary(
+    w: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
     """Subtraction-free GTH stationary distribution ``pi`` for a transition matrix ``w``."""
 
 def gth_triplet_interval_certify(
@@ -959,7 +971,7 @@ def binary128_from_f64(value: float) -> tuple[int, int]:
     """The low and the high 64 bits of ``value`` in the format binary128, which holds it exactly."""
 
 def binary128_gemm_ozaki2(
-    a: ArrayLike, b: ArrayLike, threads: int = 1
+    a: ArrayLike, b: ArrayLike, threads: int = 1, *, out: NDArray[np.uint64] | None = None
 ) -> NDArray[np.uint64]:
     """Matrix product of the binary128 arrays ``a`` of shape ``(m, k, 2)`` and ``b`` of shape
     ``(k, n, 2)`` via Ozaki Scheme II CRT over 15-bit primes.

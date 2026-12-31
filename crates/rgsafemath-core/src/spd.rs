@@ -1280,7 +1280,7 @@ pub fn schur_rank1_residual_certified(diag_orig: f64, c_row: &[f64]) -> f64 {
             for &c in c_row {
                 acc.add_prod(c, -c);
             }
-            acc.to_f64()
+            acc.finalize()
         } else {
             val
         };
@@ -1317,7 +1317,7 @@ fn certified_schur_dot_sub(a: f64, row_i: &[f64], row_j: &[f64]) -> f64 {
         for (&xi, &xj) in row_i.iter().zip(row_j) {
             acc.add_prod(xi, -xj);
         }
-        acc.to_f64()
+        acc.finalize()
     } else {
         val
     }

@@ -92,7 +92,7 @@ fn field(x: f64) -> u64 {
 /// Safe to transmit verbatim over MPI (`MPI_BYTE` / custom `MPI_Op`) or merge
 /// across threads with `ReproAcc::merge`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReproAcc {
     /// Signed radix-\(2^{32}\) limbs representing \(\sum_k \mathrm{bins}\[k\] \cdot 2^{32k - 1074}\).
     pub bins: [i64; REPRO_LIMBS],

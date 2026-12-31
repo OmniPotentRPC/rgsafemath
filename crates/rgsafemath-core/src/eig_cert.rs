@@ -2777,9 +2777,9 @@ fn accum_bilinear(mat: &[f64], x: &[f64], y: &[f64], n: usize) -> f64 {
         for j in 0..n {
             row_acc.add_prod(row[j], y[j]);
         }
-        acc.add_prod(xi, row_acc.to_f64());
+        acc.add_prod(xi, row_acc.finalize());
     }
-    acc.to_f64()
+    acc.finalize()
 }
 
 /// Classical cyclic Jacobi eigendecomposition of a symmetric `n x n` matrix `a` (row-major).
@@ -3511,7 +3511,7 @@ pub fn gsvd_certified_bounds(
             acc.add_prod(c[i], c[i]);
             acc.add_prod(s[i], s[i]);
             acc.add(-1.0);
-            let e = add_up(acc.to_f64().abs(), mul_up(2.0 * eps, 1.0));
+            let e = add_up(acc.finalize().abs(), mul_up(2.0 * eps, 1.0));
             if e > max_cs_norm_err {
                 max_cs_norm_err = e;
             }

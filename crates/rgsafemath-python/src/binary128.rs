@@ -114,11 +114,12 @@ pub fn binary128_dot(
 /// >>> rgsafemath.binary128_format(*rgsafemath.binary128_gemm_ozaki2(a, b)[0, 0])
 /// '4.00000000000000000000000000000000000e+0'
 #[pyfunction]
-#[pyo3(signature = (a, b, threads=1))]
+#[pyo3(signature = (a, b, threads=1, *, out=None))]
 pub fn binary128_gemm_ozaki2<'py>(
     a: &Bound<'py, PyAny>,
     b: &Bound<'py, PyAny>,
     threads: i64,
+    out: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Array<'py>> {
     let py = a.py();
     let opts = options(threads, 2)?;
@@ -137,10 +138,11 @@ pub fn binary128_gemm_ozaki2<'py>(
     };
     if kb != k {
         return Err(value_error(format!(
-            "inner dimensions disagree: a has k={k}, b has k={kb}"
+            "a and b inner dimensions disagree: a has k={k}, b has k={kb}"
         )));
     }
-    let mut out = Output::<u64>::new(py, &[m, n, 2])?;
+    let inputs = [addresses(&a), addresses(&b)];
+    let mut out = Output::<u64>::place(py, out, &[m, n, 2], &inputs)?;
     let words_out = out.elements();
     // SAFETY: the assertion above, and all bits are values of both types.
     let c_slice =

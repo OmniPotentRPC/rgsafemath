@@ -47,6 +47,16 @@ SOLUTIONS = np.linalg.solve(COVARIANCE, RIGHT_SIDES)
 NOISE, PRIOR = np.full(6, 0.5), np.full(2, 100.0)
 SPARSE = np.array([0, 2, 3, 5]), np.array([0, 3, 1, 2, 3]), RNG.standard_normal(5)
 WORDS = np.array([sm.binary128_from_f64(x) for x in LEFT.flat], dtype=np.uint64)
+WORDS_A = WORDS[:6].reshape(2, 3, 2).copy()
+WORDS_B = WORDS[6:12].reshape(3, 2, 2).copy()
+GSVD_C = np.array([0.6, 0.8, 0.5])
+GSVD_S = np.sqrt(1.0 - GSVD_C**2)
+GSVD_A, GSVD_B = np.diag(GSVD_C), np.diag(GSVD_S)
+GTH_N = np.array([[0.0, 0.3, 0.1], [0.2, 0.0, 0.2], [0.1, 0.2, 0.0]])
+GTH_U = np.array([1.0, 2.0, 1.5])
+GTH_V = np.array([0.5, 0.25, 0.4])
+GTH_W = np.array([[0.0, 0.5, 0.5], [0.25, 0.0, 0.75], [0.4, 0.6, 0.0]])
+GTH_COND = np.array([[0.0, 2.0, 1.0], [2.0, 0.0, 2.0], [1.0, 2.0, 0.0]])
 
 # The arguments of one valid call for each function to which an array is a sequence of numbers.
 SEQUENCES = {
@@ -64,8 +74,21 @@ SEQUENCES = {
     "one_minus_sum": (LEFT,),
     "log_sum_exp_certified": (LEFT,),
     "blue_norm2": (LEFT,),
+    "blue_norm2_tuned": (LEFT,),
     "blue_norm2_rows": (LEFT,),
     "welford_stats": (LEFT,),
+    "weighted_welford_stats": (XS, YS),
+    "entropy_bits_certified": (XS,),
+    "pebay_cov_stats": (XS, YS),
+    "lag1_autocorr_certified": (XS,),
+    "brier_score_certified": (XS, YS),
+    "log_loss_certified": (XS, YS),
+    "flyvbjerg_petersen_certified_se": (XS,),
+    "suffix_scatter_equilibration": (XS,),
+    "l1_distance_certified": (XS, YS),
+    "lp_norm_certified": (XS, 3.0),
+    "lp_distance_certified": (XS, YS, 3.0),
+    "schur_rank1_residual_certified": (20.0, XS[0, 0].copy()),
     "comp_horner": (LEFT, 0.7),
     "comp_clenshaw": (LEFT, 0.7),
     "sum_f16": (XS.astype(np.float16),),
@@ -73,9 +96,12 @@ SEQUENCES = {
     "sum_bf16": (bfloat16_bits(XS),),
     "repro_sum_bf16": (bfloat16_bits(XS),),
     "dot2": (XS, YS),
+    "dot2_tuned": (XS, YS),
+    "dot2_tuned_floor": (XS, YS),
     "dot2_dekker": (XS, YS),
     "dot_k": (XS, YS, 4),
     "exact_dot": (XS, YS),
+    "exact_dot3": (XS, YS, XS.copy()),
     "repro_dot": (XS, YS),
     "ozaki2_dot": (XS, YS),
     "angle_rad": (XS, YS),
@@ -92,6 +118,8 @@ MATRICES = {
     "gemm_exact_residual": (LEFT, RIGHT, TARGET),
     "exact_gemm": (LEFT, RIGHT),
     "ozaki2_gemm": (LEFT, RIGHT),
+    "ozaki_fp8_e4m3_gemm": (LEFT, RIGHT),
+    "ozaki_fp8_e5m2_gemm": (LEFT, RIGHT),
     "centered_crt_gemm_i64": tuple(INTEGERS),
     "gram_upper_u64": (bfloat16_bits(LEFT),),
     "gram_upper_f64_simd": (bfloat16_bits(LEFT),),
@@ -107,6 +135,7 @@ MATRICES = {
         *(1e-9, 1e-9, 20),
     ),
     "subspace_angles_rad": (np.linalg.qr(RIGHT[:, :2])[0], np.linalg.qr(RIGHT[:, 2:])[0]),
+    "cell_geometry_certified": (BLOCK,),
     "ruiz_equilibrate": (LEFT,),
     "mgs2_reorthogonalize": (RIGHT[:, :3].copy(),),
     "sym_gev_exact_residual": (A, B, X[:, :2].copy(), LAM[:2]),
@@ -114,11 +143,45 @@ MATRICES = {
     "sym_gev_b_orthonormalize": (B, X[:, :2].copy()),
     "sym_gev_subset_refine": (A, B, X[:, :2].copy(), LAM[:2]),
     "sym_gev_subset_refine_block2": (A, BLOCK, BLOCK_FACTOR, SCALE, *BLOCK_PAIRS),
+    "sym_gev_subset_refine_compact_wy": (A, B, X[:, :2].copy(), LAM[:2]),
+    "sym_gev_cluster_subspace_bound": (A, B, X[:, :2].copy(), LAM[:2], 1.0),
+    "sym_matrix_exp_certified": (A,),
+    "sym_matrix_sqrt_certified": (A,),
+    "gsvd_certified_bounds": (
+        GSVD_A,
+        GSVD_B,
+        np.eye(3),
+        np.eye(3),
+        np.eye(3),
+        GSVD_C,
+        GSVD_S,
+    ),
+    "gth_triplet_solve": (GTH_N, GTH_U, GTH_V, GTH_V.copy()),
+    "gth_friedkin_johnsen_solve": (
+        GTH_W,
+        np.array([0.25, 0.5, 0.4]),
+        np.array([1.0, -1.0, 0.5]),
+    ),
+    "gth_degroot_stationary": (GTH_W,),
+    "gth_triplet_interval_certify": (
+        GTH_N,
+        GTH_N.copy(),
+        GTH_U,
+        GTH_V,
+        GTH_V.copy(),
+        GTH_V.copy(),
+        GTH_V.copy(),
+    ),
+    "graph_laplacian_effective_resistance": (GTH_COND, 0, 2),
+    "weiszfeld_geometric_median_certified": (LEFT, np.ones(3)),
     "ogita_aishima_sygev_refine": (A, B, X, LAM),
+    "dpp_greedy_map_certified": (COVARIANCE, 3),
+    "spd_factor_ozaki_adaptive": (COVARIANCE,),
     "spd_solve_refine": (COVARIANCE, RIGHT_SIDES),
     "binary128_add": (WORDS, WORDS[::-1].copy()),
     "binary128_sum": (WORDS,),
     "binary128_dot": (WORDS, WORDS[::-1].copy()),
+    "binary128_gemm_ozaki2": (WORDS_A, WORDS_B),
 }
 CALLS = SEQUENCES | MATRICES
 
@@ -332,6 +395,7 @@ STILL_VALID = {
     ("subspace_angles_rad", 1, 1),
     ("sym_gev_b_orthonormalize", 1, 1),
     ("spd_solve_refine", 1, 1),
+    ("weiszfeld_geometric_median_certified", 0, 1),
 } - {("gemm_exact_residual", 0, 0), ("gemm_exact_residual", 1, 1)}
 
 

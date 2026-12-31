@@ -20,6 +20,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(__wasm__) && !defined(RGSAFEMATH_WASM_UCP_H) && \
+    (defined(__linux__) || defined(__APPLE__) || defined(__unix__))
+#include <sched.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,6 +34,27 @@ extern "C" {
 #define RGSAFEMATH_UCX_TAG_RANK_MAX 1048576
 /* The id of the active messages. */
 #define RGSAFEMATH_UCX_AM_ID    ((unsigned)17)
+/* Consecutive idle worker polls before yielding the core on POSIX hosts. */
+#define RGSAFEMATH_UCX_IDLE_YIELD 64u
+
+static inline void rgsafemath_ucx_internal_progress(ucp_worker_h worker, unsigned *idle) {
+#if defined(__wasm__) || defined(RGSAFEMATH_WASM_UCP_H)
+    ucp_worker_progress(worker);
+    (void)idle;
+#elif defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+    if (ucp_worker_progress(worker) == 0u) {
+        if (++(*idle) >= RGSAFEMATH_UCX_IDLE_YIELD) {
+            (void)sched_yield();
+            *idle = 0u;
+        }
+    } else {
+        *idle = 0u;
+    }
+#else
+    (void)ucp_worker_progress(worker);
+    (void)idle;
+#endif
+}
 
 static inline ucp_tag_t rgsafemath_ucx_make_tag(
     uint32_t epoch, unsigned phase, unsigned step, int rank_id) {
@@ -44,8 +69,9 @@ static inline ucp_tag_t rgsafemath_ucx_make_tag(
 static inline ucs_status_t rgsafemath_ucx_internal_wait(ucp_worker_h worker, void *request) {
     if (!UCS_PTR_IS_PTR(request)) return UCS_PTR_STATUS(request);
     ucs_status_t status;
+    unsigned idle = 0u;
     while ((status = ucp_request_check_status(request)) == UCS_INPROGRESS) {
-        ucp_worker_progress(worker);
+        rgsafemath_ucx_internal_progress(worker, &idle);
     }
     ucp_request_free(request);
     return status;
@@ -87,8 +113,9 @@ static inline ucs_status_t rgsafemath_ucx_internal_exchange(
         if (sent != UCS_OK && UCS_PTR_IS_PTR(receive)) ucp_request_cancel(s->worker, receive);
     }
     if (UCS_PTR_IS_PTR(receive)) {
+        unsigned idle = 0u;
         while ((received = ucp_tag_recv_request_test(receive, &info)) == UCS_INPROGRESS) {
-            ucp_worker_progress(s->worker);
+            rgsafemath_ucx_internal_progress(s->worker, &idle);
         }
         ucp_request_free(receive);
     } else {
@@ -358,10 +385,11 @@ static inline ucs_status_t rgsafemath_ucx_reduce_repro_am(
     }
 
     if (rank == 0) {
+        unsigned idle = 0u;
         rgsafemath_ucx_am_drain(am_ctx);
         rgsafemath_repro_acc_merge(&am_ctx->acc, &local_acc);
         while (am_ctx->received_count < n_ranks - 1) {
-            ucp_worker_progress(worker);
+            rgsafemath_ucx_internal_progress(worker, &idle);
         }
         const int failed = am_ctx->failed;
         double sum = 0.0;

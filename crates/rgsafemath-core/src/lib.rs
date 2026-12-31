@@ -31,6 +31,7 @@ mod simd_wasm;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm_select;
 
+mod accurate;
 pub mod affine_norm;
 pub mod batchgeom;
 pub mod binary128;

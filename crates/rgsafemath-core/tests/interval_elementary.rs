@@ -15,14 +15,20 @@ fn adjacent_floats_around_exact_values() {
         (Interval::point(1.0).exp(), core::f64::consts::E),
     ] {
         assert!(bounds.lo <= lower && bounds.hi >= lower.next_up());
-        assert!(bounds.hi.to_bits() - bounds.lo.to_bits() < 16);
+        assert_eq!(bounds.hi.to_bits() - bounds.lo.to_bits(), 1);
     }
     assert_eq!(Interval::point(1.0).ln(), Interval::point(0.0));
     assert_eq!(Interval::point(-0.0).exp(), Interval::point(1.0));
+    assert_eq!(Interval::point(8.0).log2(), Interval::point(3.0));
+    assert_eq!(Interval::point(1000.0).log10(), Interval::point(3.0));
+    let l2_3 = Interval::point(3.0).log2();
+    assert_eq!(l2_3.hi.to_bits() - l2_3.lo.to_bits(), 1);
+    let l10_2 = Interval::point(2.0).log10();
+    assert_eq!(l10_2.hi.to_bits() - l10_2.lo.to_bits(), 1);
     for x in [1.0f64.next_down(), 1.0f64.next_up()] {
         let y = Interval::point(x).ln();
         assert!(y.lo <= y.hi && y.lo.signum() == (x - 1.0).signum());
-        assert!(y.width() < 16.0 * f64::EPSILON * y.lo.abs());
+        assert_eq!(y.hi.to_bits().abs_diff(y.lo.to_bits()), 1);
     }
 }
 

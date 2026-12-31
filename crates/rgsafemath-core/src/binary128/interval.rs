@@ -153,9 +153,10 @@ pub(super) fn to_f64_up(x: Binary128) -> f64 {
 
 /// Closed outward-rounded binary128 interval `[lo, hi]`.
 ///
-/// Operations use correctly rounded binary128 arithmetic stepped outward by one
-/// ULP (skipping the step only when a zero identity is exact), guaranteeing
-/// containment of the exact real value.
+/// Operations use true IEEE 754 binary128 directed rounding (`TowardNegInf` for
+/// lower bounds, `TowardPosInf` for upper bounds), guaranteeing optimal tight
+/// containment of the exact real value with zero spurious width on exact
+/// operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binary128Interval {
     pub lo: Binary128,
@@ -232,14 +233,14 @@ impl Binary128Interval {
         if self.hi.is_zero() || rhs.hi.is_zero() {
             return Self::ZERO;
         }
-        let lo = self.lo.mul(rhs.lo).next_down();
+        let lo = self.lo.mul_down(rhs.lo);
         Self {
             lo: if lo.lt(Binary128::ZERO) {
                 Binary128::ZERO
             } else {
                 lo
             },
-            hi: self.hi.mul(rhs.hi).next_up(),
+            hi: self.hi.mul_up(rhs.hi),
         }
     }
 
@@ -249,14 +250,14 @@ impl Binary128Interval {
         if self.hi.is_zero() {
             return Self::ZERO;
         }
-        let lo = self.lo.div(rhs.hi).next_down();
+        let lo = self.lo.div_down(rhs.hi);
         Self {
             lo: if lo.lt(Binary128::ZERO) {
                 Binary128::ZERO
             } else {
                 lo
             },
-            hi: self.hi.div(rhs.lo).next_up(),
+            hi: self.hi.div_up(rhs.lo),
         }
     }
 
@@ -272,17 +273,12 @@ impl Binary128Interval {
         let lo = if self.lo.is_zero() {
             Binary128::ZERO
         } else {
-            let s = self.lo.sqrt().next_down();
-            if s.lt(Binary128::ZERO) {
-                Binary128::ZERO
-            } else {
-                s
-            }
+            self.lo.sqrt_down()
         };
         let hi = if self.hi.is_zero() {
             Binary128::ZERO
         } else {
-            self.hi.sqrt().next_up()
+            self.hi.sqrt_up()
         };
         Self { lo, hi }
     }
@@ -313,8 +309,8 @@ impl Binary128Interval {
         if self.lo.le(Binary128::ZERO) || !self.hi.is_finite() {
             return false;
         }
-        let width_up = self.hi.sub(self.lo).next_up();
-        let cap_dn = tol.mul(self.lo).next_down();
+        let width_up = self.hi.sub_up(self.lo);
+        let cap_dn = tol.mul_down(self.lo);
         width_up.le(cap_dn)
     }
 
@@ -350,8 +346,8 @@ impl Add for Binary128Interval {
             return self;
         }
         Self {
-            lo: self.lo.add(rhs.lo).next_down(),
-            hi: self.hi.add(rhs.hi).next_up(),
+            lo: self.lo.add_down(rhs.lo),
+            hi: self.hi.add_up(rhs.hi),
         }
     }
 }
@@ -366,8 +362,8 @@ impl Sub for Binary128Interval {
             return self;
         }
         Self {
-            lo: self.lo.sub(rhs.hi).next_down(),
-            hi: self.hi.sub(rhs.lo).next_up(),
+            lo: self.lo.sub_down(rhs.hi),
+            hi: self.hi.sub_up(rhs.lo),
         }
     }
 }
@@ -381,16 +377,19 @@ impl Mul for Binary128Interval {
         if (self.lo.is_zero() && self.hi.is_zero()) || (rhs.lo.is_zero() && rhs.hi.is_zero()) {
             return Self::ZERO;
         }
-        let p00 = self.lo.mul(rhs.lo);
-        let p01 = self.lo.mul(rhs.hi);
-        let p10 = self.hi.mul(rhs.lo);
-        let p11 = self.hi.mul(rhs.hi);
-        let lo = p00.min(p01).min(p10).min(p11);
-        let hi = p00.max(p01).max(p10).max(p11);
-        Self {
-            lo: lo.next_down(),
-            hi: hi.next_up(),
-        }
+        let lo = self
+            .lo
+            .mul_down(rhs.lo)
+            .min(self.lo.mul_down(rhs.hi))
+            .min(self.hi.mul_down(rhs.lo))
+            .min(self.hi.mul_down(rhs.hi));
+        let hi = self
+            .lo
+            .mul_up(rhs.lo)
+            .max(self.lo.mul_up(rhs.hi))
+            .max(self.hi.mul_up(rhs.lo))
+            .max(self.hi.mul_up(rhs.hi));
+        Self { lo, hi }
     }
 }
 
@@ -408,8 +407,8 @@ impl Div for Binary128Interval {
                 return self.negate().pdiv(rhs).negate();
             }
             return Self {
-                lo: self.lo.div(rhs.lo).next_down(),
-                hi: self.hi.div(rhs.lo).next_up(),
+                lo: self.lo.div_down(rhs.lo),
+                hi: self.hi.div_up(rhs.lo),
             };
         }
         if rhs.hi.lt(Binary128::ZERO) {
@@ -446,7 +445,7 @@ fn atanh_nonneg(a: Binary128) -> Binary128Interval {
     let tail = next_pow.pdiv(Binary128Interval::from_u64(2 * TERMS + 1).pmul(denom));
     Binary128Interval {
         lo: sum.lo,
-        hi: sum.hi.add(tail.hi).next_up(),
+        hi: sum.hi.add_up(tail.hi),
     }
 }
 
@@ -549,5 +548,79 @@ mod tests {
             .pmul(Binary128Interval::INV_SQRT_PI)
             .pmul(Binary128Interval::PI);
         assert!(prod.lo.le(Binary128::ONE) && prod.hi.ge(Binary128::ONE));
+    }
+
+    #[test]
+    fn directed_binary128_arithmetic_is_exact_and_tight() {
+        // Exact operations produce degenerate zero-width intervals.
+        let one = Binary128::ONE;
+        let two = Binary128::TWO;
+        let three = Binary128::from_u64(3);
+        let four = Binary128::from_u64(4);
+        assert_eq!(one.add_down(two), three);
+        assert_eq!(one.add_up(two), three);
+        assert_eq!(three.sub_down(one), two);
+        assert_eq!(three.sub_up(one), two);
+        assert_eq!(two.mul_down(two), four);
+        assert_eq!(two.mul_up(two), four);
+        assert_eq!(four.div_down(two), two);
+        assert_eq!(four.div_up(two), two);
+        assert_eq!(four.sqrt_down(), two);
+        assert_eq!(four.sqrt_up(), two);
+        assert_eq!(two.fma_down(two, one), Binary128::from_u64(5));
+        assert_eq!(two.fma_up(two, one), Binary128::from_u64(5));
+        assert_eq!(
+            Binary128Interval::point(two) * Binary128Interval::point(two),
+            Binary128Interval::point(four)
+        );
+        assert_eq!(
+            Binary128Interval::point(four).sqrt(),
+            Binary128Interval::point(two)
+        );
+
+        // Inexact operations bracket the true value by adjacent binary128 numbers.
+        let lo = one.div_down(three);
+        let hi = one.div_up(three);
+        assert_eq!(lo.next_up(), hi);
+        assert!(lo.mul_up(three).le(one));
+        assert!(hi.mul_down(three).ge(one));
+
+        let neg_lo = one.neg().div_down(three);
+        let neg_hi = one.neg().div_up(three);
+        assert_eq!(neg_lo, hi.neg());
+        assert_eq!(neg_hi, lo.neg());
+        assert_eq!(neg_lo.next_up(), neg_hi);
+
+        let s2_lo = two.sqrt_down();
+        let s2_hi = two.sqrt_up();
+        assert_eq!(s2_lo.next_up(), s2_hi);
+        assert!(s2_lo.mul_up(s2_lo).le(two));
+        assert!(s2_hi.mul_down(s2_hi).ge(two));
+
+        // Subnormal underflow toward +inf / -inf returns +-min_subnormal.
+        let submin = Binary128 { lo: 1, hi: 0 };
+        assert_eq!(submin.mul_down(submin), Binary128::ZERO);
+        assert_eq!(submin.mul_up(submin), submin);
+        assert_eq!(submin.neg().mul_down(submin), submin.neg());
+        assert_eq!(submin.neg().mul_up(submin), Binary128::NEG_ZERO);
+
+        // Overflow returns max_finite or infinity according to sign and direction.
+        let max_f = Binary128::INFINITY.next_down();
+        assert_eq!(max_f.mul_down(two), max_f);
+        assert_eq!(max_f.mul_up(two), Binary128::INFINITY);
+        assert_eq!(max_f.neg().mul_down(two), Binary128::NEG_INFINITY);
+        assert_eq!(max_f.neg().mul_up(two), max_f.neg());
+
+        // IEEE-754 signed zero for exact cancellation under TowardNegInf.
+        assert_eq!(one.sub_down(one).sign_bit(), 1);
+        assert_eq!(one.sub_up(one).sign_bit(), 0);
+        assert_eq!(Binary128::ZERO.add_down(Binary128::NEG_ZERO).sign_bit(), 1);
+        assert_eq!(Binary128::ZERO.add_up(Binary128::NEG_ZERO).sign_bit(), 0);
+
+        // FMA sticky borrow: c - (submin * submin) must strictly drop below c.
+        let fma_lo = submin.neg().fma_down(submin, one);
+        let fma_hi = submin.neg().fma_up(submin, one);
+        assert_eq!(fma_lo, one.next_down());
+        assert_eq!(fma_hi, one);
     }
 }

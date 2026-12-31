@@ -30,6 +30,7 @@
 //! `scripts/certify/sweep_hard_cases.c`, re-evaluated against 256-bit values. It is a
 //! measurement, not a proved bound. All of them stay below [`ELEM_CERTIFIED_MAX_ULP`].
 
+use crate::accurate;
 use crate::eft::{Sum2, fma_dispatch, fma_f64, two_prod_fma};
 use crate::lanes::{
     Kernel, Lanes, Table32, Table128, TableLanes, fast_two_sum, map_slice, map_slice_inplace,
@@ -140,7 +141,7 @@ const LOG10_2_42_HI: f64 = f64::from_bits(0x3fd3_4413_509f_8000);
 /// `log10(2) - LOG10_2_42_HI`.
 const LOG10_2_42_LO: f64 = f64::from_bits(0xbd38_0433_b83b_532a);
 /// `1 / ln(2)` to ~106 bits.
-const INV_LN2_HI: f64 = f64::from_bits(0x3ff7_1547_652b_82fe);
+pub(crate) const INV_LN2_HI: f64 = f64::from_bits(0x3ff7_1547_652b_82fe);
 const INV_LN2_LO: f64 = f64::from_bits(0x3c77_77d0_ffda_0d24);
 /// `1 / ln(10)` to ~106 bits.
 const INV_LN10_HI: f64 = f64::from_bits(0x3fdb_cb7b_1526_e50e);
@@ -335,7 +336,8 @@ fn ln_argument<L: Lanes>(z: L, inv: L) -> L {
     (zh * inv - L::splat(1.0)) + (z - zh) * inv
 }
 
-/// `ln(x)` for finite `x > 0`, as the unevaluated sum from [`ln_dd`].
+/// `ln(x)` for finite `x > 0`, as the unevaluated sum from [`ln_dd`]. The operations are the
+/// same, one lane at a time.
 #[inline(always)]
 fn ln_dd_lanes<L: Lanes + TableLanes>(x: L) -> (L, L) {
     const TWO54: f64 = 18_014_398_509_481_984.0;
@@ -351,13 +353,6 @@ fn ln_dd_lanes<L: Lanes + TableLanes>(x: L) -> (L, L) {
     let t_hi = kf * L::splat(LN2_42_HI) + l_hi;
     let t_lo = kf * L::splat(LN2_42_LO) + l_lo;
     ln_tail(t_hi, t_lo, ln_argument(z, inv))
-}
-
-/// `ln(x)` for finite `x > 0`. The operations are those of [`ln_dd`], one lane at a time.
-#[inline(always)]
-fn ln_finite_positive<L: Lanes + TableLanes>(x: L) -> L {
-    let (hi, lo) = ln_dd_lanes(x);
-    hi + lo
 }
 
 /// `(k, l, l_lo, r)` with `x = 2^k z`, `ln(z) = l + l_lo + ln(1 + r)` and `|r| <= 2^-7`, for
@@ -412,7 +407,54 @@ pub(crate) fn ln1p_dd(t: f64, t_lo: f64) -> (f64, f64) {
     (hi, lo + (s_lo + t_lo) / s)
 }
 
-/// Body of [`ln_certified`], inlined into the kernels that call it.
+/// The factor of [`round_checked`] for a relative distance.
+pub(crate) const fn margin(distance: f64) -> f64 {
+    // 2^54: covers the tighter lower half-ULP at powers of two (`2^-54 * |y|`).
+    1.0 / (1.0 - 18_014_398_509_481_984.0 * distance)
+}
+
+/// `hi + lo` rounded, and the sign bit set in the lanes where every number within the relative
+/// distance of `margin` around that sum rounds to the same binary64 value. Requires `|hi| >= |lo|`.
+///
+/// `rest` has no rounding error. If `margin * rest` does not reach past the midpoint between
+/// `y` and its neighbour at distance `d`, then `rest` stays away from that midpoint by at
+/// least `2^54 * distance * d`. Since `|y| <= 2^54 * d` even on the lower side of a power of
+/// two, every value within `distance * |y|` of `hi + lo` rounds to `y`.
+#[inline(always)]
+fn round_checked<L: Lanes>(hi: L, lo: L, margin: f64) -> (L, L) {
+    let y = hi + lo;
+    let rest = lo - (y - hi);
+    let moved = y + rest * L::splat(margin);
+    (y, (moved - y).abs_within(0.0))
+}
+
+/// Strict bound on the relative error of [`ln_dd`].
+///
+/// The terms from `r^3` onward have at most ten rounding errors (`<= 5 * 2^-52 * r^2 / 3 <= 2.3e-20`)
+/// and truncation `< 8e-23` at `|r| <= 2^-7`.
+pub(crate) const LN_ERROR: f64 = 3.0e-20;
+
+/// `ln(x)` for finite `x > 0`, rounded by [`round_checked`].
+#[inline(always)]
+fn ln_checked<L: Lanes>((hi, lo): (L, L)) -> (L, L) {
+    round_checked(hi, lo, const { margin(LN_ERROR) })
+}
+
+/// Body of [`ln_certified`]: two-phase Ziv test with 128-bit integer fallback.
+#[inline(always)]
+pub(crate) fn ln_correct(x: f64) -> f64 {
+    if !(x > 0.0 && x < f64::INFINITY) {
+        return ln_inline(x);
+    }
+    let (y, right) = ln_checked(ln_dd(x));
+    if right.all_negative() {
+        y
+    } else {
+        accurate::ln(x)
+    }
+}
+
+/// `ln(x)` with one rounding of [`ln_dd`], inlined into internal kernels.
 #[inline(always)]
 pub(crate) fn ln_inline(x: f64) -> f64 {
     if x.is_nan() || x < 0.0 {
@@ -428,15 +470,17 @@ pub(crate) fn ln_inline(x: f64) -> f64 {
     hi + lo
 }
 
-/// Natural logarithm over the full binary64 domain, subnormal inputs included.
+/// Natural logarithm over the full binary64 domain, subnormal inputs included,
+/// correctly rounded (`<= 0.5 ULP` round-to-nearest-even).
 ///
 /// `x = 2^k z` with `z` in `[0.6875, 1.375)`. A 128-entry table reduces `z` exactly
-/// to `|r| <= 2^-7`, and the result is summed in double-double and rounded once.
-/// No step needs an FMA. The largest error found is `0.501 ULP`.
+/// to `|r| <= 2^-7`, and the result is summed in double-double and checked against
+/// a sound Ziv rounding margin. The rare arguments near a rounding midpoint fall
+/// back to 128-bit integer arithmetic.
 #[inline]
 #[must_use]
 pub fn ln_certified(x: f64) -> f64 {
-    ln_inline(x)
+    ln_correct(x)
 }
 
 pub(crate) struct Ln;
@@ -448,7 +492,12 @@ impl Kernel<1> for Ln {
     }
     #[inline(always)]
     fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
-        [ln_finite_positive(x)]
+        Self::eval_checked(x).0
+    }
+    #[inline(always)]
+    fn eval_checked<L: Lanes + TableLanes>(x: L) -> ([L; 1], Option<L>) {
+        let (y, right) = ln_checked(ln_dd_lanes(x));
+        ([y], Some(right))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -467,8 +516,9 @@ impl Kernel<1> for Ln {
 /// `out[i] = ln_certified(xs[i])`, with the same bits.
 ///
 /// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A lane that holds a
-/// NaN, a zero, a negative, or an infinity uses `ln_certified`. The other lanes
-/// stay on the vector kernel.
+/// NaN, a zero, a negative, or an infinity uses `ln_certified`, and so does a lane
+/// whose result is too close to a rounding midpoint. The other lanes stay on the
+/// vector kernel.
 ///
 /// # Panics
 /// If the slices differ in length.
@@ -477,7 +527,7 @@ pub fn ln_certified_slice(xs: &[f64], out: &mut [f64]) {
     map_slice::<Ln, 1>(xs, [out]);
 }
 
-/// `ln(x)` for finite `x > 0`, with the reduction of [`ln_finite_positive`] and a
+/// `ln(x)` for finite `x > 0`, with the reduction of [`ln_dd_lanes`] and a
 /// shorter tail.
 ///
 /// [`fast_two_sum`] keeps the cancellation between the table value and `r`.
@@ -585,7 +635,7 @@ pub fn ln_fast_slice(xs: &[f64], out: &mut [f64]) {
 #[inline]
 #[must_use]
 pub fn ln_reduced(m: f64) -> f64 {
-    ln_inline(m)
+    ln_correct(m)
 }
 
 /// `ln(1 + t)` for `t > -1` without cancellation near `t = 0`.
@@ -680,13 +730,33 @@ pub fn ln1p_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
     map_slice_parallel::<Ln1p>(xs, out);
 }
 
-/// The logarithm of `x` to the base `b`, given `1 / ln(b)` and `log_b(2)` as unevaluated sums.
-/// The high part of `log_b(2)` times a binary64 exponent has to be exact.
+/// The logarithm of finite `x > 0` to the base `b`, as an unevaluated sum, given
+/// `1 / ln(b)` and `log_b(2)` as unevaluated sums. The high part of `log_b(2)` times
+/// a binary64 exponent has to be exact.
 ///
-/// The exponent does not pass through the natural logarithm. It dominates the result outside
-/// of `[0.6875, 1.375)`, where it is not 0.
+/// The exponent does not pass through the natural logarithm. It dominates the result
+/// outside `[0.6875, 1.375)`, where it is not 0.
 #[inline(always)]
-fn log_base(x: f64, inv_ln_b: (f64, f64), log_b_2: (f64, f64)) -> f64 {
+fn log_base_dd(x: f64, inv_ln_b: (f64, f64), log_b_2: (f64, f64)) -> (f64, f64) {
+    let (k, l, l_lo, r) = ln_split(x);
+    let (l, l_lo) = ln_tail(l, l_lo, r);
+    let (p, p_lo) = mul_hi_lo(l, l_lo, inv_ln_b.0, inv_ln_b.1);
+    let (s, s_lo) = two_sum(k * log_b_2.0, p);
+    (s, s_lo + (p_lo + k * log_b_2.1))
+}
+
+/// Strict bound on the relative error of [`log_base_dd`]. The product with `1 / ln(b)` adds
+/// three rounding errors and the omitted `l_lo * inv_ln_b.1` term to [`LN_ERROR`].
+const LOG_BASE_ERROR: f64 = 4.5e-20;
+
+/// [`log_base_dd`] rounded correctly (`<= 0.5 ULP`), with IEEE-754 special values.
+#[inline(always)]
+fn log_base(
+    x: f64,
+    inv_ln_b: (f64, f64),
+    log_b_2: (f64, f64),
+    accurate_fn: impl FnOnce(f64) -> f64,
+) -> f64 {
     if x.is_nan() || x < 0.0 {
         return f64::NAN;
     }
@@ -696,22 +766,24 @@ fn log_base(x: f64, inv_ln_b: (f64, f64), log_b_2: (f64, f64)) -> f64 {
     if x.is_infinite() {
         return f64::INFINITY;
     }
-    let (k, l, l_lo, r) = ln_split(x);
-    let (l, l_lo) = ln_tail(l, l_lo, r);
-    let (p, p_lo) = mul_hi_lo(l, l_lo, inv_ln_b.0, inv_ln_b.1);
-    let (s, s_lo) = two_sum(k * log_b_2.0, p);
-    s + (s_lo + (p_lo + k * log_b_2.1))
+    let (hi, lo) = log_base_dd(x, inv_ln_b, log_b_2);
+    let (y, right) = round_checked(hi, lo, const { margin(LOG_BASE_ERROR) });
+    if right.all_negative() {
+        y
+    } else {
+        accurate_fn(x)
+    }
 }
 
 /// Body of [`log2_certified`].
 #[inline(always)]
 fn log2_inline(x: f64) -> f64 {
-    log_base(x, (INV_LN2_HI, INV_LN2_LO), (1.0, 0.0))
+    log_base(x, (INV_LN2_HI, INV_LN2_LO), (1.0, 0.0), accurate::log2)
 }
 
 fma_dispatch! {
-    /// Logarithm to the base 2 over the full binary64 domain, subnormal inputs included. The
-    /// largest error found is `0.501 ULP`. The result for a power of two is its exponent.
+    /// Logarithm to the base 2 over the full binary64 domain, subnormal inputs included,
+    /// correctly rounded (`<= 0.5 ULP`). The result for a power of two is its exact exponent.
     pub fn log2_certified(x: f64) -> f64 => log2_inline;
 }
 
@@ -722,13 +794,14 @@ fn log10_inline(x: f64) -> f64 {
         x,
         (INV_LN10_HI, INV_LN10_LO),
         (LOG10_2_42_HI, LOG10_2_42_LO),
+        accurate::log10,
     )
 }
 
 fma_dispatch! {
-    /// Logarithm to the base 10 over the full binary64 domain, subnormal inputs included. The
-    /// largest error found is `0.501 ULP`. The result for a power of ten that is a binary64
-    /// number, `1` to `1e22`, is its exponent.
+    /// Logarithm to the base 10 over the full binary64 domain, subnormal inputs included,
+    /// correctly rounded (`<= 0.5 ULP`). The result for a power of ten that is a binary64
+    /// number, `1` to `1e22`, is its exact exponent.
     pub fn log10_certified(x: f64) -> f64 => log10_inline;
 }
 
@@ -967,10 +1040,10 @@ fn exp_window<L: Lanes + TableLanes>(x: L, eps: L) -> (L, L, L) {
 }
 
 #[inline(always)]
-fn exp_normal<L: Lanes + TableLanes>(x: L) -> L {
+fn exp_normal_checked<L: Lanes + TableLanes>(x: L) -> (L, Option<L>) {
     let (t, left, right) = exp_window(x, L::splat_bits(EXP_FAST_MARGIN));
     if left.all_equal(right) {
-        return left.scale_by_bits5(t);
+        return (left.scale_by_bits5(t), None);
     }
     // The rounded endpoints differ by at most one ulp. The low bit
     // of their difference selects the lanes that need refinement.
@@ -980,12 +1053,14 @@ fn exp_normal<L: Lanes + TableLanes>(x: L) -> L {
     let (s, e) = exp_refine(r, dr, th, tl);
     let fine = L::splat_bits(EXP_FINE_MARGIN);
     let near = (s + (e + fine)).sub_bits_lanes(s + (e - fine));
-    let value = if near.sub_bits(1).all_negative() {
-        s
+    let y = L::blend(diff, left, s).scale_by_bits5(t);
+    // `near` is 0 or 1; `near.sub_bits(1)` sets the sign bit iff `near == 0`.
+    let ok = near.sub_bits(1);
+    if ok.all_negative() {
+        (y, None)
     } else {
-        L::blend(near, s, exp_close(r, dr, th, tl).0)
-    };
-    L::blend(diff, left, value).scale_by_bits5(t)
+        (y, Some(ok))
+    }
 }
 
 #[cold]
@@ -1034,7 +1109,7 @@ fn exp_boundary_inline(x: f64) -> f64 {
     }
     let (t, r, dr) = exp_reduce_lanes(x);
     let (th, tl) = TableLanes::lookup32(t, &EXP2);
-    let (mut hi, mut lo) = exp_refine(r, dr, th, tl);
+    let (hi, lo) = exp_refine(r, dr, th, tl);
     let eps = f64::from_bits(EXP_FINE_MARGIN);
     // A subnormal midpoint lies on the unscaled binary64 grid.
     // In that case only the sign of the residual decides the last bit.
@@ -1044,7 +1119,7 @@ fn exp_boundary_inline(x: f64) -> f64 {
         hi + (lo - eps) != hi + (lo + eps)
     };
     if close {
-        (hi, lo) = exp_close(r, dr, th, tl);
+        return accurate::exp(x);
     }
     let m = exp_scale_exponent(t);
     if x < EXP_NORMAL_THRESHOLD {
@@ -1066,8 +1141,12 @@ impl Kernel<1> for Exp {
     }
     #[inline(always)]
     fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
-        let y = exp_normal(x.zero_where_below(x, EXP_UDF_THRESHOLD));
-        [y.zero_where_below(x, EXP_UDF_THRESHOLD)]
+        Self::eval_checked(x).0
+    }
+    #[inline(always)]
+    fn eval_checked<L: Lanes + TableLanes>(x: L) -> ([L; 1], Option<L>) {
+        let (y, ok) = exp_normal_checked(x.zero_where_below(x, EXP_UDF_THRESHOLD));
+        ([y.zero_where_below(x, EXP_UDF_THRESHOLD)], ok)
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {

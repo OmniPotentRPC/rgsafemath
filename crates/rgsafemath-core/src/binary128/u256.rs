@@ -4,7 +4,7 @@
 //! Little-endian 256-bit magnitude used while a binary128 result is still exact.
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct U256 {
+pub(crate) struct U256 {
     pub lo: u128,
     pub hi: u128,
 }
@@ -136,7 +136,7 @@ fn low_mask(bits: u32) -> u128 {
 }
 
 #[inline(always)]
-pub(super) fn widening_mul(a: u128, b: u128) -> U256 {
+pub(crate) fn widening_mul(a: u128, b: u128) -> U256 {
     let a0 = a as u64;
     let a1 = (a >> 64) as u64;
     let b0 = b as u64;

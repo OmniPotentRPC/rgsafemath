@@ -21,6 +21,15 @@ pub(super) const CANON_NAN: Binary128 = Binary128 {
 pub(super) enum RoundMode {
     NearestEven,
     TowardZero,
+    TowardPosInf,
+    TowardNegInf,
+}
+
+pub(super) fn min_subnormal(sign: u32) -> Binary128 {
+    Binary128 {
+        lo: 1,
+        hi: (sign as u64) << 63,
+    }
 }
 
 pub(super) fn inf(sign: u32) -> Binary128 {
@@ -100,7 +109,11 @@ pub(super) fn round_mag(
     mode: RoundMode,
 ) -> Binary128 {
     let Some(msb) = mag.msb_index() else {
-        return zero(sign);
+        return if sticky {
+            underflow(sign, mode)
+        } else {
+            zero(sign)
+        };
     };
     let (mag, exp0, sticky) = park(mag, msb, exp0, sticky);
     let msb: u32 = 250;
@@ -110,7 +123,7 @@ pub(super) fn round_mag(
         return overflow(sign, mode);
     }
     if msb_exp < i64::from(SUB_LSB) - 1 {
-        return zero(sign);
+        return underflow(sign, mode);
     }
     // The leading-bit exponent is at least `SUB_LSB - 1`.
     // `exp0` is 250 below that exponent, so both fit in `i32`.
@@ -125,7 +138,7 @@ pub(super) fn round_mag(
     let ridx = round_exp - exp0;
     if ridx > msb as i32 {
         // The whole magnitude sits below half an ulp of the destination.
-        return zero(sign);
+        return underflow(sign, mode);
     }
     debug_assert!(ridx >= 0, "round bit fell out of the parked window");
     let ridx = ridx as u32;
@@ -167,6 +180,8 @@ fn finish(
     let round_up = match mode {
         RoundMode::TowardZero => false,
         RoundMode::NearestEven => round_bit && (sticky || (sig & 1) == 1),
+        RoundMode::TowardPosInf => sign == 0 && (round_bit || sticky),
+        RoundMode::TowardNegInf => sign == 1 && (round_bit || sticky),
     };
     if round_up {
         sig += 1;
@@ -191,10 +206,44 @@ fn finish(
     }
 }
 
-fn overflow(sign: u32, mode: RoundMode) -> Binary128 {
+pub(super) fn overflow(sign: u32, mode: RoundMode) -> Binary128 {
     match mode {
         RoundMode::NearestEven => inf(sign),
         RoundMode::TowardZero => max_finite(sign),
+        RoundMode::TowardPosInf => {
+            if sign == 0 {
+                inf(0)
+            } else {
+                max_finite(1)
+            }
+        }
+        RoundMode::TowardNegInf => {
+            if sign == 1 {
+                inf(1)
+            } else {
+                max_finite(0)
+            }
+        }
+    }
+}
+
+fn underflow(sign: u32, mode: RoundMode) -> Binary128 {
+    match mode {
+        RoundMode::NearestEven | RoundMode::TowardZero => zero(sign),
+        RoundMode::TowardPosInf => {
+            if sign == 0 {
+                min_subnormal(0)
+            } else {
+                zero(1)
+            }
+        }
+        RoundMode::TowardNegInf => {
+            if sign == 1 {
+                min_subnormal(1)
+            } else {
+                zero(0)
+            }
+        }
     }
 }
 

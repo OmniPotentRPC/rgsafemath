@@ -408,7 +408,14 @@ if get_option('build_tests')
     endforeach
   endif
 
-  ucx_dep = dependency('ucx', version: '>=1.10', required: get_option('with_ucx'))
+  # UCX public headers expand signed/unsigned ternary macros.
+  # Keep -Werror on our code when the dependency lives in a prefix.
+  ucx_dep = dependency(
+    'ucx',
+    version: '>=1.10',
+    required: get_option('with_ucx'),
+    include_type: 'system',
+  )
   if ucx_dep.found()
     ucx_test = executable(
       'ucx_collectives_test',

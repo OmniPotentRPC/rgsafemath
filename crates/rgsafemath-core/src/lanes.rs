@@ -2186,6 +2186,7 @@ pub(crate) mod neon {
         lanes
     }
 
+    #[target_feature(enable = "neon")]
     #[inline(never)]
     fn separate_neon<V: Vector, F: Kernel<OUT>, const OUT: usize>(x: V) -> [V; OUT] {
         F::eval(x)

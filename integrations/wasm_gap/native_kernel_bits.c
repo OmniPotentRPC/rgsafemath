@@ -40,6 +40,35 @@ static double lse_row(const double *data, size_t n) {
     return rgsafemath_log_sum_exp_certified(data, n);
 }
 
+/* The reductions of a 2 by 3 input along its first axis. */
+static int print_cols(void) {
+    double turned[6];
+    double sums[3];
+    double means[3];
+    double turned_out[6];
+    double out[6];
+    for (size_t i = 0; i < 6; ++i) {
+        turned[i % 3 * 2 + i / 3] = k_row[i];
+    }
+    if (rgsafemath_sum2_rows(turned, 3, 2, sums) != RGSAFEMATH_OK ||
+        rgsafemath_mean2_rows(turned, 3, 2, means) != RGSAFEMATH_OK) {
+        return 1;
+    }
+    print_hex("sum2_cols", sums, 3);
+    print_hex("mean2_cols", means, 3);
+    for (size_t i = 0; i < 6; ++i) {
+        turned[i % 3 * 2 + i / 3] = k_lse_rows[i];
+    }
+    if (rgsafemath_log_softmax_rows(turned, 3, 2, turned_out) != RGSAFEMATH_OK) {
+        return 1;
+    }
+    for (size_t i = 0; i < 6; ++i) {
+        out[i] = turned_out[i % 3 * 2 + i / 3];
+    }
+    print_hex("log_softmax_cols", out, 6);
+    return 0;
+}
+
 int main(void) {
     double erfcx[3];
     double deriv[3];
@@ -49,6 +78,8 @@ int main(void) {
     double residual[4];
     double dot_row[2];
     double repro_dot_row[2];
+    const double zeros[6] = {0.0};
+    double widened[3];
 
     print_one("sum2", rgsafemath_sum2(k_cancel, 3));
     print_one("sum2_overflow", rgsafemath_sum2(k_overflow, 2));
@@ -89,6 +120,17 @@ int main(void) {
     }
     print_hex("gemm_residual", residual, 4);
     print_one("sum2_bf16", rgsafemath_sum_bf16(k_bf16_one_one, 2));
+    if (print_cols() != 0) {
+        fprintf(stderr, "column reductions failed\n");
+        return 1;
+    }
+    print_one("mean2_by", rgsafemath_mean2_by(k_row, 6, 4.0));
+    for (size_t i = 0; i < 3; ++i) {
+        widened[i] = k_f32[i];
+    }
+    print_hex("as_float64", widened, 3);
+    rows_of("sum2_zero_rows", zeros, 2, 3, sum2_row);
+    print_hex("as_float64_zero", zeros, 6);
     print_one("dot2", rgsafemath_dot2(k_row, k_row_b, 6));
     print_one("repro_dot", rgsafemath_repro_dot(k_row, k_row_b, 6));
     return 0;

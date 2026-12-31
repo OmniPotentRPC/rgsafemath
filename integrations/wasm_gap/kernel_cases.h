@@ -13,6 +13,7 @@ static const double k_erfcx[] = {0.0, 1.0, 30.0};
 static const double k_lambert[] = {0.0, 0.5};
 static const double k_lse[] = {1.0, 2.0, 3.0};
 static const double k_lse_rows[] = {1.0, 2.0, 3.0, 0.0, -1.0, 4.0};
+static const float k_f32[] = {0.1f, -2.5f, 3.0e38f};
 static const double k_A[] = {1.0e16, 1.0, 2.0, 3.0};
 static const double k_B[] = {1.0, 0.0, -1.0e16, 1.0};
 static const double k_C[] = {0.0, 0.0, 0.0, 0.0};

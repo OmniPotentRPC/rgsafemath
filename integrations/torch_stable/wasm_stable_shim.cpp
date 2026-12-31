@@ -20,6 +20,8 @@
 
 namespace {
 
+// Every tensor here is dense and row major, and its data starts at its storage.
+// A ZeroTensor has no storage, as in PyTorch.
 struct Tensor {
     int refcount;
     int32_t dtype;
@@ -27,6 +29,7 @@ struct Tensor {
     int32_t device_index;
     bool conj;
     bool neg;
+    bool zero;
     std::vector<int64_t> sizes;
     std::vector<int64_t> strides;
     void *storage;
@@ -106,6 +109,7 @@ Tensor *make_tensor(const int64_t *sizes, int64_t rank, int32_t dtype, int32_t d
     tensor->device_index = 0;
     tensor->conj = false;
     tensor->neg = false;
+    tensor->zero = false;
     tensor->sizes.assign(sizes, sizes + rank);
     fill_strides(tensor);
     const int64_t count = numel_of(tensor);
@@ -133,6 +137,144 @@ Tensor *clone_tensor(const Tensor *src) {
         copy->device_index = src->device_index;
     }
     return copy;
+}
+
+Tensor *zero_tensor(const std::vector<int64_t> &sizes, int32_t dtype, int32_t device_type) {
+    auto *tensor = new Tensor();
+    tensor->refcount = 1;
+    tensor->dtype = dtype;
+    tensor->device_type = device_type;
+    tensor->zero = true;
+    tensor->sizes = sizes;
+    fill_strides(tensor);
+    tensor->nbytes = static_cast<size_t>(numel_of(tensor)) * element_bytes(dtype);
+    return tensor;
+}
+
+// A SymInt word at or above this bound is the integer itself. The shim has no
+// symbolic integers, so it reports an error for any word below.
+constexpr int64_t k_inline_symint_min = -(INT64_C(1) << 62);
+
+int symint_status(int64_t word) { return word >= k_inline_symint_min ? 0 : 1; }
+
+using List = std::vector<StableIValue>;
+
+List *as_list(StableListHandle handle) { return reinterpret_cast<List *>(handle); }
+
+template <typename T>
+T unpack(StableIValue value) {
+    T out{};
+    std::memcpy(&out, &value, sizeof(out));
+    return out;
+}
+
+std::vector<int64_t> take_ints(StableIValue value) {
+    List *list = as_list(unpack<StableListHandle>(value));
+    std::vector<int64_t> ints;
+    ints.reserve(list->size());
+    for (StableIValue item : *list) {
+        ints.push_back(unpack<int64_t>(item));
+    }
+    delete list;
+    return ints;
+}
+
+// Reads an optional argument and frees its box. Returns false for ``None``.
+bool take_optional(StableIValue value, StableIValue *out) {
+    auto *box = unpack<StableIValue *>(value);
+    if (box == nullptr) {
+        return false;
+    }
+    *out = *box;
+    delete box;
+    return true;
+}
+
+// ``aten::permute``. libtorch returns a view with new strides. This copies the
+// elements into the new order, and the kernels only read the result.
+Tensor *permuted(const Tensor *src, const std::vector<int64_t> &dims) {
+    const size_t rank = src->sizes.size();
+    if (dims.size() != rank) {
+        return nullptr;
+    }
+    std::vector<bool> seen(rank, false);
+    std::vector<int64_t> sizes(rank);
+    std::vector<int64_t> steps(rank);
+    for (size_t i = 0; i < rank; ++i) {
+        const auto dim = static_cast<size_t>(dims[i]);
+        if (dims[i] < 0 || dim >= rank || seen[dim]) {
+            return nullptr;
+        }
+        seen[dim] = true;
+        sizes[i] = src->sizes[dim];
+        steps[i] = src->strides[dim];
+    }
+    if (src->zero) {
+        return zero_tensor(sizes, src->dtype, src->device_type);
+    }
+    Tensor *out = make_tensor(sizes.data(), static_cast<int64_t>(rank), src->dtype,
+                              src->device_type, nullptr);
+    if (out == nullptr) {
+        return nullptr;
+    }
+    out->conj = src->conj;
+    out->neg = src->neg;
+    const size_t width = element_bytes(src->dtype);
+    const int64_t count = numel_of(out);
+    for (int64_t flat = 0; flat < count; ++flat) {
+        int64_t rest = flat;
+        int64_t from = 0;
+        for (size_t i = rank; i-- > 0;) {
+            from += rest % sizes[i] * steps[i];
+            rest /= sizes[i];
+        }
+        std::memcpy(static_cast<char *>(out->storage) + static_cast<size_t>(flat) * width,
+                    static_cast<const char *>(src->storage) + static_cast<size_t>(from) * width,
+                    width);
+    }
+    return out;
+}
+
+Tensor *reshaped(const Tensor *src, const std::vector<int64_t> &sizes) {
+    int64_t count = 1;
+    for (int64_t size : sizes) {
+        if (size < 0) {
+            return nullptr;
+        }
+        count *= size;
+    }
+    if (src->zero || count != numel_of(src)) {
+        return nullptr;
+    }
+    Tensor *out = clone_tensor(src);
+    if (out != nullptr) {
+        out->sizes = sizes;
+        fill_strides(out);
+    }
+    return out;
+}
+
+// A float64 copy of a float32 or float64 tensor.
+Tensor *as_double(const Tensor *src) {
+    if (src->zero || src->conj || src->neg) {
+        return nullptr;
+    }
+    if (src->dtype == aoti_torch_dtype_float64()) {
+        return clone_tensor(src);
+    }
+    if (src->dtype != aoti_torch_dtype_float32()) {
+        return nullptr;
+    }
+    Tensor *out = make_tensor(src->sizes.data(), static_cast<int64_t>(src->sizes.size()),
+                              aoti_torch_dtype_float64(), src->device_type, nullptr);
+    if (out != nullptr) {
+        const auto *from = static_cast<const float *>(src->storage);
+        auto *to = static_cast<double *>(out->storage);
+        for (int64_t i = 0; i < numel_of(src); ++i) {
+            to[i] = from[i];
+        }
+    }
+    return out;
 }
 
 StableIValue pack_handle(AtenTensorHandle handle) {
@@ -306,6 +448,14 @@ AOTITorchError aoti_torch_get_device_index(AtenTensorHandle tensor, int32_t *ret
     return 0;
 }
 
+AOTITorchError aoti_torch_get_storage_offset(AtenTensorHandle tensor, int64_t *ret_storage_offset) {
+    (void)tensor;
+    *ret_storage_offset = 0;
+    return 0;
+}
+
+size_t aoti_torch_dtype_element_size(int32_t dtype) { return element_bytes(dtype); }
+
 AOTITorchError aoti_torch_is_contiguous(AtenTensorHandle tensor, bool *ret_is_contiguous) {
     (void)tensor;
     *ret_is_contiguous = true;
@@ -319,6 +469,37 @@ AOTITorchError torch_is_conj(AtenTensorHandle tensor, bool *ret_is_conj) {
 
 AOTITorchError torch_is_neg(AtenTensorHandle tensor, bool *ret_is_neg) {
     *ret_is_neg = as_tensor(tensor)->neg;
+    return 0;
+}
+
+AOTITorchError torch_symint_from_int(int64_t value, int64_t *ret_word) {
+    *ret_word = value;
+    return symint_status(value);
+}
+
+AOTITorchError torch_incref_symint(int64_t word) { return symint_status(word); }
+
+AOTITorchError torch_decref_symint(int64_t word) { return symint_status(word); }
+
+AOTITorchError torch_new_stable_ivalue(StableIValue **ret_value) {
+    *ret_value = new StableIValue(0);
+    return 0;
+}
+
+AOTITorchError torch_new_list_reserve_size(size_t size, StableListHandle *ret) {
+    auto *list = new List();
+    list->reserve(size);
+    *ret = reinterpret_cast<StableListHandle>(list);
+    return 0;
+}
+
+AOTITorchError torch_list_push_back(StableListHandle list_handle, StableIValue element) {
+    as_list(list_handle)->push_back(element);
+    return 0;
+}
+
+AOTITorchError torch_delete_list(StableListHandle list_handle) {
+    delete as_list(list_handle);
     return 0;
 }
 
@@ -395,7 +576,7 @@ AOTITorchError torch_call_dispatcher_v2(const char *opName, const char *overload
     const std::string overload = overloadName ? overloadName : "";
     if (op == "aten::contiguous" && overload.empty()) {
         Tensor *input = as_tensor(unpack_handle(stack[0]));
-        Tensor *copy = clone_tensor(input);
+        Tensor *copy = input->zero ? nullptr : clone_tensor(input);
         decref(input);
         if (copy == nullptr) {
             return 1;
@@ -412,6 +593,46 @@ AOTITorchError torch_call_dispatcher_v2(const char *opName, const char *overload
             return 1;
         }
         stack[0] = pack_handle(reinterpret_cast<AtenTensorHandle>(fresh));
+        return 0;
+    }
+    if (op == "aten::_is_zerotensor" && overload.empty()) {
+        Tensor *input = as_tensor(unpack_handle(stack[0]));
+        stack[0] = input->zero ? 1 : 0;
+        decref(input);
+        return 0;
+    }
+    if ((op == "aten::permute" || op == "aten::reshape") && overload.empty()) {
+        Tensor *input = as_tensor(unpack_handle(stack[0]));
+        const std::vector<int64_t> ints = take_ints(stack[1]);
+        Tensor *out = op == "aten::permute" ? permuted(input, ints) : reshaped(input, ints);
+        decref(input);
+        if (out == nullptr) {
+            return 1;
+        }
+        stack[0] = pack_handle(reinterpret_cast<AtenTensorHandle>(out));
+        return 0;
+    }
+    if (op == "aten::to" && overload == "dtype_layout") {
+        // Only a contiguous float64 copy on the same device.
+        Tensor *input = as_tensor(unpack_handle(stack[0]));
+        StableIValue dtype = 0;
+        StableIValue format = 0;
+        StableIValue other = 0;
+        const bool has_dtype = take_optional(stack[1], &dtype);
+        const bool has_layout = take_optional(stack[2], &other);
+        const bool has_device = take_optional(stack[3], &other);
+        const bool has_pin_memory = take_optional(stack[4], &other);
+        const bool copies = unpack<bool>(stack[6]);
+        const bool has_format = take_optional(stack[7], &format);
+        const bool known = has_dtype && unpack<int32_t>(dtype) == aoti_torch_dtype_float64() &&
+                           !has_layout && !has_device && !has_pin_memory && copies && has_format &&
+                           unpack<int32_t>(format) == aoti_torch_memory_format_contiguous_format();
+        Tensor *out = known ? as_double(input) : nullptr;
+        decref(input);
+        if (out == nullptr) {
+            return 1;
+        }
+        stack[0] = pack_handle(reinterpret_cast<AtenTensorHandle>(out));
         return 0;
     }
     return 1;
@@ -435,18 +656,37 @@ AOTITorchError aoti_torch_aten_new_empty(AtenTensorHandle self, const int64_t *s
     return 0;
 }
 
+AOTITorchError aoti_torch_aten_new_zeros(AtenTensorHandle self, const int64_t *size,
+                                         int64_t size_len_, int32_t *dtype, int32_t *layout,
+                                         int32_t *device, int32_t device_index_,
+                                         int32_t *pin_memory, AtenTensorHandle *ret0) {
+    // make_tensor clears the storage when it has no source.
+    return aoti_torch_aten_new_empty(self, size, size_len_, dtype, layout, device, device_index_,
+                                     pin_memory, ret0);
+}
+
 AtenTensorHandle rgs_shim_tensor(const void *data, const int64_t *sizes, int64_t rank, int32_t dtype) {
     return reinterpret_cast<AtenTensorHandle>(
         make_tensor(sizes, rank, dtype, aoti_torch_device_type_cpu(), data));
 }
 
-int rgs_shim_call(const char *name, AtenTensorHandle *args, int nargs, void *out, size_t out_cap,
-                  size_t *out_bytes, int32_t *out_dtype, int64_t *out_numel) {
+AtenTensorHandle rgs_shim_zero_tensor(const int64_t *sizes, int64_t rank, int32_t dtype) {
+    return reinterpret_cast<AtenTensorHandle>(zero_tensor(
+        std::vector<int64_t>(sizes, sizes + rank), dtype, aoti_torch_device_type_cpu()));
+}
+
+// The tensors come first on the stack, then the ``int`` and ``bool`` arguments.
+int rgs_shim_call(const char *name, AtenTensorHandle *args, int nargs, const int64_t *ints,
+                  int nints, void *out, size_t out_cap, size_t *out_bytes, int32_t *out_dtype,
+                  int64_t *out_numel) {
     auto found = impls().find(name);
     if (found == impls().end()) {
         return 2;
     }
     StableIValue stack[8] = {};
+    if (nargs + nints > 8) {
+        return 1;
+    }
     for (int i = 0; i < nargs; ++i) {
         AtenTensorHandle owned = nullptr;
         if (aoti_torch_new_tensor_handle(args[i], &owned) != 0) {
@@ -454,8 +694,11 @@ int rgs_shim_call(const char *name, AtenTensorHandle *args, int nargs, void *out
         }
         stack[i] = pack_handle(owned);
     }
+    for (int i = 0; i < nints; ++i) {
+        std::memcpy(&stack[nargs + i], &ints[i], sizeof(ints[i]));
+    }
     try {
-        found->second(stack, static_cast<uint64_t>(nargs), 1);
+        found->second(stack, static_cast<uint64_t>(nargs + nints), 1);
     } catch (const std::exception &ex) {
         std::fprintf(stderr, "%s threw %s\n", name, ex.what());
         return 1;

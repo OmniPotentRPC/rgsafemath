@@ -14,7 +14,7 @@
        and gives the same bits on x86-64 and on 64-bit Arm.
      </p>
      <div class="rgsm-hero-pills">
-       <span>v0.23.0</span>
+       <span>v0.24.0</span>
        <span>Same Bits on Every CPU</span>
        <span>Exact Sums and Products</span>
        <span>Integer CRT Recovery</span>

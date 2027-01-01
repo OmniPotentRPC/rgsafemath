@@ -67,6 +67,12 @@ jobs:
             -fsanitize=undefined -fno-sanitize-recover=all \
             tests/deferred_dot.cpp -o "$RUNNER_TEMP/deferred"
           "$RUNNER_TEMP/deferred"
+      - name: Check both finite neighbors against new exact sums at every exponent
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -ffp-contract=off -Iinclude \
+            -fsanitize=undefined -fno-sanitize-recover=all \
+            tests/adjacent_exact.cpp -o "$RUNNER_TEMP/adjacent"
+          "$RUNNER_TEMP/adjacent"
       - name: Certify a saved dot from signed channel sums
         run: |
           c++ -std=c++17 -O2 -Wall -Wextra -Werror -ffp-contract=off -Iinclude \

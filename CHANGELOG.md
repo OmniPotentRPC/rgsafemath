@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.28.0] - 2027-01-01
+
 ### Added
 - `SpdFactor::from_lower` and `from_lower_packed` import a Cholesky
   factor from LAPACK or a GPU. They check for finite entries and positive

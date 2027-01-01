@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(rgsafemath VERSION 0.27.1 LANGUAGES C CXX)
+project(rgsafemath VERSION 0.28.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)

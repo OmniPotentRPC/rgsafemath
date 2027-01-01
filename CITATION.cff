@@ -10,8 +10,8 @@ authors:
 repository-code: "https://github.com/OmniPotentRPC/rgsafemath"
 url: "https://rgsafemath.rgoswami.me"
 license: MIT
-version: "0.27.1"
-date-released: "2026-12-31"
+version: "0.28.0"
+date-released: "2027-01-01"
 keywords:
   - floating-point
   - error-free-transformations

@@ -4,6 +4,13 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- `asin_certified` and `acos_certified` (scalar and slice kernels) now retain
+  double-double reduction residuals through the arctangent table and round
+  once (`<= 0.501 ULP` across `[-1, 1]`).
+  The output bits of `asin_certified`, `acos_certified`, `asinc_certified`,
+  `asinc_deriv_certified`, and `subspace_angles_rad` change.
+
 ## [0.28.0] - 2027-01-01
 
 ### Added

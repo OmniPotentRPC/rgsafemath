@@ -1472,8 +1472,7 @@ It is not a general symmetric eigensolver.
 Values past that block are zero, and the matching vectors are unit vectors.
 =n= above 4, or an entry that is not finite, gives NaN in every value and every
 vector.
-There is no C entry and no Python entry.
-@@rst::cite:`hornClosedFormAbsoluteOrientation1987`@@, @@rst::cite:`kabschSolutionBestRotation1976`@@,
+There is no C entry and no Python entry. @@rst::cite:`hornClosedFormAbsoluteOrientation1987`@@, @@rst::cite:`kabschSolutionBestRotation1976`@@,
 and @@rst::cite:`theobaldQuaternionCharacteristicPolynomial2005`@@ are the
 sources.
 =frame_symmetric_eigen= uses cyclic Jacobi and the relative rule of @@rst::cite:`demmelJacobiMethodMoreAccurate1992`@@.

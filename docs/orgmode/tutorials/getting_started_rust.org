@@ -134,7 +134,7 @@ and =square= round endpoints outward by at most one ULP.
 Use =ln= to add positive factors in log space.
 Call =exp= on the sum to recover bounds on the product.
 Both maps enclose the real result.
-Their series can span several binary64 steps.
+Their series can span multiple binary64 steps.
 For example, the square root of a measured ratio between 4 and 9 lies between 2
 and 3.
 =OrderedF64= is opt-in and indexes operands by logical position.

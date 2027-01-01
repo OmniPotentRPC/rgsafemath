@@ -1,7 +1,7 @@
 #+TITLE: HPC clusters with EESSI 2026.06 and stackhands
 #+OPTIONS: toc:2 num:t
 
-On HPC clusters that mount CernVM-FS EESSI 2026.06, =rgsafemath= ships a
+On HPC clusters that mount CernVM-FS EESSI 2026.06, =rgsafemath= provides a
 self-contained [[https://supersurf.rgoswami.me/stackhands/][stackhands]]
 Snakemake workflow (=workflow/Snakefile=) that builds and verifies every
 artifact without conda-forge toolchains on compute nodes.

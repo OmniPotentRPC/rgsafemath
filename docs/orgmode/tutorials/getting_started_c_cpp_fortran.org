@@ -1,6 +1,6 @@
 #+TITLE: Getting started with C11, C++20, and Fortran 2008
 
-=rgsafemath= ships a stable C11 ABI in =include/rgsafemath.h=.
+=rgsafemath= provides a stable C11 ABI in =include/rgsafemath.h=.
 The C++20 header =include/rgsafemath.hpp= adds guarded inline accumulators.
 Fortran 2008 bindings live in =fortran/src/rgsafemath.f90= via =iso_c_binding=.
 
@@ -19,7 +19,7 @@ meson test -C build --print-errorlogs
 #+END_SRC
 
 On Linux, take =librgsafemath.a= from CMake or Meson when you also link a static
-library that another Rust version built, because with the archive from a plain
+library that another Rust version built; with the archive from a plain
 =cargo build= the linker stops at =rust_eh_personality=.
 
 * C11 example
@@ -184,7 +184,7 @@ Cap'n Proto 1.1.0 is built with em++ for wasm32-unknown-emscripten.
 Node runs the existing Cap'n Proto test against that library.
 The forward and reverse ReproAcc merges match the native bits.
 The JAX driver builds an XLA FFI call frame and calls each CPU handler.
-That run is the handler ABI, not a JAX runtime.
+That run exercises the handler ABI directly without a JAX runtime.
 The handler results match native rgsafemath.
 The CUDA FFI sources stay refused.
 The Torch CPU kernels run through a shim of the PyTorch 2.16 stable ABI.

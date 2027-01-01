@@ -52,7 +52,7 @@ exponential.
 =ln_certified= splits off the exponent and looks up a reciprocal in 128 entries.
 The product with that reciprocal, less 1, is exact and at most \(2^{-7}\).
 A short series of it is added to the logarithm of the table entry.
-=ln1p_certified= holds \(1 + t\) as an exact sum, so nothing cancels near 0.
+=ln1p_certified= represents \(1 + t\) as an exact sum, so nothing cancels near 0.
 =log1mexp=, =log_sinh_positive=, =log_add_exp= and Lambert W use the same core.
 The domain is every positive binary64 number, subnormal ones included.
 =log2_certified= and =log10_certified= read the same table.
@@ -112,7 +112,7 @@ like Algorithm 708 @@rst::cite:`didonatoAlgorithm708Significant1992`@@.
 It computes the tail away from the mean, so a small tail keeps its digits.
 For small parameters that is a power series.
 For the others it is an integral over the logarithm of the odds.
-A Gauss-Legendre rule with 36 nodes serves every pair of parameters, because the
+A Gauss-Legendre rule with 36 nodes serves every pair of parameters; the
 integrand is analytic @@rst::cite:`trefethenGaussQuadratureBetter2008`@@.
 The Student t distribution runs the same code.
 Its quantile starts from Algorithm 396 @@rst::cite:`hillAlgorithm396Students1970`@@.
@@ -154,14 +154,14 @@ This includes zero-code-change =LD_PRELOAD= PMPI interposition.
 It also covers direct UCX UCP tag and Active-Message collectives.
 RPC and ML bindings span Cap'n Proto =ReproAccFrame=, PyTorch, and JAX.
 PyTorch uses =torch.compile= and JAX uses native XLA FFI.
-The layer also ships exhaustively verified =f16= and =bf16= reductions.
+The layer also includes exhaustively verified =f16= and =bf16= reductions.
 Zero-heap =Eigen<dd64>= and =Eigen<Interval>= provide custom C++ scalars.
 
 =repro_sum= performs reproducible finite summation with one rounding.
 It rounds the exact sum once to nearest-even.
 Canonical quiet NaN is =0x7ff8_0000_0000_0000=.
-=repro_dot= rounds the exact dot once, to nearest even.
-It is not the 552-byte =repro_sum= partition.
+=repro_dot= rounds the exact dot once, to nearest even, using a dedicated product accumulator instead of the 552-byte =repro_sum=
+partition.
 A certificate decides most sums and dot products before any accumulator, see
 below.
 Where it does not, ordinary products use one =two_prod_fma= and then =ReproAcc=
@@ -179,15 +179,15 @@ Receipt =benchmarks/results/xsum_parity_9950x.json= records the 2026-12-18 run.
 Host: Ryzen 9 9950X, =N = 1000000=, one thread, best of 15, Slurm job 49952.
 All five distributions report =bit_exact= true.
 The fast path beats both =xsum_large= and =xsum_small= on every distribution.
-Versus =xsum_large=: =uniform_0_1= 0.1123 ms vs 0.9064 ms (8.07x).
-=narrow_signed= is 0.1137 ms vs 0.6091 ms (5.36x).
+Versus =xsum_large=: =uniform_0_1= 0.1123 ms vs 0.9064 ms (factor 8.07).
+=narrow_signed= is 0.1137 ms vs 0.6091 ms (factor 5.36).
 =wide_mixed_exp_500= is 0.4333 ms vs 0.4357 ms.
 =wide_mixed_exp_1000= is 0.4496 ms vs 0.4550 ms.
 =adversarial_cancel= is 0.4921 ms vs 0.4983 ms.
 Matching =xsum_small= times are 1.2144, 1.1987, 1.3922, 1.3721, and 1.5239 ms.
 That yields a 3.05x-10.81x speedup over =xsum_small=.
-Opt-in =OrderedF64= keeps logical-order tree state in the RGO1 wire.
-It is not the default reduction, and it is not =repro_sum=.
+Opt-in =OrderedF64= keeps logical-order tree state in the RGO1 wire as a
+separate opt-in reduction from =repro_sum=.
 
 * Layer 6: Kahan and SIAM scalar numerical safety (=siam.rs=)
 
@@ -208,7 +208,7 @@ A single fixed-point fraction can lose a small integer when large products
 cancel.
 The standalone matrix drivers reuse a prefix of the residues to recover the
 integer before applying the scale.
-Their proof assumes that the required integer is in the signed range.
+Their derivation requires the target integer to lie in the signed range.
 Input rounding and the choice of scale are separate questions.
 
 The Gaussian-process Cholesky examples and the runtime-compiled kernels have
@@ -224,7 +224,8 @@ the release-specific measurements.
 =bounded_limbs=, =sparse_panel=, =output_lattice_crt=, and
 =output_lattice_sparse_low_byte= agree on those bits, as does =auto=.
 =centered_crt_gemm_i64= returns the exact integer instead.
-Its six center modes change the proved radius, not the integer.
+Its six center modes change the certified radius while leaving the integer
+unchanged.
 MPI reduces packed output-lattice residues with a commutative =MPI_Op=.
 The root rounds only after that reduction.
 =goal_cert_gp_posterior= turns a coarse SPD preconditioner into intervals.
@@ -259,9 +260,11 @@ comes from.
 =abs_product_bound= bounds the 2-norm of the product of the absolute values of
 the factor and its transpose, which scales these errors.
 
-A factorization that completes is no proof that every eigenvalue is positive.
-=proves_positive_definite= gives the proof for a scalar shift, and
-=proves_noise_floor= gives the proof for an entrywise diagonal noise floor.
+A factorization that completes gives no certificate that every eigenvalue is
+positive.
+=proves_positive_definite= provides that certificate for a scalar shift, and
+=proves_noise_floor= provides that certificate for an entrywise diagonal noise
+floor.
 It factors the matrix after its diagonal was lowered by a bound for all rounding
 errors.
 See @@rst::cite:`rumpVerificationPositiveDefiniteness2006`@@ for the theorem.
@@ -281,8 +284,8 @@ See @@rst::cite:`zivFastEvaluationElementary1991`@@.
 Two kinds of sums have such a bound.
 
 - A compensated sum also adds up the errors of its operations.
-  A third sum holds the magnitudes of these errors, and the bound is a small
-  multiple of it.
+  A third sum accumulates the magnitudes of these errors, and the bound is a
+  small multiple of it.
 - A raised sum starts at 1.5 times a power of two that is far above the
   magnitudes of all terms together.
   Its values then all have the same spacing.
@@ -308,8 +311,8 @@ Then nothing was rounded, and this decides ties and zeros too.
 The exact engines of the next section compute what is left.
 These are sums almost half way between two numbers, and results next to the
 smallest numbers.
-There are also sums that cancel almost completely, although the sizes of their
-terms are very different.
+Some sums also cancel almost in full even when their terms span wide exponent
+ranges.
 The Cholesky factor in =eig_cert= uses raised sums as well.
 
 On a CPU without a fused multiply-add, products, residuals and that factor use
@@ -339,7 +342,7 @@ They also give the number of bits that the sums need.
   A product is then one integer multiplication.
   The products of an output add up in 128 bits.
 - Wider sums use a fixed grid of 64-bit words.
-  It reaches from \(2^{-2150}\) to \(2^{2138}\) and holds every binary64
+  It reaches from \(2^{-2150}\) to \(2^{2138}\) and covers every binary64
   product.
   An output with many products has one sum for every eighth bit.
   An output with few products has one sum for every word.
@@ -385,9 +388,9 @@ All 43 billion outputs had the right bits.
 * Exact products from residues
 
 An integer matrix product also works modulo small numbers.
-Take several numbers without common factors, whose product is large enough.
+Take pairwise coprime moduli whose product exceeds the output range.
 The residues of an output modulo all of them then determine the output.
-This is the Chinese remainder theorem.
+That reconstruction follows the Chinese remainder theorem.
 The engines =output_lattice_crt= and =output_lattice_sparse_low_byte= use it.
 
 - Every inner index has a unit that makes its entries of both operands integers.
@@ -396,13 +399,13 @@ The engines =output_lattice_crt= and =output_lattice_sparse_low_byte= use it.
   The engine takes the smallest set whose product \(P\) is above \(2 |Z|\), and
   there are up to 46 numbers.
   The second engine also takes 256.
-- One vector holds the residues for sixteen moduli.
+- One vector stores the residues for sixteen moduli.
   With AVX-512 VNNI, one instruction adds up the products of four entries with
   four others, modulo sixteen numbers.
   With AVX2, it is two entries with two others.
 - The sums become residues again after at most \(2^{14}\) inner indices.
 - The residues of an output give \(Z / P\) without its integer part.
-  A fraction of 128 bits holds it, and its error has a bound.
+  A 128-bit fraction stores it, and its error has a bound.
   Vu found signs with such fractions.
   See @@rst::cite:`vuEfficientImplementationsChinese1985`@@.
   Here the fraction decides how almost every output rounds.
@@ -429,7 +432,7 @@ They read the control register first, which takes 1 to 5 nanoseconds.
 With other settings than the default ones, they change it for their own work.
 The thread then gets its settings back, and the exceptions that it has collected
 stay known.
-This holds for these functions:
+That contract applies to these functions:
 
 - The exact products and residuals, their plans, and their residues.
 - =repro_sum=, =repro_dot=, =ReproAcc=, =exact_sum_f64=, =exact_dot_f64=, and
@@ -454,7 +457,7 @@ Cache sizes come from sysfs, avoiding any dependence on =hwloc_obj= layout.
 Without hwloc, the snapshot fills from sysfs and =available_parallelism=.
 If sysfs is unreadable, =compile_time_default= supplies a one-core topology.
 =runtime_cpu_profile= selects Zen 5 AVX-512, AVX2, NEON, or portable tiles.
-Selection uses the detected ISA, not the compiler =-C target-cpu=.
+Selection uses the detected ISA rather than the compiler =-C target-cpu=.
 
 =ExactGemmSelect::Auto= first looks at 64 entries of each operand.
 They tell about how many zeros there are.

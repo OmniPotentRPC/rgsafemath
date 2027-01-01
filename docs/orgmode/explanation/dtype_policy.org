@@ -16,7 +16,7 @@ What comes back depends on the op.
 A float16 or bfloat16 input is not cast back.
 =1000 * float16(65504)= is =65504000= in float64.
 The same value is infinite in float16.
-Casting the sum back would hide the certified total.
+Casting the sum back would discard the certified total.
 
 * Special functions round once
 
@@ -65,7 +65,7 @@ The message says the CUDA kernel requires float64.
 Any CUDA tensor on a CPU-only op raises =DeviceContractError=.
 That error is raised before the dtype check, including for float64.
 =DTYPE_POLICY= records =float64_only= or =cpu_only= for that split.
-There is no host copy on either path.
+Neither path copies tensors to the host.
 The tests check both paths with a fake CUDA tensor.
 On 22 December 2026, the kernels of =erfcx= and =erfcx_deriv= ran on an RTX 5070
 with 6,000,000 random inputs each.
@@ -93,7 +93,7 @@ They do not densify it.
 * Replicated batches and rejected nests
 
 A DTensor reduction, dot, =log_sum_exp=, or GEMM is replicated.
-Every rank holds the full certified value of the gathered input.
+Every rank receives the full certified value of the gathered input.
 A shard is gathered before the kernel runs.
 =Partial= inputs are redistributed with PyTorch's reduce op first.
 That redistribution is not a certified sum.

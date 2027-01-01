@@ -25,7 +25,7 @@ into `crates/rgsafemath-core/src/tuned_profiles.rs`. The numeric tiles in that
 file are the measured winners; regenerate it instead of editing it.
 A sweep whose `kernel_target` starts with `wasm32` is refused, so a Node
 measurement is not written into the native profiles.
-`hardware.model_name` in the JSON is the CPU the process actually ran on.
+`hardware.model_name` in the JSON is the CPU on which the process ran.
 
 ```sh
 uv venv /tmp/rgsm-kt

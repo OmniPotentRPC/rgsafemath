@@ -10,6 +10,12 @@ All notable changes to `rgsafemath` will be documented in this file.
   pivots. The caller can then verify the residual against the input matrix.
   `abs_product_bound` bounds the 2-norm of `|L| |L^T|`. Rust, C and C++
   expose all three operations.
+- `wire24.hpp` combines 24-channel subtotals modulo their product in
+  23-byte messages. Eight messages pack into 183 bytes. The decoder
+  rejects noncanonical fields and rounds once at the shared scale.
+- `panel256::Gram` supports `Reader::compact` for products and both
+  subtraction rules. A compact or linear default allocates no device
+  lookup table until the caller requests a tabulated reader.
 
 ### Changed
 - `gemv_dot2` with AVX-512 prefetches the rows of a large matrix after a failed
@@ -1152,8 +1158,3 @@ The speeds below compare medians of both versions on a Ryzen 9 9950X, a Xeon Gol
   - Directed-rounding `Interval`, `ErrorClass`, and zero-dependency exact dyadic-rational oracle (`exact_sum_f64`, `exact_dot_f64`).
 - `rgsafemath-capi` (`cdylib` + `staticlib`), C11 header (`include/rgsafemath.h`), C++20 wrapper (`include/rgsafemath.hpp` with FP-contraction guards), Fortran 2008 `iso_c_binding` module (`fortran/`), and PyO3 + NumPy Python bindings (`rgsafemath`).
 - CMake, Meson, FPM, and Pixi build definitions plus Org-mode/Sphinx/Shibuya/Doxygen/FORD documentation.
-### Added
-- `wire24.hpp` combines 24-channel subtotals modulo their product in
-  23-byte messages. Eight messages pack into 183 bytes. The decoder
-  rejects noncanonical fields and rounds once at the shared scale.
-

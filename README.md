@@ -153,6 +153,17 @@ interface marks undecided entries. The C++17 `certified_gram` wrapper
 completes them with exact products. Both can use one extra byte matrix
 product to correct the input rounding error before checking the bounds.
 
+For the 24 byte-range moduli, choose the operation before the format.
+
+- [wire24.hpp](integrations/gpu_ozaki/wire24.hpp) combines complete
+  subtotals modulo the product in 23 bytes, or 183 bytes for eight
+  dots. The caller shares scales and checks the final range.
+- [compact24.hpp](integrations/gpu_ozaki/compact24.hpp) generates rounded
+  table entries from short coefficients. Construct a 256-column GPU
+  Gram workspace with `Reader::compact` to avoid the lookup table.
+- [word187.hpp](integrations/gpu_ozaki/word187.hpp) computes only the
+  final binary64 word. Its intermediate integer can differ by one.
+
 These contracts are separate from reproducible finite summation. The **2.00 Gelem/s** figure above is the v0.4.0 AVX-512 `repro_sum` measurement at `N = 65536`. The mixed-exponent comparison is `benchmarks/results/xsum_parity_9950x.json`.
 
 - **`repro_sum` versus `repro_dot`.** `repro_sum` rounds the exact sum of its finite inputs once, to nearest even, and is invariant under permutation and MPI partition. Any NaN becomes the canonical quiet NaN `0x7ff8000000000000`. `repro_dot` is an exact dot, not that sum. For both of them, a compensated sum with a bound for its error decides most cases, and only the others need an accumulator. There, ordinary finite products stay on `two_prod` plus `ReproAcc`. Products that underflow or overflow the binary64 product, including `2^-1022 * 2^-53` and cancelling overflow such as `f64::MAX * 2 - f64::MAX * 2 + f64::MAX`, go to a lazy exact base-`2^-2148` accumulator, then the same single nearest-even rounding and the same canonical NaN. On AVX-512F hosts, `ReproAcc::add_slice` runs an adaptive 2-limb signed-mantissa vector loop for same-limb streams and automatically hands off mixed-exponent streams (`>= 2048` remaining elements) to a 4096-bucket exponent-indexed pass (`std`). On 2026-12-18, `benchmarks/results/xsum_parity_9950x.json` (Ryzen 9 9950X, `N = 1000000`, one thread, best of 15, Snakemake Slurm job 49952) has `bit_exact: true` on all five distributions, and the fast path beats both `xsum_large` and `xsum_small`. Versus `xsum_large`: `uniform_0_1` 0.1123 ms vs 0.9064 ms (8.07x), `narrow_signed` 0.1137 ms vs 0.6091 ms (5.36x), `wide_mixed_exp_500` 0.4333 ms vs 0.4357 ms, `wide_mixed_exp_1000` 0.4496 ms vs 0.4550 ms, and `adversarial_cancel` 0.4921 ms vs 0.4983 ms. The matching `xsum_small` times are 1.2144 ms, 1.1987 ms, 1.3922 ms, 1.3721 ms, and 1.5239 ms (3.05x-10.81x).
@@ -298,6 +309,3 @@ meson setup build --buildtype=release && meson compile -C build && meson test -C
 - [rgmin](https://rgmin.rgoswami.me) -- Local first-order minimization over `eindir` objectives
 - [rgsaddle](https://rgsaddle.rgoswami.me) -- Minimum-mode and nudged-elastic-band saddle searches
 - [rgdesc](https://rgdesc.rgoswami.me) -- Atomistic structural descriptors (SOAP, ACE, pair)
-  [wire24.hpp](integrations/gpu_ozaki/wire24.hpp) combines complete
-  subtotals modulo the 24-channel product in 23 bytes, or 183 bytes
-  for eight dots. The caller shares scales and checks the final range.

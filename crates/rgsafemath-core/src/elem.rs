@@ -2182,18 +2182,134 @@ pub fn atan_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
     map_switch_parallel::<AtanDirect, AtanOuter, AtanGap, Atan>(xs, out);
 }
 
-#[inline(always)]
-fn asin_fast<L: Lanes>(x: L) -> L {
-    x.abs().abs_within(0.5)
-}
-
-/// Largest `|x|` whose `asin` ratio stays inside the 32-entry arctangent table.
+/// Largest `|x|` whose inner `asin`/`acos` ratio stays inside the 32-entry arctangent table.
 ///
 /// The next float produces a ratio of `0.984375`, which the vector table does not hold.
 const ASIN_DIRECT_MAX: f64 = f64::from_bits(0x3fe6_72d4_5595_636f);
 
-/// Smallest `|x|` whose `asin` ratio is at least [`ATAN_INV_MIN`].
+/// Largest `|x|` with `x^2 < 0.5`; its inner ratio `|x| / sqrt(1 - x^2)` stays below 1,
+/// and the next float's outer ratio `sqrt(1 - x^2) / |x|` stays below 1.
+const HALF_SQRT2_LO: f64 = f64::from_bits(0x3fe6_a09e_667f_3bcc);
+
+/// Smallest `|x|` whose outer `asin`/`acos` ratio stays inside the 32-entry arctangent table.
 const ASIN_OUTER_MIN: f64 = f64::from_bits(0x3fe6_ce0c_87b4_3442);
+
+/// Largest `f64` strictly below `1.0` (`1.0 - 2^-53`), excluding `|x| = 1` from SIMD division.
+const ONE_PREV: f64 = f64::from_bits(0x3fef_ffff_ffff_ffff);
+
+#[inline(always)]
+fn dd_sqrt<L: Lanes>(m_hi: L, m_lo: L) -> (L, L) {
+    let r = m_hi.sqrt();
+    let (sq, sq_lo) = r.two_prod(r);
+    let r_lo = ((m_hi - sq) + (m_lo - sq_lo)) / (r + r);
+    fast_two_sum(r, r_lo)
+}
+
+/// Double-double `|x| / sqrt(1 - x^2)` for `0 <= |x| <= HALF_SQRT2_LO`.
+#[inline(always)]
+fn dd_inner_ratio<L: Lanes>(ax: L) -> (L, L) {
+    let (p_hi, p_lo) = ax.two_prod(ax);
+    let (m_hi, m_e) = fast_two_sum(L::splat(1.0), -p_hi);
+    let (r_hi, r_lo) = dd_sqrt(m_hi, m_e - p_lo);
+    let t_hi = ax / r_hi;
+    let t_lo = ((-t_hi).fma(r_hi, ax) - t_hi * r_lo) / r_hi;
+    (t_hi, t_lo)
+}
+
+/// Double-double `sqrt((1 - |x|)(1 + |x|)) / |x|` for `HALF_SQRT2_LO < |x| < 1`.
+#[inline(always)]
+fn dd_outer_ratio<L: Lanes>(ax: L) -> (L, L) {
+    let d = L::splat(1.0) - ax;
+    let (s_hi, s_lo) = fast_two_sum(L::splat(1.0), ax);
+    let (m_hi, m_e) = d.two_prod(s_hi);
+    let (r_hi, r_lo) = dd_sqrt(m_hi, d.fma(s_lo, m_e));
+    let t_hi = r_hi / ax;
+    let t_lo = ((-t_hi).fma(ax, r_hi) + r_lo) / ax;
+    (t_hi, t_lo)
+}
+
+/// Fold first-order tangent residual `t_lo / (1 + t_hi^2)` into `(a_hi, a_lo) = atan(t_hi)`.
+#[inline(always)]
+fn atan_dd_with_residual<L: Lanes>(a_hi: L, a_lo: L, t_hi: L, t_lo: L) -> (L, L) {
+    let corr = t_lo / t_hi.fma(t_hi, L::splat(1.0));
+    fast_two_sum(a_hi, a_lo + corr)
+}
+
+#[inline(always)]
+fn asin_finish_outer<L: Lanes>(x: L, b_hi: L, b_lo: L) -> L {
+    let (s, e) = fast_two_sum(L::splat(PI_2_HI), -b_hi);
+    (s + ((e + L::splat(PI_2_LO)) - b_lo)).negate_by_bit(x, 63)
+}
+
+#[inline(always)]
+fn acos_finish_inner<L: Lanes>(x: L, b_hi: L, b_lo: L) -> L {
+    let signed_hi = (-b_hi).negate_by_bit(x, 63);
+    let signed_lo = (-b_lo).negate_by_bit(x, 63);
+    let (s, e) = fast_two_sum(L::splat(PI_2_HI), signed_hi);
+    s + ((e + L::splat(PI_2_LO)) + signed_lo)
+}
+
+#[inline(always)]
+fn acos_finish_outer<L: Lanes>(x: L, b_hi: L, b_lo: L) -> L {
+    let (s, e) = fast_two_sum(L::splat(2.0 * PI_2_HI), -b_hi);
+    let neg = s + ((e + L::splat(2.0 * PI_2_LO)) - b_lo);
+    L::blend(x.shr_bits::<63>(), b_hi, neg)
+}
+
+/// Body of [`crate::siam::asin_certified`].
+#[inline(always)]
+pub(crate) fn asin_inline(x: f64) -> f64 {
+    if x.is_nan() {
+        return quiet_nan(x);
+    }
+    let ax = abs_f64(x);
+    if ax >= 1.0 {
+        if ax == 1.0 {
+            return copysign_f64(PI_2_HI, x);
+        }
+        return f64::NAN;
+    }
+    if ax <= HALF_SQRT2_LO {
+        let (t_hi, t_lo) = dd_inner_ratio(ax);
+        let (a_hi, a_lo) = atan_unit_hi_lo(t_hi);
+        let (b_hi, _) = atan_dd_with_residual(a_hi, a_lo, t_hi, t_lo);
+        b_hi.negate_by_bit(x, 63)
+    } else {
+        let (t_hi, t_lo) = dd_outer_ratio(ax);
+        let (a_hi, a_lo) = atan_unit_hi_lo(t_hi);
+        let (b_hi, b_lo) = atan_dd_with_residual(a_hi, a_lo, t_hi, t_lo);
+        asin_finish_outer(x, b_hi, b_lo)
+    }
+}
+
+/// Body of [`crate::siam::acos_certified`].
+#[inline(always)]
+pub(crate) fn acos_inline(x: f64) -> f64 {
+    if x.is_nan() {
+        return quiet_nan(x);
+    }
+    let ax = abs_f64(x);
+    if ax >= 1.0 {
+        if x == 1.0 {
+            return 0.0;
+        }
+        if x == -1.0 {
+            return 2.0 * PI_2_HI;
+        }
+        return f64::NAN;
+    }
+    if ax <= HALF_SQRT2_LO {
+        let (t_hi, t_lo) = dd_inner_ratio(ax);
+        let (a_hi, a_lo) = atan_unit_hi_lo(t_hi);
+        let (b_hi, b_lo) = atan_dd_with_residual(a_hi, a_lo, t_hi, t_lo);
+        acos_finish_inner(x, b_hi, b_lo)
+    } else {
+        let (t_hi, t_lo) = dd_outer_ratio(ax);
+        let (a_hi, a_lo) = atan_unit_hi_lo(t_hi);
+        let (b_hi, b_lo) = atan_dd_with_residual(a_hi, a_lo, t_hi, t_lo);
+        acos_finish_outer(x, b_hi, b_lo)
+    }
+}
 
 #[inline(always)]
 fn asin_direct_mask<L: Lanes>(x: L) -> L {
@@ -2204,10 +2320,10 @@ fn asin_direct_mask<L: Lanes>(x: L) -> L {
 fn asin_outer_class<L: Lanes>(x: L) -> L {
     let ax = x.abs();
     let prev = f64::from_bits(ASIN_OUTER_MIN.to_bits() - 1);
-    sign_not(ax.abs_within(prev)).and(ax.abs_within(1.0))
+    sign_not(ax.abs_within(prev)).and(ax.abs_within(ONE_PREV))
 }
 
-/// `|x|` strictly between the 32-entry ratio and the reciprocal ratio.
+/// `|x|` strictly between the 32-entry inner band and the 32-entry outer band.
 #[inline(always)]
 fn asin_gap_mask<L: Lanes>(x: L) -> L {
     let ax = x.abs();
@@ -2216,26 +2332,70 @@ fn asin_gap_mask<L: Lanes>(x: L) -> L {
     above.and(below)
 }
 
-/// [`asin_certified`] on the central interval, where the denominator is positive.
-#[inline(always)]
-fn asin_lanes<L: Lanes + TableLanes>(x: L) -> L {
-    let s = ((L::splat(1.0) - x) * (L::splat(1.0) + x)).sqrt();
-    atan_lanes(x / s)
-}
-
 #[inline(always)]
 fn asin_domain<L: Lanes>(x: L) -> L {
-    let inside = x.abs().abs_within(1.0);
-    let s = ((L::splat(1.0) - x) * (L::splat(1.0) + x)).sqrt();
-    inside.and(atan_domain(x / s))
+    sign_or(asin_direct_mask(x), asin_outer_class(x))
 }
 
-/// [`asin_certified`] on `[-1, 1]`. A ratio that lands in the arctangent gap is
-/// overwritten by the scalar function.
+#[inline(always)]
+fn asin_inner_lanes<L: Lanes + TableLanes>(x: L) -> L {
+    let (t_hi, t_lo) = dd_inner_ratio(x.abs());
+    let (a_hi, a_lo) = atan_unit_dd(t_hi);
+    let (b_hi, _) = atan_dd_with_residual(a_hi, a_lo, t_hi, t_lo);
+    b_hi.negate_by_bit(x, 63)
+}
+
+#[inline(always)]
+fn asin_outer_lanes<L: Lanes + TableLanes>(x: L) -> L {
+    let (t_hi, t_lo) = dd_outer_ratio(x.abs());
+    let (a_hi, a_lo) = atan_unit_dd(t_hi);
+    let (b_hi, b_lo) = atan_dd_with_residual(a_hi, a_lo, t_hi, t_lo);
+    asin_finish_outer(x, b_hi, b_lo)
+}
+
+#[inline(always)]
+fn asin_gap_inner<L: Lanes + TableLanes>(x: L) -> L {
+    let (t_hi, t_lo) = dd_inner_ratio(x.abs());
+    let (a_hi, a_lo) = atan_index32_dd(t_hi);
+    let (b_hi, _) = atan_dd_with_residual(a_hi, a_lo, t_hi, t_lo);
+    b_hi.negate_by_bit(x, 63)
+}
+
+#[inline(always)]
+fn asin_gap_outer<L: Lanes + TableLanes>(x: L) -> L {
+    let (t_hi, t_lo) = dd_outer_ratio(x.abs());
+    let (a_hi, a_lo) = atan_index32_dd(t_hi);
+    let (b_hi, b_lo) = atan_dd_with_residual(a_hi, a_lo, t_hi, t_lo);
+    asin_finish_outer(x, b_hi, b_lo)
+}
+
+#[inline(always)]
+fn asin_gap_lanes<L: Lanes + TableLanes>(x: L) -> L {
+    let is_inner = x.abs().abs_within(HALF_SQRT2_LO);
+    if is_inner.all_negative() {
+        return asin_gap_inner(x);
+    }
+    if sign_not(is_inner).all_negative() {
+        return asin_gap_outer(x);
+    }
+    let inner = asin_gap_inner(x);
+    let outer = asin_gap_outer(x);
+    L::blend(is_inner.shr_bits::<63>(), outer, inner)
+}
+
+/// [`asin_certified`] on every lane covered by [`asin_domain`].
 #[inline(always)]
 fn asin_wide<L: Lanes + TableLanes>(x: L) -> L {
-    let s = ((L::splat(1.0) - x) * (L::splat(1.0) + x)).sqrt();
-    atan_wide(x / s)
+    let is_inner = asin_direct_mask(x);
+    if is_inner.all_negative() {
+        return asin_inner_lanes(x);
+    }
+    if asin_outer_class(x).all_negative() {
+        return asin_outer_lanes(x);
+    }
+    let inner = asin_inner_lanes(x);
+    let outer = asin_outer_lanes(x);
+    L::blend(is_inner.shr_bits::<63>(), outer, inner)
 }
 
 struct AsinSmall;
@@ -2248,7 +2408,7 @@ impl Kernel<1> for AsinSmall {
     }
     #[inline(always)]
     fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
-        [asin_lanes(x)]
+        [asin_inner_lanes(x)]
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -2266,8 +2426,7 @@ impl Kernel<1> for AsinOuter {
     }
     #[inline(always)]
     fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
-        let s = ((L::splat(1.0) - x) * (L::splat(1.0) + x)).sqrt();
-        [atan_outer_lanes(x / s)]
+        [asin_outer_lanes(x)]
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -2285,8 +2444,7 @@ impl Kernel<1> for AsinGap {
     }
     #[inline(always)]
     fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
-        let s = ((L::splat(1.0) - x) * (L::splat(1.0) + x)).sqrt();
-        [atan_gap_lanes(x / s)]
+        [asin_gap_lanes(x)]
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -2304,9 +2462,6 @@ impl Kernel<1> for Asin {
     }
     #[inline(always)]
     fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
-        if asin_fast(x).all_negative() {
-            return [asin_lanes(x)];
-        }
         [asin_wide(x)]
     }
     #[inline(always)]
@@ -2343,73 +2498,65 @@ pub fn asin_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
     map_switch_parallel::<AsinSmall, AsinOuter, AsinGap, Asin>(xs, out);
 }
 
-/// Lowest `x` whose `atan` argument in [`acos_certified`] stays below [`ATAN_FAST_END`].
-const ACOS_FAST_LO: f64 = 0.05;
-
-/// Lowest `x` whose `acos` ratio stays inside the 32-entry arctangent table.
-const ACOS_DIRECT_MIN: f64 = f64::from_bits(0x3f90_1ffe_fbf8_0030);
-
-/// Highest `x` whose `acos` ratio is at least [`ATAN_INV_MIN`].
-const ACOS_OUTER_MAX: f64 = f64::from_bits(0xbf90_1ffe_fbf8_0030);
-
 #[inline(always)]
-fn acos_fast<L: Lanes>(x: L) -> L {
-    let finite = x.abs().abs_within(2.0);
-    let lo = -(x - L::splat(ACOS_FAST_LO));
-    let hi = -(L::splat(1.0) - x);
-    finite.and(lo).and(hi)
+fn acos_inner_lanes<L: Lanes + TableLanes>(x: L) -> L {
+    let (t_hi, t_lo) = dd_inner_ratio(x.abs());
+    let (a_hi, a_lo) = atan_unit_dd(t_hi);
+    let (b_hi, b_lo) = atan_dd_with_residual(a_hi, a_lo, t_hi, t_lo);
+    acos_finish_inner(x, b_hi, b_lo)
 }
 
 #[inline(always)]
-fn acos_direct_mask<L: Lanes>(x: L) -> L {
-    let not_nan = x.abs().sub_bits(0x7ff0_0000_0000_0001);
-    let lo = -(x - L::splat(ACOS_DIRECT_MIN));
-    let hi = -(L::splat(1.0) - x);
-    lo.and(hi).and(not_nan)
+fn acos_outer_lanes<L: Lanes + TableLanes>(x: L) -> L {
+    let (t_hi, t_lo) = dd_outer_ratio(x.abs());
+    let (a_hi, a_lo) = atan_unit_dd(t_hi);
+    let (b_hi, b_lo) = atan_dd_with_residual(a_hi, a_lo, t_hi, t_lo);
+    acos_finish_outer(x, b_hi, b_lo)
 }
 
 #[inline(always)]
-fn acos_outer_class<L: Lanes>(x: L) -> L {
-    let not_nan = x.abs().sub_bits(0x7ff0_0000_0000_0001);
-    let lo = -(x - L::splat(-1.0));
-    let hi = -(L::splat(ACOS_OUTER_MAX) - x);
-    lo.and(hi).and(not_nan)
-}
-
-/// `x` strictly between the reciprocal ratio and the 32-entry ratio.
-#[inline(always)]
-fn acos_gap_mask<L: Lanes>(x: L) -> L {
-    let not_nan = x.abs().sub_bits(0x7ff0_0000_0000_0001);
-    let lo_bound = f64::from_bits(ACOS_OUTER_MAX.to_bits() + 1);
-    let hi_bound = f64::from_bits(ACOS_DIRECT_MIN.to_bits() - 1);
-    let lo = -(x - L::splat(lo_bound));
-    let hi = -(L::splat(hi_bound) - x);
-    lo.and(hi).and(not_nan)
-}
-
-/// [`acos_certified`] on `[0.05, 1]`. Both square roots are non-negative and the
-/// denominator is positive.
-#[inline(always)]
-fn acos_lanes<L: Lanes + TableLanes>(x: L) -> L {
-    let a = (L::splat(1.0) - x).sqrt();
-    let b = (L::splat(1.0) + x).sqrt();
-    L::splat(2.0) * atan_lanes(a / b)
+fn acos_gap_inner<L: Lanes + TableLanes>(x: L) -> L {
+    let (t_hi, t_lo) = dd_inner_ratio(x.abs());
+    let (a_hi, a_lo) = atan_index32_dd(t_hi);
+    let (b_hi, b_lo) = atan_dd_with_residual(a_hi, a_lo, t_hi, t_lo);
+    acos_finish_inner(x, b_hi, b_lo)
 }
 
 #[inline(always)]
-fn acos_domain<L: Lanes>(x: L) -> L {
-    let inside = x.abs().abs_within(1.0);
-    let a = (L::splat(1.0) - x).sqrt();
-    let b = (L::splat(1.0) + x).sqrt();
-    inside.and(atan_domain(a / b))
+fn acos_gap_outer<L: Lanes + TableLanes>(x: L) -> L {
+    let (t_hi, t_lo) = dd_outer_ratio(x.abs());
+    let (a_hi, a_lo) = atan_index32_dd(t_hi);
+    let (b_hi, b_lo) = atan_dd_with_residual(a_hi, a_lo, t_hi, t_lo);
+    acos_finish_outer(x, b_hi, b_lo)
 }
 
-/// [`acos_certified`] on `[-1, 1]`, except ratios in the arctangent gap.
+#[inline(always)]
+fn acos_gap_lanes<L: Lanes + TableLanes>(x: L) -> L {
+    let is_inner = x.abs().abs_within(HALF_SQRT2_LO);
+    if is_inner.all_negative() {
+        return acos_gap_inner(x);
+    }
+    if sign_not(is_inner).all_negative() {
+        return acos_gap_outer(x);
+    }
+    let inner = acos_gap_inner(x);
+    let outer = acos_gap_outer(x);
+    L::blend(is_inner.shr_bits::<63>(), outer, inner)
+}
+
+/// [`acos_certified`] on every lane covered by [`asin_domain`].
 #[inline(always)]
 fn acos_wide<L: Lanes + TableLanes>(x: L) -> L {
-    let a = (L::splat(1.0) - x).sqrt();
-    let b = (L::splat(1.0) + x).sqrt();
-    L::splat(2.0) * atan_wide(a / b)
+    let is_inner = asin_direct_mask(x);
+    if is_inner.all_negative() {
+        return acos_inner_lanes(x);
+    }
+    if asin_outer_class(x).all_negative() {
+        return acos_outer_lanes(x);
+    }
+    let inner = acos_inner_lanes(x);
+    let outer = acos_outer_lanes(x);
+    L::blend(is_inner.shr_bits::<63>(), outer, inner)
 }
 
 struct AcosSmall;
@@ -2418,11 +2565,11 @@ impl Kernel<1> for AcosSmall {
     const SEPARATE: bool = true;
     #[inline(always)]
     fn covers<L: Lanes>(x: L) -> bool {
-        acos_direct_mask(x).all_negative()
+        asin_direct_mask(x).all_negative()
     }
     #[inline(always)]
     fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
-        [acos_lanes(x)]
+        [acos_inner_lanes(x)]
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -2436,13 +2583,11 @@ impl Kernel<1> for AcosOuter {
     const SEPARATE: bool = true;
     #[inline(always)]
     fn covers<L: Lanes>(x: L) -> bool {
-        acos_outer_class(x).all_negative()
+        asin_outer_class(x).all_negative()
     }
     #[inline(always)]
     fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
-        let a = (L::splat(1.0) - x).sqrt();
-        let b = (L::splat(1.0) + x).sqrt();
-        [L::splat(2.0) * atan_outer_lanes(a / b)]
+        [acos_outer_lanes(x)]
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -2456,13 +2601,11 @@ impl Kernel<1> for AcosGap {
     const SEPARATE: bool = true;
     #[inline(always)]
     fn covers<L: Lanes>(x: L) -> bool {
-        acos_gap_mask(x).all_negative()
+        asin_gap_mask(x).all_negative()
     }
     #[inline(always)]
     fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
-        let a = (L::splat(1.0) - x).sqrt();
-        let b = (L::splat(1.0) + x).sqrt();
-        [L::splat(2.0) * atan_gap_lanes(a / b)]
+        [acos_gap_lanes(x)]
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -2476,13 +2619,10 @@ impl Kernel<1> for Acos {
     const SEPARATE: bool = true;
     #[inline(always)]
     fn covers<L: Lanes>(x: L) -> bool {
-        acos_domain(x).all_negative()
+        asin_domain(x).all_negative()
     }
     #[inline(always)]
     fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
-        if acos_fast(x).all_negative() {
-            return [acos_lanes(x)];
-        }
         [acos_wide(x)]
     }
     #[inline(always)]
@@ -2495,7 +2635,7 @@ impl Kernel<1> for Acos {
     }
     #[inline(always)]
     fn lane_in_domain(x: f64) -> bool {
-        acos_domain(x).is_sign_negative()
+        asin_domain(x).is_sign_negative()
     }
 }
 
@@ -2961,19 +3101,12 @@ mod tests {
     }
 
     fn asin_scalar_domain(x: f64) -> bool {
-        if !(-1.0..=1.0).contains(&x) {
-            return false;
-        }
-        let r = x / crate::siam::sqrt_f64((1.0 - x) * (1.0 + x));
-        atan_scalar_domain(r)
+        let ax = abs_f64(x);
+        ax <= ASIN_DIRECT_MAX || (ASIN_OUTER_MIN..=ONE_PREV).contains(&ax)
     }
 
     fn acos_scalar_domain(x: f64) -> bool {
-        if !(-1.0..=1.0).contains(&x) {
-            return false;
-        }
-        let r = crate::siam::sqrt_f64(1.0 - x) / crate::siam::sqrt_f64(1.0 + x);
-        atan_scalar_domain(r)
+        asin_scalar_domain(x)
     }
 
     #[test]
@@ -3162,24 +3295,37 @@ mod tests {
 
     #[test]
     fn asin_acos_slices_match_scalar() {
-        check_limits::<Asin, 1>(&[0.5, 1.0, ATAN_FAST_END], asin_scalar_domain);
-        check_limits::<Acos, 1>(&[ACOS_FAST_LO, 1.0, -1.0, 0.0], acos_scalar_domain);
+        let limits = [
+            ASIN_DIRECT_MAX,
+            HALF_SQRT2_LO,
+            ASIN_OUTER_MIN,
+            ONE_PREV,
+            1.0,
+        ];
+        check_limits::<Asin, 1>(&limits, asin_scalar_domain);
+        check_limits::<Acos, 1>(&limits, acos_scalar_domain);
         let xs = [
             -1.0,
+            -ONE_PREV,
             -0.5,
             -0.2,
             0.0,
             -0.0,
+            f64::from_bits(1),
+            -f64::from_bits(1),
             0.05,
             0.25,
             0.5,
+            HALF_SQRT2_LO,
+            HALF_SQRT2_LO.next_up(),
             0.9,
+            ONE_PREV,
             1.0,
             1.1,
             f64::NAN,
         ];
-        let mut a = [0.0; 12];
-        let mut c = [0.0; 12];
+        let mut a = [0.0; 18];
+        let mut c = [0.0; 18];
         asin_certified_slice(&xs, &mut a);
         acos_certified_slice(&xs, &mut c);
         for (i, x) in xs.iter().enumerate() {
@@ -3196,12 +3342,7 @@ mod tests {
         }
         // Class bounds are one float wide. Walk a window on each side.
         let mut edge = alloc::vec::Vec::new();
-        for base in [
-            ASIN_DIRECT_MAX,
-            ASIN_OUTER_MIN,
-            ACOS_DIRECT_MIN,
-            ACOS_OUTER_MAX,
-        ] {
+        for base in [ASIN_DIRECT_MAX, HALF_SQRT2_LO, ASIN_OUTER_MIN, ONE_PREV] {
             let mut x = base;
             for _ in 0..64 {
                 x = x.next_down();
@@ -3228,6 +3369,46 @@ mod tests {
                 "acos edge {x:e}"
             );
         }
+    }
+
+    #[test]
+    fn acos_and_asin_keep_double_double_residuals() {
+        // cos(100 deg) = -0.17364817766693033. Exact acos(cos(100 deg)) rounds to
+        // 0x3ffbecde5da115a9 (100.0 deg in radians). Dropping the reduction residual
+        // before atan shifts the result by 1 ULP.
+        let cos_100_deg = crate::circular::cos_certified(100.0_f64.to_radians());
+        let expected_100_deg = 0x3ffb_ecde_5da1_15a9_u64;
+        assert_eq!(
+            crate::siam::acos_certified(cos_100_deg).to_bits(),
+            expected_100_deg
+        );
+        let mut out = [0.0; 17];
+        acos_certified_slice(&[cos_100_deg; 17], &mut out);
+        assert_eq!(out.map(f64::to_bits), [expected_100_deg; 17]);
+
+        // Zero and subnormals preserve sign on asin and land on exact pi/2 on acos.
+        assert_eq!(
+            crate::siam::asin_certified(0.0).to_bits(),
+            0.0_f64.to_bits()
+        );
+        assert_eq!(
+            crate::siam::asin_certified(-0.0).to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        assert_eq!(
+            crate::siam::acos_certified(0.0).to_bits(),
+            PI_2_HI.to_bits()
+        );
+        assert_eq!(
+            crate::siam::acos_certified(-0.0).to_bits(),
+            PI_2_HI.to_bits()
+        );
+        let tiny = f64::from_bits(1);
+        assert_eq!(crate::siam::asin_certified(tiny).to_bits(), tiny.to_bits());
+        assert_eq!(
+            crate::siam::asin_certified(-tiny).to_bits(),
+            (-tiny).to_bits()
+        );
     }
 
     #[test]

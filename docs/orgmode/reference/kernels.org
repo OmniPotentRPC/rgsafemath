@@ -329,6 +329,8 @@ duplication formula of the gamma function.
 | =expm1_certified= | -39 to 709.78 | 0.5000 | 0.502 |
 | =atan_certified= | 2^-54 to 1e18 | 0.5002 | 0.501 |
 | =half_minus_atan_over_pi= | -1e18 to the largest number | 0.5003 | 0.501 |
+| =asin_certified= | -1 to 1 | 0.5000 | 0.501 |
+| =acos_certified= | -1 to 1 | 0.5000 | 0.501 |
 | =log1mexp= | 2^-1022 to 708 | 0.5013 | 0.502 |
 | =log_sigmoid_certified= | -745 to 745 | 0.5006 | 0.502 |
 | =sigmoid_certified= | -745 to 745 | 0.5001 | 0.502 |

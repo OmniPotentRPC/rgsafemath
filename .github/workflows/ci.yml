@@ -103,6 +103,15 @@ jobs:
             -fsanitize=undefined -fno-sanitize-recover=all \
             tests/gpr_kernel_exp.cpp -o "$RUNNER_TEMP/kernel"
           "$RUNNER_TEMP/kernel"
+      - name: Preserve kernel and row input words under finite operand assumptions
+        run: |
+          for compiler in g++ clang++; do
+            for mode in -ffinite-math-only -ffast-math; do
+              "$compiler" -std=c++17 -O3 -Wall -Wextra -Werror -ffp-contract=off \
+                "$mode" tests/gpr_input_words.cpp -o "$RUNNER_TEMP/input-words"
+              "$RUNNER_TEMP/input-words"
+            done
+          done
       - name: Check the GPRidge training product through the host interface
         run: |
           c++ -std=c++17 -O2 -Wall -Wextra -Werror -ffp-contract=off \

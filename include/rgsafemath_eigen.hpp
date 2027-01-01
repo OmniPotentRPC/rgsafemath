@@ -276,8 +276,7 @@ inline dd64 sqrt(const dd64 &x) noexcept {
     return {r.hi, r.lo};
 }
 
-/// Outward-rounded directed interval `[lo, hi]` using IEEE 754 `std::nextafter`
-/// (never mutates CPU rounding-mode registers — safe in multi-threaded Eigen/OpenMP).
+/// Outward-rounded interval with no changes to the rounding mode.
 struct alignas(16) Interval {
     double lo;
     double hi;
@@ -305,10 +304,10 @@ struct alignas(16) Interval {
     }
 
     static inline double down(double x) noexcept {
-        return std::nextafter(x, -std::numeric_limits<double>::infinity());
+        return detail::adjacent_f64(x, false);
     }
     static inline double up(double x) noexcept {
-        return std::nextafter(x, std::numeric_limits<double>::infinity());
+        return detail::adjacent_f64(x, true);
     }
 
     constexpr Interval operator-() const noexcept { return {-hi, -lo}; }

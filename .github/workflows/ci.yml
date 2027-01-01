@@ -33,6 +33,11 @@ jobs:
           c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
             -fno-sanitize-recover=all tests/compact24.cpp -o "$RUNNER_TEMP/compact24"
           "$RUNNER_TEMP/compact24"
+      - name: Compare every signed entry of the 96-bit and 98-bit tables
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
+            -fno-sanitize-recover=all tests/paired_coefficients.cpp -o "$RUNNER_TEMP/pairs"
+          "$RUNNER_TEMP/pairs"
       - name: Combine 183-bit messages and reject malformed inputs
         run: |
           c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \

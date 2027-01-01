@@ -163,6 +163,10 @@ For the 24 byte-range moduli, choose the operation before the format.
   Gram workspace with `Reader::compact` to avoid the lookup table.
 - [word187.hpp](integrations/gpu_ozaki/word187.hpp) computes only the
   final binary64 word. Its intermediate integer can differ by one.
+- [ordered256.cuh](integrations/gpu_ozaki/ordered256.cuh) matches the
+  host panel and substitution order for a dense Cholesky solve on a GPU.
+  Choose separate or fused rounding for the trailing updates. The result
+  still needs its own error bound.
 
 These contracts are separate from reproducible finite summation. The **2.00 Gelem/s** figure above is the v0.4.0 AVX-512 `repro_sum` measurement at `N = 65536`. The mixed-exponent comparison is `benchmarks/results/xsum_parity_9950x.json`.
 

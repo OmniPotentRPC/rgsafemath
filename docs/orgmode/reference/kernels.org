@@ -769,10 +769,13 @@ The first three need C++17 and no library.
   =symmetric_eigen<N>= solves a small symmetric matrix by Jacobi rotations.
   =horn_matrix= and =quaternion_matrix= give a rotation fit.
   =matrix_quaternion= goes back to the quaternion.
+  =LowerCell=, =squared3= and =norm3= have the bits of =rgsafemath_lanes.hpp=.
   The functions also run under CUDA and HIP.
   OpenMP offload code defines =RGSAFEMATH_OFFLOAD=.
+  Its guards then store each product in memory, also on the host.
 - =rgsafemath.hpp= has inline forms of functions that libm provides.
-  A build without SSE4.1 calls libm for the rounding functions.
+  A build without SSE4.1 has no rounding instruction, and =<cmath>= calls libm.
+  With SSE4.1 and on 64-bit Arm these functions are that instruction.
   Rounding: =floor_inline=, =ceil_inline=, =trunc_inline=, =round_inline=.
   Rounding to even is =rint_inline=.
   Remainders: =fmod_inline= and =remainder_inline=.

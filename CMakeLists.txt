@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(rgsafemath VERSION 0.27.0 LANGUAGES C CXX)
+project(rgsafemath VERSION 0.27.1 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -78,6 +78,11 @@ if(RGSAFEMATH_BUILD_TESTS)
       target_compile_options(lanes_one_fma_test PRIVATE -Wall -Wextra -Werror -O3 -mfma -ffp-contract=fast)
       add_test(NAME lanes_one_fma_test COMMAND lanes_one_fma_test)
       set_tests_properties(lanes_one_fma_test PROPERTIES SKIP_RETURN_CODE 77)
+      add_executable(geometry_fma_test tests/geometry_test.cpp)
+      target_link_libraries(geometry_fma_test PRIVATE rgsafemath::scalar)
+      target_compile_options(geometry_fma_test PRIVATE -Wall -Wextra -Werror -O3 -mfma -ffp-contract=fast)
+      add_test(NAME geometry_fma_test COMMAND geometry_fma_test)
+      set_tests_properties(geometry_fma_test PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     # Compile options only. Linking with the flag flushes subnormals.
     foreach(math strict fast unsafe)

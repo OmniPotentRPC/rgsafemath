@@ -4,6 +4,37 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-31
+
+### Changed
+- The inline rounding functions of `rgsafemath.hpp` take the rounding
+  instruction of SSE4.1 and of 64-bit Arm.
+  These are `floor_inline`, `ceil_inline`, `trunc_inline`, `round_inline` and
+  `rint_inline`.
+  `round_below_2p52_inline` takes it too, except on AVX-512, where its conversion
+  to an integer is faster.
+  Every result keeps its bits.
+- `LowerCell::fraction_gap` uses one division for both points on processors with
+  FMA instructions as well.
+
+### Fixed
+- `nearest_period_inline` gives the bits of `rgsafemath::lanes::wrap` when the
+  compiler fuses products into sums.
+- `two_sum_inline` rounds an argument that is a product of the caller before it
+  uses it.
+  With FMA instructions GCC could fuse that product into the first sum, and the
+  error term did not belong to the sum.
+  This also holds in a function with `target("fma")` in a file for plain x86-64.
+- Clang with the options of MSVC (`clang-cl`) gets the same guards as other Clang
+  builds.
+  It got none before.
+- `LowerCell`, `squared3` and `norm3` of `rgsafemath_geometry.hpp` give the bits
+  of `rgsafemath::lanes` when the compiler fuses products into sums.
+  A plain x86-64 build has no FMA instructions, and it does the same work as
+  before.
+  Files with `RGSAFEMATH_OFFLOAD` store each product in memory instead, on the
+  host and on every device.
+
 ## [0.27.0] - 2026-12-31
 
 ### Changed

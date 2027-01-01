@@ -33,6 +33,34 @@ struct Stream {
   Stream &operator=(const Stream &) = delete;
 };
 
+void workspace(cudaStream_t stream) {
+  const auto bad = static_cast<p::Reader>(99);
+  reject<std::invalid_argument>([&] { p::Gram plan(1, stream, bad); });
+  Memory<double> x(256), y(1);
+  x.h[0] = 3;
+  x.put();
+  check(cudaDeviceSynchronize());
+  for (auto mode : {p::Reader::compact, p::Reader::linear}) {
+    p::Gram gram(1, stream, mode);
+    require(gram.lookup_bytes() == 0, "eager table allocation");
+    reject<std::invalid_argument>(
+        [&] { gram.enqueue(1, x.p, 1, y.p, 1, p::Operation::product, bad); });
+    gram.enqueue(1, x.p, 1, y.p, 1);
+    require(gram.finish() == 0 && !gram.lookup_bytes(), "default reader");
+    y.get();
+    require(y.h[0] == 9, "product without a table");
+    gram.enqueue(1, x.p, 1, y.p, 1, p::Operation::fused, p::Reader::fixed);
+    require(gram.finish() == 0 && gram.lookup_bytes() == 75000,
+            "missing table on first use");
+    y.get();
+    require(bits(y.h[0]) == 0, "fused update after reader change");
+    gram.enqueue(1, x.p, 1, y.p, 1, p::Operation::subtract);
+    require(gram.finish() == 0 && gram.lookup_bytes() == 75000, "table cache");
+    y.get();
+    require(y.h[0] == -9, "restored default reader");
+  }
+}
+
 int exercise(p::Gram &gram, int n, bool ties, int &changed) {
   const int ldx = n + 3, ldy = n + 7;
   Memory<double> x(ldx * 256), y(ldy * n);
@@ -80,7 +108,8 @@ int exercise(p::Gram &gram, int n, bool ties, int &changed) {
   x.put();
   int count = -1;
   for (auto reader :
-       {p::Reader::adaptive, p::Reader::fixed, p::Reader::linear}) {
+       {p::Reader::adaptive, p::Reader::fixed, p::Reader::linear,
+        p::Reader::compact}) {
     for (auto operation : {p::Operation::product, p::Operation::subtract}) {
       y.h = start;
       y.put();
@@ -142,12 +171,14 @@ int main() {
     Stream stream;
     reject<std::invalid_argument>([] { p::Gram plan(0); });
     reject<std::invalid_argument>([] { p::Gram plan(INT_MAX); });
+    workspace(stream.s);
     p::Gram gram(257, stream.s);
+    require(gram.lookup_bytes() == 75000, "default table workspace");
     int count = 0, pending = 0;
     for (int n : {1, 3, 4, 17, 32, 91, 257})
       for (bool ties : {true, false})
         pending += exercise(gram, n, ties, count);
-    std::printf("Checked %d lower entries in six variants. %d exact dots per "
+    std::printf("Checked %d lower entries in eight variants. %d exact dots per "
                 "variant.\n",
                 count, pending);
   } catch (const std::exception &e) {

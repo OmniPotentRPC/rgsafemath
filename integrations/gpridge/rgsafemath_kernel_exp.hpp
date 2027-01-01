@@ -6,6 +6,7 @@
 #include "../gpu_ozaki/q112_recovery.hpp"
 
 #include <cmath>
+#include <cstring>
 
 namespace rgsm::covariance {
 namespace kernel_detail {
@@ -27,32 +28,36 @@ inline q112::Integer magnitude(u128 x) {
 }
 } // namespace kernel_detail
 
-// Requires binary64 arithmetic with gradual underflow. On failure out
-// retains its input value. The function makes no call to the system exp.
-inline bool enclosed_kernel_exp(double x, double &out) {
+// Work with the representation throughout. Integer classification also
+// distinguishes the least positive subnormal from either signed zero.
+inline bool enclosed_kernel_exp_bits(q112::u64 input, q112::u64 &out) {
   using namespace kernel_detail;
-  if (!std::isfinite(x) || x > 0)
+  constexpr u64 sign = u64{1} << 63;
+  constexpr u64 leading = u64{1} << 52;
+  constexpr u64 one = u64{1023} << 52;
+  constexpr u64 cutoff = u64{969} << 52; // 2^-54
+  constexpr u64 last = (u64{1032} << 52) | (u64{747 - 512} << 43);
+  const u64 mag = input & ~sign;
+  if (mag >= 2047 * leading || (mag && !(input & sign)))
     return false;
-  if (x >= -0x1p-54) {
+  if (mag <= cutoff) {
     // exp(x) >= 1 + x, at or above the midpoint below one.
-    out = 1;
+    out = one;
     return true;
   }
-  if (x <= -747) {
+  if (mag >= last) {
     // log(2) < 0.694 and 1075 * 0.694 < 747.
     out = 0;
     return true;
   }
 
-  // Reduce to z in (0, 1/2]. The input is dyadic, so multiplying
-  // the reduced argument by 2^112 gives an integer exactly.
-  double z = -x;
-  int squares = 0;
-  while (z > 0.5) {
-    z *= 0.5;
-    ++squares;
-  }
-  const u128 t = u128(std::ldexp(z, 112));
+  // For 2^-54 < -x < 747, write -x = (2^52+f) 2^(e-52).
+  // One fewer halving suffices at an exact power of two.
+  const int e = int(mag >> 52) - 1023;
+  const u64 f = mag & (leading - 1);
+  const int n = e + 1 + int(f != 0);
+  const int squares = n > 0 ? n : 0;
+  const u128 t = u128(leading + f) << (60 + e - squares);
   u128 lo = unit, hi = unit;
   u128 a = unit, b = unit;
   // Alternate the bounds on z^k/k!. The odd partial sum at 31 is
@@ -93,10 +98,22 @@ inline bool enclosed_kernel_exp(double x, double &out) {
   }
   const auto lower = magnitude(lo);
   const auto upper = magnitude(hi);
-  if (q112::rounded_bits(lower, scale - 112) !=
-      q112::rounded_bits(upper, scale - 112))
+  const u64 word = q112::rounded_bits(lower, scale - 112);
+  if (word != q112::rounded_bits(upper, scale - 112))
     return false;
-  out = q112::rounded(lower, scale - 112);
+  out = word;
+  return true;
+}
+
+// Leave the destination unchanged if the input is outside the
+// nonpositive finite range or the two endpoints round differently.
+inline bool enclosed_kernel_exp(double x, double &out) {
+  q112::u64 input, result;
+  static_assert(sizeof(input) == sizeof(x), "binary64 required");
+  std::memcpy(&input, &x, sizeof input);
+  if (!enclosed_kernel_exp_bits(input, result))
+    return false;
+  std::memcpy(&out, &result, sizeof result);
   return true;
 }
 } // namespace rgsm::covariance

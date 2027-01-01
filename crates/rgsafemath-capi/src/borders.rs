@@ -1452,6 +1452,38 @@ fn cholesky_factors() {
                 unsafe { rgsafemath_spd_factor_free(factor) };
                 status
             });
+            // All entries are positive, so each triangle of them is a factor.
+            let packed = n * (n + 1) / 2;
+            let buffers = [input(&a), output::<f64>(n * n)];
+            check("spd_factor_from_lower", &buffers, |p| {
+                let (mut factor, none) = (null_mut(), null_mut());
+                let status = unsafe {
+                    let l = p[0].cast();
+                    rgsafemath_spd_factor_from_lower(l, n, order, &mut factor, none, null_mut())
+                };
+                if status != RGSAFEMATH_OK {
+                    assert!(factor.is_null());
+                    return status;
+                }
+                let status = unsafe { rgsafemath_spd_factor_lower(factor, p[1].cast(), order) };
+                unsafe { rgsafemath_spd_factor_free(factor) };
+                status
+            });
+            let buffers = [input(&a[..packed]), output::<f64>(packed)];
+            check("spd_factor_from_lower_packed", &buffers, |p| {
+                let (mut factor, none) = (null_mut(), null_mut());
+                let status = unsafe {
+                    let l = p[0].cast();
+                    rgsafemath_spd_factor_from_lower_packed(l, n, &mut factor, none, null_mut())
+                };
+                if status != RGSAFEMATH_OK {
+                    assert!(factor.is_null());
+                    return status;
+                }
+                let status = unsafe { rgsafemath_spd_factor_lower_packed(factor, p[1].cast()) };
+                unsafe { rgsafemath_spd_factor_free(factor) };
+                status
+            });
             check(
                 "proves_positive_definite",
                 &[input(&a), output::<i32>(1)],
@@ -2301,6 +2333,19 @@ fn sizes_without_buffers() {
             let none = null_mut();
             let status =
                 rgsafemath_spd_factor_new(x, n, 0, x, shifts, &mut factor, none, null_mut());
+            rgsafemath_spd_factor_free(factor);
+            status
+        });
+        check_sizes("spd_factor_from_lower", |[n]| {
+            let (mut factor, none) = (null_mut(), null_mut());
+            let status = rgsafemath_spd_factor_from_lower(x, n, 0, &mut factor, none, null_mut());
+            rgsafemath_spd_factor_free(factor);
+            status
+        });
+        check_sizes("spd_factor_from_lower_packed", |[n]| {
+            let (mut factor, none) = (null_mut(), null_mut());
+            let status =
+                rgsafemath_spd_factor_from_lower_packed(x, n, &mut factor, none, null_mut());
             rgsafemath_spd_factor_free(factor);
             status
         });

@@ -24,6 +24,11 @@
 //!
 //! Ordinary inner products have a multiple of `n u` in both places.
 //!
+//! [`SpdFactor::from_lower`] takes over a factor `L` that something else has made. Its solutions
+//! refer to `L L^T`, with `|b - L L^T x| <= 5 u |L| |L^T| |x|`. How far `L L^T` is from the matrix
+//! that was factored depends on what made `L`. For LAPACK's `dpotrf` the difference is at most
+//! about `(n + 1) u |L| |L^T|` (Higham 2002, theorem 10.3).
+//!
 //! The matrix needs no equilibration. With a diagonal `D` of powers of two the factor of `D A D`
 //! is `D L` bit for bit, and whether the factorization completes depends on the matrix scaled to
 //! a unit diagonal (Higham 2002, section 10.1).
@@ -99,8 +104,9 @@ pub enum SpdFactorError {
     Shape,
     /// The pivot `value = a_jj + shift - sum_k L_jk^2` of `column` is not finite and positive.
     /// It is a NaN when row `column` of the factor holds an entry that is not finite.
+    /// For a factor that is taken over, `value` is its diagonal entry `L_jj` instead.
     Pivot { column: usize, value: f64 },
-    /// Entry `index` of the result is not finite.
+    /// Entry `index` of the result, or of a factor to take over, is not finite.
     NonFinite { index: usize },
 }
 
@@ -114,7 +120,7 @@ impl core::fmt::Display for SpdFactorError {
                     "Cholesky pivot {value:e} of column {column} is not finite and positive"
                 )
             }
-            Self::NonFinite { index } => write!(f, "entry {index} of the result is not finite"),
+            Self::NonFinite { index } => write!(f, "entry {index} is not finite"),
         }
     }
 }
@@ -136,10 +142,9 @@ impl core::error::Error for SpdFactorError {}
 pub struct SpdFactor {
     lower: Triangle,
     shift: f64,
-    /// Row-wise 1-norm sums of `A + shift I`, updated incrementally on bordering.
-    row_abs_sums: Vec<f64>,
-    /// 1-norm of `A + shift I`.
-    norm: f64,
+    /// Row-wise 1-norm sums of `A + shift I`, updated incrementally on bordering. `None` for a
+    /// factor that was taken over, which comes without its matrix.
+    row_abs_sums: Option<Vec<f64>>,
 }
 
 /// The lower triangle of a symmetric matrix in the storage of the caller.
@@ -267,8 +272,7 @@ impl SpdFactor {
                 let value = entry(i, j);
                 if i == j { value + shift } else { value }
             });
-            let row_abs_sums = lower.row_abs_sums();
-            let norm = row_abs_sums.iter().copied().fold(0.0, f64::max);
+            let row_abs_sums = Some(lower.row_abs_sums());
             lower
                 .factor::<true>()
                 .map_err(|(column, value)| SpdFactorError::Pivot { column, value })?;
@@ -276,8 +280,73 @@ impl SpdFactor {
                 lower,
                 shift,
                 row_abs_sums,
-                norm,
             })
+        })
+    }
+
+    /// Takes over a Cholesky factor `L` of order `n` that something else has made, such as LAPACK
+    /// or a GPU.
+    ///
+    /// Only the lower triangle of `lower` is read, so what `dpotrf` leaves above the diagonal does
+    /// no harm. An upper factor `U` with `U^T U = A` in one storage order is `L` in the other one.
+    ///
+    /// A diagonal entry that is not finite and positive is [`SpdFactorError::Pivot`], and any other
+    /// entry that is not finite is [`SpdFactorError::NonFinite`] with its place in `lower`. Whether
+    /// `L L^T` is the matrix that the caller has in mind is not checked.
+    ///
+    /// The shift is 0, also when `L` is the factor of a matrix whose diagonal was shifted.
+    /// [`Self::border`] then takes a diagonal that has the shift in it.
+    ///
+    /// ```
+    /// use rgsafemath_core::{SpdFactor, StorageOrder};
+    ///
+    /// let factor = SpdFactor::from_lower([2.0, 0.0, 1.0, 2.0], 2, StorageOrder::RowMajor)?;
+    /// let mut x = [8.0, 8.0];
+    /// factor.solve(&mut x, 1, StorageOrder::ColMajor)?;
+    /// assert_eq!(x, [1.5, 1.0]);
+    /// # Ok::<(), rgsafemath_core::SpdFactorError>(())
+    /// ```
+    pub fn from_lower(
+        lower: impl AsRef<[f64]>,
+        n: usize,
+        order: StorageOrder,
+    ) -> Result<Self, SpdFactorError> {
+        let l = Stored::new(lower.as_ref(), n, order)?;
+        Self::take_over(n, |i, j| l.at(i, j), |i, j| i * l.down + j * l.right)
+    }
+
+    /// [`Self::from_lower`] for a row-major packed lower triangle of length `n * (n + 1) / 2`, as
+    /// [`Self::lower_packed`] returns it.
+    pub fn from_lower_packed(
+        lower_packed: impl AsRef<[f64]>,
+        n: usize,
+    ) -> Result<Self, SpdFactorError> {
+        let l = lower_packed.as_ref();
+        if packed_lower_len(n) != Some(l.len()) {
+            return Err(SpdFactorError::Shape);
+        }
+        Self::take_over(n, |i, j| l[packed_index(i, j)], packed_index)
+    }
+
+    fn take_over(
+        n: usize,
+        entry: impl Fn(usize, usize) -> f64 + Sync,
+        place: impl Fn(usize, usize) -> usize,
+    ) -> Result<Self, SpdFactorError> {
+        let lower = Triangle::from_fn(n, entry);
+        for i in 0..n {
+            if let Some(j) = (0..i).find(|&j| !lower.at(i, j).is_finite()) {
+                return Err(SpdFactorError::NonFinite { index: place(i, j) });
+            }
+            let value = lower.at(i, i);
+            if !(value > 0.0 && value.is_finite()) {
+                return Err(SpdFactorError::Pivot { column: i, value });
+            }
+        }
+        Ok(Self {
+            lower,
+            shift: 0.0,
+            row_abs_sums: None,
         })
     }
 
@@ -400,7 +469,9 @@ impl SpdFactor {
                 })
                 .map_err(|(column, value)| SpdFactorError::Pivot { column, value })?;
 
-            let mut row_abs_sums = self.row_abs_sums.clone();
+            let Some(row_abs_sums) = &mut self.row_abs_sums else {
+                return Ok(());
+            };
             for (i, sum) in row_abs_sums.iter_mut().enumerate() {
                 for j in old_n..new_n {
                     *sum += entry(j, i).abs();
@@ -421,9 +492,6 @@ impl SpdFactor {
                 }
                 row_abs_sums.push(sum);
             }
-            let norm = row_abs_sums.iter().copied().fold(0.0, f64::max);
-            self.row_abs_sums = row_abs_sums;
-            self.norm = norm;
             Ok(())
         })
     }
@@ -511,22 +579,56 @@ impl SpdFactor {
     /// Softw. 14, 381, 1988, <https://doi.org/10.1145/50063.214386>, with the iteration of
     /// LAPACK's `DLACN2`), so the estimate is a lower bound but for rounding errors. The empty
     /// matrix has the condition number 1.
+    ///
+    /// A factor from [`Self::from_lower`] comes without its matrix. The norm of `L L^T` is then
+    /// estimated in the same way, from at most ten products.
     #[must_use]
     pub fn cond_one_norm(&self) -> f64 {
         if self.dimension() == 0 {
             return 1.0;
         }
-        in_default(|| self.norm * self.norm_of_inverse())
+        in_default(|| {
+            let norm = match &self.row_abs_sums {
+                Some(sums) => sums.iter().copied().fold(0.0, f64::max),
+                None => self.estimate_norm(|x| self.lower.multiply_symmetric(x)),
+            };
+            norm * self.estimate_norm(|x| self.apply(x.as_chunks_mut::<1>().0, [true, true]))
+        })
     }
 
-    fn norm_of_inverse(&self) -> f64 {
+    /// Upper bound `||L||_1 ||L||_inf` of the 2-norm of `|L| |L^T|`, 0 for the empty matrix.
+    ///
+    /// The errors of the factor and of its solutions are small multiples of `|L| |L^T|`, see the
+    /// [module](self) for the constants. This turns them into a bound of the perturbation of the
+    /// matrix in the 2-norm.
+    #[must_use]
+    pub fn abs_product_bound(&self) -> f64 {
         let n = self.dimension();
-        let apply_inverse = |x: &mut [f64]| {
-            self.apply(x.as_chunks_mut::<1>().0, [true, true]);
+        let mut columns = vec![0.0; n];
+        let mut widest = 0.0_f64;
+        in_default(|| {
+            for i in 0..n {
+                let mut row = 0.0;
+                for (j, column) in columns.iter_mut().enumerate().take(i + 1) {
+                    let entry = self.lower.at(i, j).abs();
+                    row = add_up_nonneg(row, entry);
+                    *column = add_up_nonneg(*column, entry);
+                }
+                widest = widest.max(row);
+            }
+            mul_up_nonneg(columns.into_iter().fold(0.0, f64::max), widest)
+        })
+    }
+
+    /// Estimate of the 1-norm of the symmetric matrix that `multiply` applies.
+    fn estimate_norm(&self, multiply: impl Fn(&mut [f64])) -> f64 {
+        let n = self.dimension();
+        let apply = |x: &mut [f64]| {
+            multiply(x);
             x.iter().map(|v| v.abs()).sum::<f64>()
         };
         let mut x = vec![1.0 / n as f64; n];
-        let mut norm = apply_inverse(&mut x);
+        let mut norm = apply(&mut x);
         if n == 1 {
             return norm;
         }
@@ -542,7 +644,7 @@ impl SpdFactor {
             if repeated {
                 break;
             }
-            apply_inverse(&mut x);
+            apply(&mut x);
             let mut largest = 0;
             for i in 1..n {
                 if x[i].abs() > x[largest].abs() {
@@ -555,7 +657,7 @@ impl SpdFactor {
             column = Some(largest);
             x.fill(0.0);
             x[largest] = 1.0;
-            let next = apply_inverse(&mut x);
+            let next = apply(&mut x);
             if next <= norm {
                 break;
             }
@@ -565,7 +667,7 @@ impl SpdFactor {
             let size = 1.0 + i as f64 / (n - 1) as f64;
             *v = if i % 2 == 0 { size } else { -size };
         }
-        norm.max(2.0 * apply_inverse(&mut x) / (3 * n) as f64)
+        norm.max(2.0 * apply(&mut x) / (3 * n) as f64)
     }
 
     /// Solves with `L` if the first of `parts` is set, and then with `L^T` if the second one is.
@@ -1013,8 +1115,7 @@ impl SpdFactor {
                 Self {
                     lower: Triangle::from_fn(0, |_, _| 0.0),
                     shift,
-                    row_abs_sums: Vec::new(),
-                    norm: 0.0,
+                    row_abs_sums: Some(Vec::new()),
                 },
                 OzakiCholeskyStats::default(),
             ));
@@ -1064,7 +1165,6 @@ impl SpdFactor {
                 }
                 *row_sum = sum;
             }
-            let norm = row_abs_sums.iter().copied().fold(0.0, f64::max);
 
             let mut stats = OzakiCholeskyStats::default();
             let mut k = 0;
@@ -1243,8 +1343,7 @@ impl SpdFactor {
                 Self {
                     lower,
                     shift,
-                    row_abs_sums,
-                    norm,
+                    row_abs_sums: Some(row_abs_sums),
                 },
                 stats,
             ))

@@ -4,6 +4,13 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `SpdFactor::from_lower` and `from_lower_packed` import a Cholesky
+  factor from LAPACK or a GPU. They check for finite entries and positive
+  pivots. The caller can then verify the residual against the input matrix.
+  `abs_product_bound` bounds the 2-norm of `|L| |L^T|`. Rust, C and C++
+  expose all three operations.
+
 ### Changed
 - `gemv_dot2` with AVX-512 prefetches the rows of a large matrix after a failed
   proof.

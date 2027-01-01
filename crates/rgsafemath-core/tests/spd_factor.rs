@@ -667,3 +667,212 @@ fn packed_factor_border_and_trsm_match_full_bit_for_bit() {
     );
     assert_eq!(x, [3.0, 4.0]);
 }
+
+/// Cholesky factor by rows from ordinary sums, as another library would make it.
+fn plain_factor(a: &[f64], n: usize) -> Vec<f64> {
+    let mut l = vec![0.0; n * n];
+    for i in 0..n {
+        for j in 0..=i {
+            let sum: f64 = (0..j).map(|k| l[i * n + k] * l[j * n + k]).sum();
+            let rest = a[i * n + j] - sum;
+            l[i * n + j] = if i == j {
+                rest.sqrt()
+            } else {
+                rest / l[j * n + j]
+            };
+        }
+    }
+    l
+}
+
+#[test]
+fn a_factor_that_is_taken_over_gives_the_same_bits() {
+    let mut rng = Random(21);
+    for n in [0, 1, 2, 7, 8, 9, 16, 33, 70] {
+        let own = factor(&definite(&mut rng, n, 3.0), n);
+        let b: Vec<f64> = (0..9 * n).map(|_| rng.signed()).collect();
+        let results = |f: &SpdFactor| {
+            let mut out = vec![vec![f.log_det()], f.inverse().unwrap(), f.lower_packed()];
+            for solve in [SpdFactor::forward, SpdFactor::backward, SpdFactor::solve] {
+                let mut x = b.clone();
+                solve(f, &mut x, 9, StorageOrder::RowMajor).unwrap();
+                out.push(x);
+            }
+            out.iter().map(|x| bits(x)).collect::<Vec<_>>()
+        };
+        let by_rows = own.lower(StorageOrder::RowMajor);
+        for order in ORDERS {
+            // NaN above the diagonal, which is not read.
+            let taken = SpdFactor::from_lower(stored(&by_rows, n, order), n, order).unwrap();
+            assert_eq!((taken.dimension(), taken.shift()), (n, 0.0));
+            assert_eq!(results(&taken), results(&own), "n = {n}");
+        }
+        let taken = SpdFactor::from_lower_packed(own.lower_packed(), n).unwrap();
+        assert_eq!(results(&taken), results(&own), "packed, n = {n}");
+    }
+}
+
+#[test]
+fn solutions_with_a_foreign_factor_stay_within_the_stated_bound() {
+    let mut rng = Random(22);
+    for n in [3, 10, 33, 100] {
+        let l = plain_factor(&definite(&mut rng, n, 6.0), n);
+        let f = SpdFactor::from_lower(&l, n, StorageOrder::RowMajor).unwrap();
+        let b: Vec<f64> = (0..n).map(|_| rng.signed()).collect();
+        let mut x = b.clone();
+        f.solve(&mut x, 1, StorageOrder::ColMajor).unwrap();
+        // `L^T x` as an unevaluated sum of two numbers, and with magnitudes.
+        let mut y = vec![[0.0; 2]; n];
+        let mut y_abs = vec![0.0; n];
+        for j in 0..n {
+            let column: Vec<f64> = (j..n).map(|i| l[i * n + j]).collect();
+            let high = exact_dot_f64(&column, &x[j..]);
+            y[j] = [high, -exact_residual(high, &column, &x[j..])];
+            y_abs[j] = column.iter().zip(&x[j..]).map(|(l, x)| (l * x).abs()).sum();
+        }
+        for i in 0..n {
+            let row = &l[i * n..=i * n + i];
+            let [left, right]: [Vec<f64>; 2] = [
+                row.iter().flat_map(|&l| [l, l]).collect(),
+                y[..=i].iter().flatten().copied().collect(),
+            ];
+            let error = exact_residual(b[i], &left, &right).abs();
+            let bound = 5.0
+                * U
+                * row
+                    .iter()
+                    .zip(&y_abs)
+                    .map(|(l, y)| l.abs() * y)
+                    .sum::<f64>();
+            assert!(error <= bound, "n = {n}, row {i}: {error:e} > {bound:e}");
+        }
+    }
+}
+
+#[test]
+fn a_foreign_factor_with_a_bad_entry_is_an_error_with_its_place() {
+    let l = [2.0, 0.0, 0.0, 1.0, 2.0, 0.0, -1.0, 1.0, 3.0];
+    for order in ORDERS {
+        let refused = |i: usize, j: usize, value: f64| {
+            let mut bad = l;
+            bad[i * 3 + j] = value;
+            let full = SpdFactor::from_lower(stored(&bad, 3, order), 3, order);
+            let packed = SpdFactor::from_lower_packed(pack_lower(&bad, 3), 3);
+            (full.unwrap_err(), packed.unwrap_err())
+        };
+        for value in [0.0, -0.0, -2.0, f64::INFINITY] {
+            let want = SpdFactorError::Pivot { column: 1, value };
+            assert_eq!(refused(1, 1, value), (want, want));
+        }
+        assert!(matches!(
+            refused(2, 2, f64::NAN),
+            (SpdFactorError::Pivot { column: 2, value }, _) if value.is_nan()
+        ));
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let want = SpdFactorError::NonFinite {
+                index: index(3, order, 2, 1),
+            };
+            let want_packed = SpdFactorError::NonFinite { index: 4 };
+            assert_eq!(refused(2, 1, value), (want, want_packed));
+        }
+        for (len, n) in [(8, 3), (0, usize::MAX)] {
+            let short = SpdFactor::from_lower(&l[..len], n, order);
+            assert_eq!(short.unwrap_err(), SpdFactorError::Shape);
+        }
+    }
+    for (len, n) in [(5, 3), (0, usize::MAX)] {
+        let short = SpdFactor::from_lower_packed(&l[..len], n);
+        assert_eq!(short.unwrap_err(), SpdFactorError::Shape);
+    }
+}
+
+#[test]
+fn a_factor_that_is_taken_over_can_be_bordered() {
+    let mut rng = Random(23);
+    let shift = 0.5;
+    for (n, b) in [(1, 1), (6, 3), (8, 8), (21, 12)] {
+        let total = n + b;
+        let a = definite(&mut rng, total, 1.0);
+        // The shift belongs to the matrix here, because the factor does not know it.
+        let m = matrix(total, |i, j| {
+            a[i * total + j] + if i == j { shift } else { 0.0 }
+        });
+        let whole = factor(&m, total);
+        let packed = pack_lower(&m, total);
+        let split = n * (n + 1) / 2;
+        let leading =
+            SpdFactor::factor_packed_with_shift(&pack_lower(&a, total)[..split], n, shift)
+                .unwrap()
+                .lower_packed();
+        let mut taken = SpdFactor::from_lower_packed(leading, n).unwrap();
+        taken.border_packed_tail(&packed[split..], b).unwrap();
+        assert_eq!(bits(&taken.lower_packed()), bits(&whole.lower_packed()));
+        assert!(taken.cond_one_norm() <= whole.cond_one_norm() * (1.0 + 1e-9));
+    }
+}
+
+#[test]
+fn condition_numbers_without_the_matrix() {
+    let taken = |a: &[f64], n: usize| {
+        let lower = factor(a, n).lower(StorageOrder::RowMajor);
+        SpdFactor::from_lower(lower, n, StorageOrder::RowMajor).unwrap()
+    };
+    assert_eq!(taken(&[], 0).cond_one_norm(), 1.0);
+    assert_eq!(taken(&[4.0], 1).cond_one_norm(), 1.0);
+    // The estimate finds the largest column of a matrix without negative entries.
+    let small = taken(&[4.0, 2.0, 2.0, 5.0], 2).cond_one_norm();
+    assert_eq!(small, 7.0 * 7.0 / 16.0);
+    let mut rng = Random(24);
+    for n in [3, 8, 9, 40, 100] {
+        let hilbert = matrix(n, |i, j| {
+            1.0 / (i + j + 1) as f64 + if i == j { 1e-6 } else { 0.0 }
+        });
+        let (own, other) = (factor(&hilbert, n), taken(&hilbert, n));
+        let ratio = other.cond_one_norm() / own.cond_one_norm();
+        assert!((ratio - 1.0).abs() < 1e-12, "n = {n}: {ratio}");
+        let mixed = definite(&mut rng, n, 0.0);
+        let (own, other) = (factor(&mixed, n), taken(&mixed, n));
+        let ratio = other.cond_one_norm() / own.cond_one_norm();
+        assert!(
+            (1.0 / 3.0..1.0 + 1e-12).contains(&ratio),
+            "n = {n}: {ratio}"
+        );
+    }
+}
+
+#[test]
+fn the_bound_of_the_absolute_product() {
+    assert_eq!(factor(&[], 0).abs_product_bound(), 0.0);
+    // L = [2, 0, 0; 1, 2, 0; -1, 1, 3] has the column sums 4, 3, 3 and the row sums 2, 3, 5.
+    let l = [2.0, 0.0, 0.0, 1.0, 2.0, 0.0, -1.0, 1.0, 3.0];
+    let f = SpdFactor::from_lower(l, 3, StorageOrder::RowMajor).unwrap();
+    let bound = f.abs_product_bound();
+    assert!((20.0..20.0 * (1.0 + 16.0 * U)).contains(&bound), "{bound}");
+    let mut rng = Random(25);
+    for n in [1, 9, 40] {
+        let f = factor(&definite(&mut rng, n, 2.0), n);
+        let l = f.lower(StorageOrder::RowMajor);
+        // The largest Rayleigh quotient of the power method is a lower bound of the norm.
+        let mut x = vec![1.0; n];
+        let mut norm = 0.0;
+        for _ in 0..50 {
+            let mut y = vec![0.0; n];
+            for i in 0..n {
+                for j in 0..=i {
+                    y[j] += l[i * n + j].abs() * x[i];
+                }
+            }
+            let z: Vec<f64> = (0..n)
+                .map(|i| (0..=i).map(|j| l[i * n + j].abs() * y[j]).sum())
+                .collect();
+            norm = z.iter().map(|v| v * v).sum::<f64>().sqrt();
+            x = z.iter().map(|v| v / norm).collect();
+        }
+        let bound = f.abs_product_bound();
+        assert!(bound >= norm * (1.0 - 1e-12), "n = {n}: {bound} {norm}");
+        assert!(
+            bound <= n as f64 * norm * (1.0 + 1e-12),
+            "n = {n}: {bound} {norm}"
+        );
+    }
+}

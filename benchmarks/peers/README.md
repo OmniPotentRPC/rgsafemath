@@ -17,10 +17,10 @@ Rounds visit the peers in a new random order each time, so a change of the clock
 | `rust/arm_rust.rs` | `ndarray`, `matrixmultiply`, `faer`, `nalgebra`, and `rgsafemath-rust-plain`, `-comp` and `-exact` | Rust crates, one arm for each feature of `rust/Cargo.toml` |
 
 The tiers of this library are separate peers.
-The peer `rgsafemath-plain` holds the plain kernels.
-The peer `rgsafemath-comp` holds the compensated kernels, which work in twice the working precision.
-The peer `rgsafemath-exact` holds the kernels that return the correctly rounded result.
-The peer `rgsafemath-blas` holds the plain dense kernels behind the CBLAS names, and it goes through the same source file as OpenBLAS and BLIS do.
+The peer `rgsafemath-plain` exposes the plain kernels.
+The peer `rgsafemath-comp` exposes the compensated kernels, which work in twice the working precision.
+The peer `rgsafemath-exact` exposes the kernels that return the correctly rounded result.
+The peer `rgsafemath-blas` exposes the plain dense kernels behind the CBLAS names, and it goes through the same source file as OpenBLAS and BLIS do.
 The script `build.sh` builds the library twice.
 The peers without a suffix come from a build for the CPU of the host.
 Those that end in `-generic` come from a build for any x86-64 CPU, which picks its kernels when it runs.
@@ -48,7 +48,7 @@ Its results go to `OUTPUT_DIR/RUN_NAME-JOBID`.
 The file `peers.tsv` is the table.
 The file `provenance.txt` names the host, the commit, the compilers and the load.
 It also says whether every hardware thread of the timed core belongs to the job, as `core_owned`.
-The file `binaries.sha256` holds the digests of the driver and of every arm that ran.
+The file `binaries.sha256` records the digests of the driver and of every arm that ran.
 The job compiles without network access, so the two `cargo fetch` lines run before it.
 
 ## Table

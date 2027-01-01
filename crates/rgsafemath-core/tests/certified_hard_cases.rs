@@ -30,6 +30,8 @@ fn rows() -> impl Iterator<Item = (&'static str, f64, f64, f64, f64)> {
 
 fn evaluate(kernel: &str, x: f64) -> f64 {
     match kernel {
+        "acos_certified" => rg::acos_certified(x),
+        "asin_certified" => rg::asin_certified(x),
         "atan_certified" => rg::atan_certified(x),
         "cospi_certified" => rg::cospi_certified(x),
         "erf_certified" => rg::erf_certified(x),

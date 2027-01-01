@@ -71,7 +71,7 @@ once in each mode.
 | `comp` | as accurate as a sum in twice the working precision, rounded once | compensated, and scaled against overflow and underflow |
 | `repro` | the same bits for every order of the summands | as in `comp` |
 
-In `plain` the same numbers at another increment may sum to other last bits, because
+In `plain` the same numbers at another increment may sum to other last bits;
 the kernel for adjacent numbers adds in another order.
 
 In `comp`, a result that is not finite is computed again as in `plain`, so a vector

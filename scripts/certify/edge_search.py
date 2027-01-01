@@ -729,7 +729,21 @@ def asinc_points() -> Iterator[float]:
 def unit_points() -> Iterator[float]:
     yield from binades(-1.0, 1.0)
     yield from lattice(1 / 512, -1.0, 1.0, near=6)
-    yield from around([0.97, 0.7071067811865476, -0.7071067811865476, 0.5, -0.5], near=300)
+    yield from around(
+        [
+            0.97,
+            0.7126524591891512,
+            -0.7126524591891512,
+            0.7071067811865476,
+            -0.7071067811865476,
+            0.7015172645143205,
+            -0.7015172645143205,
+            0.5,
+            -0.5,
+            -0.17364817766693033,
+        ],
+        near=300,
+    )
     yield from (s * (1.0 - 2.0**-k) for k in range(1, 54) for s in (1, -1))
     yield from (s * shifted(1.0, -k) for k in range(1, 3000) for s in (1, -1))
     yield from uniform(0.9, 0.97, 20000)
@@ -752,8 +766,8 @@ ONE = {
     "half_minus_atan_over_pi": Kernel(
         value("half_minus_atan_over_pi"), half_minus_atan_over_pi, atan_points, 0.501
     ),
-    "asin": Kernel(slice_of("asin"), arb.asin, unit_points, slices="asin"),
-    "acos": Kernel(slice_of("acos"), arb.acos, unit_points, slices="acos"),
+    "asin": Kernel(slice_of("asin"), arb.asin, unit_points, 0.501, slices="asin"),
+    "acos": Kernel(slice_of("acos"), arb.acos, unit_points, 0.501, slices="acos"),
     "asinc": Kernel(value("asinc_certified"), asinc, asinc_points),
     "asinc_deriv": Kernel(value("asinc_deriv_certified"), asinc_deriv, asinc_points),
     "erf": Kernel(value("erf_certified"), arb.erf, erf_points, 0.505, slices="erf"),

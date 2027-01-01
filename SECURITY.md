@@ -14,15 +14,17 @@ Report vulnerabilities privately:
 Include as much of the following as you can:
 
 - Affected repository version or tag (`vX.Y.Z` or commit SHA)
-- Clear reproduction steps or a minimal proof of concept
+- Clear reproduction steps or a minimal reproducer
 - Observed impact and any suggested mitigation
 
 ## Response Targets
 
-- **Acknowledgment:** within **2 business days**
-- **Initial triage and severity assessment:** within **5 business days**
-- **Critical / High vulnerabilities:** patched, tagged (`security(...)`), and released as a top priority
-- **Medium / Low vulnerabilities:** scheduled into the next maintenance release and documented in `CHANGELOG.md`
+| Stage | Target |
+| --- | --- |
+| Acknowledgment | Within 2 business days |
+| Initial triage and severity assessment | Within 5 business days |
+| Critical / High vulnerabilities | Patched, tagged (`security(...)`), and released as a top priority |
+| Medium / Low vulnerabilities | Scheduled into the next maintenance release and documented in `CHANGELOG.md` |
 
 ## Supported Versions
 

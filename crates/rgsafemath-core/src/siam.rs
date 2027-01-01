@@ -55,8 +55,8 @@ use crate::eft::{
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::eft::{reduce_m256_sum2, reduce_m512_sum2};
 use crate::elem::{
-    LN2_HI, LN2_LO, atan_certified, copysign_f64, exp_fine_dd, exp_inline, expm1_dd, ln_dd,
-    ln1p_dd, log1mexp_dd_lanes,
+    LN2_HI, LN2_LO, acos_inline, asin_inline, copysign_f64, exp_fine_dd, exp_inline, expm1_dd,
+    ln_dd, ln1p_dd, log1mexp_dd_lanes,
 };
 use crate::environment::in_default;
 use crate::lanes::{Kernel, Lanes, TableLanes, map_slice};
@@ -316,24 +316,16 @@ fma_dispatch! {
     }
 }
 
-/// `no_std` `asin(x)` for `|x| <= 1` via `atan(x / sqrt((1-x)*(1+x)))`,
-/// avoiding `(1 - x*x)` cancellation near `|x| = 1`.
-#[inline]
-pub fn asin_certified(x: f64) -> f64 {
-    if x.is_nan() || !(-1.0..=1.0).contains(&x) {
-        return f64::NAN;
-    }
-    atan_certified(x / sqrt_f64((1.0 - x) * (1.0 + x)))
+fma_dispatch! {
+    /// `no_std` `asin(x)` for `|x| <= 1`, keeping double-double reduction residuals
+    /// through the arctangent table and rounding once (`<= 0.501 ULP`).
+    pub fn asin_certified(x: f64) -> f64 => asin_inline;
 }
 
-/// `no_std` `acos(x)` for `|x| <= 1` computed via `2 * atan(sqrt(1-x) / sqrt(1+x))`,
-/// preserving precision near `x = +/-1` and avoiding `1 - x*x` cancellation.
-#[inline]
-pub fn acos_certified(x: f64) -> f64 {
-    if x.is_nan() || !(-1.0..=1.0).contains(&x) {
-        return f64::NAN;
-    }
-    2.0 * atan_certified(sqrt_f64(1.0 - x) / sqrt_f64(1.0 + x))
+fma_dispatch! {
+    /// `no_std` `acos(x)` for `|x| <= 1`, keeping double-double reduction residuals
+    /// through the arctangent table and rounding once (`<= 0.501 ULP`).
+    pub fn acos_certified(x: f64) -> f64 => acos_inline;
 }
 
 // ============================================================================

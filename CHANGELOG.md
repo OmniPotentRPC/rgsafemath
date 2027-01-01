@@ -12,6 +12,11 @@ All notable changes to `rgsafemath` will be documented in this file.
   The bits stay the same.
 
 ### Fixed
+- A CPU that loses its AMX registers during a matrix product can return
+  incorrect sums. Each tile product carries a marker. If the marker changes,
+  the library recomputes the affected sums with vector instructions and
+  stops using AMX in that process. The AMX implementation in
+  `integrations/gpu_ozaki` also checks the marker.
 - Interval operations step to the adjacent binary64 value even when the
   caller compiles with Clang and fast math. The lower and upper bounds
   then enclose the exact result for the tested sums and products.
@@ -118,19 +123,6 @@ All notable changes to `rgsafemath` will be documented in this file.
   `VerifiedSystem::refine_queries` exposes the query ledger in `gpu_ozaki`.
 
 ### Fixed
-- Exact products on CPUs with Intel AMX are right when the system loses the AMX registers.
-  Versions 0.24.0 and 0.25.0 return wrong numbers then, without an error.
-  This happens on virtual machines that resume from a snapshot without the register `IA32_XFD`.
-  A signal or another thread on the same CPU is enough there.
-  `exact_gemm`, `ozaki2_gemm`, the output lattice products and `factor_ozaki_adaptive` use AMX.
-  Each AMX product now checks a marker of its own.
-  If the marker is lost, vector instructions compute the product again.
-  The process uses no AMX after that.
-  Without an update, choose the backend `bounded_limbs` in `exact_gemm`.
-  It is `BoundedLimb` in Rust and `1` in C, and it uses no AMX.
-  The other functions have no such choice, but the library in version 0.23.0 has no AMX code.
-- The AMX program in `integrations/gpu_ozaki` has the same check.
-  Its older versions, also those before 0.24.0, have no check.
 - `frame_kabsch_rotation` is accurate when its two largest eigenvalues are close.
   A mirror image and a line of points have such a pair.
   The eigenvalue of a mirror image was off by up to 1 percent.

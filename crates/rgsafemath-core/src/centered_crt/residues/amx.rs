@@ -394,7 +394,9 @@ pub(super) mod tests {
         is_allowed_again();
         LOSE.set(Some(skip));
         let out = work();
-        LOSE.set(None);
+        if LOSE.replace(None).is_none() && skip == 0 {
+            std::eprintln!("AMX marker changed on the first tile product");
+        }
         out
     }
 

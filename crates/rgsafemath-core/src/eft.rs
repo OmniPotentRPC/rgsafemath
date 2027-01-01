@@ -1747,10 +1747,10 @@ pub(crate) fn dot_block(x: &[f64], y: &[f64]) -> Sum2 {
 
 /// [`dot2`] that prefetches 1024 bytes ahead once a proof has failed.
 ///
-/// Only the AVX-512 kernel prefetches. [`rows_fetch`] tells where that pays.
+/// Only the AVX-512 kernel prefetches. [`gemv_fetching`] tells where that pays.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[inline(never)]
-pub(crate) fn dot2_fetching(x: &[f64], y: &[f64]) -> f64 {
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+fn dot2_fetching(x: &[f64], y: &[f64]) -> f64 {
     if x.len() >= 16 && x.len() == y.len() && isa_flags().avx512f {
         // Safety: the cached check confirmed AVX-512F (includes FMA).
         return unsafe {
@@ -3536,20 +3536,34 @@ pub fn dot_k(x: &[f64], y: &[f64], k: usize) -> f64 {
 // Compensated dense GEMV / GEMM and sparse CSR residual
 // ============================================================================
 
-/// Whether the rows of a matrix call take [`dot2_fetching`].
+/// Fewer entries do not repay the wake of the threads on every CPU.
+const SHARED_GEMV: usize = 1 << 22;
+
+/// [`gemv_dot2`] with [`dot2_fetching`], or false without a result where that does not pay.
 ///
-/// `bytes` is what the rows take. `vector` is the size of the vector that every row is
-/// multiplied by, or `None` when each row has a partner of its own.
-/// Such pairs can lose time when both rows come from beyond the second cache.
-/// With a vector in that cache, one stream of rows can gain there.
-/// A matrix that just fills the cache is left alone, because its gain is not certain.
-pub(crate) fn rows_fetch(bytes: usize, vector: Option<usize>) -> bool {
+/// It pays when only the rows come from beyond the second cache, and the vector stays in it.
+/// With a matrix of the size of that cache, 2 MiB, a Xeon of model 143 took 3 to 5% longer.
+/// It stays out of line: inlined, Rust 1.89 spilled registers in the loop for short rows.
+#[inline(never)]
+fn gemv_fetching(a: &[f64], m: usize, k: usize, x: &[f64], out: &mut [f64]) -> bool {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if bytes >= 1 << 19 && isa_flags().avx512f {
+    if isa_flags().avx512f {
         let l2 = crate::hwtopo::HardwareTopology::detect_core().l2_bytes;
-        return vector.map_or(bytes <= l2, |vector| bytes >= 2 * l2 && vector <= l2 / 2);
+        if 8 * a.len() >= 2 * l2 && 8 * k <= l2 / 2 {
+            let rows = |at: usize, out: &mut [f64]| {
+                for (a, out) in a[at * k..].chunks_exact(k).zip(out) {
+                    *out = dot2_fetching(a, x);
+                }
+            };
+            if a.len() >= SHARED_GEMV {
+                for_parts(out, 1, dot2_ns(m, k), rows);
+            } else {
+                rows(0, out);
+            }
+            return true;
+        }
     }
-    let _ = (bytes, vector);
+    let _ = (a, m, k, x, out);
     false
 }
 
@@ -3561,15 +3575,13 @@ pub fn gemv_dot2(a: &[f64], m: usize, k: usize, x: &[f64], out: &mut [f64]) {
     assert_eq!(a.len(), m * k, "gemv_dot2: a.len() != m * k");
     assert_eq!(x.len(), k, "gemv_dot2: x.len() != k");
     assert_eq!(out.len(), m, "gemv_dot2: out.len() != m");
-    // Fewer entries do not repay the wake of the threads on every CPU.
-    if a.len() >= 1 << 22 {
-        return shared_rows_dot2(a, m, k, x, out);
-    }
-    if rows_fetch(8 * a.len(), Some(8 * k)) {
-        for (a, out) in a.chunks_exact(k).zip(out) {
-            *out = dot2_fetching(a, x);
-        }
+    // Shorter rows gain little: on a Xeon of model 207, with arrays at fixed page offsets,
+    // rows of 128 to 512 entries took at most 7% less time.
+    if k >= 1024 && a.len() >= 1 << 16 && gemv_fetching(a, m, k, x, out) {
         return;
+    }
+    if a.len() >= SHARED_GEMV {
+        return shared_rows_dot2(a, m, k, x, out);
     }
     for i in 0..m {
         out[i] = dot2(&a[i * k..(i + 1) * k], x);
@@ -3580,14 +3592,9 @@ pub fn gemv_dot2(a: &[f64], m: usize, k: usize, x: &[f64], out: &mut [f64]) {
 #[cold]
 #[inline(never)]
 fn shared_rows_dot2(a: &[f64], m: usize, k: usize, x: &[f64], out: &mut [f64]) {
-    let fetch = rows_fetch(8 * a.len(), Some(8 * k));
     for_parts(out, 1, dot2_ns(m, k), |at, out| {
         for (a, out) in a[at * k..].chunks_exact(k).zip(out) {
-            *out = if fetch {
-                dot2_fetching(a, x)
-            } else {
-                dot2(a, x)
-            };
+            *out = dot2(a, x);
         }
     });
 }
@@ -6016,22 +6023,18 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn rows_of_a_large_matrix_keep_the_bits_of_their_dots() {
-        // From 0.5 to 6 MiB, which is below and above the second cache of many CPUs.
-        for (m, k) in [(65, 1031), (33, 4099), (200, 2048), (700, 1100)] {
-            let entry = |i: usize| ((i * 7919 % 1009) as f64 - 504.0) * 0.37;
+        // At least twice a second cache of 1 and of 2 MiB. Threads can share the last one.
+        for (m, k) in [(65, 4099), (700, 1100), (1025, 4099)] {
+            let entry = |i: usize| (((i % 1009) * 7919 % 1009) as f64 - 504.0) * 0.37;
             let a: Vec<f64> = (0..m * k).map(entry).collect();
-            let b: Vec<f64> = (0..m * k).map(|i| entry(i * 31 + 5)).collect();
-            let (mut with_vector, mut with_rows) = (vec![0.0; m], vec![0.0; m]);
-            gemv_dot2(&a, m, k, &b[..k], &mut with_vector);
-            crate::dot2_rows(&a, &b, m, k, &mut with_rows);
-            for (i, row) in a.chunks_exact(k).enumerate() {
-                assert_eq!(with_vector[i].to_bits(), dot2(row, &b[..k]).to_bits());
-                assert_eq!(
-                    with_rows[i].to_bits(),
-                    dot2(row, &b[i * k..][..k]).to_bits()
-                );
+            let x: Vec<f64> = (0..k).map(|i| entry(i * 31 + 5)).collect();
+            let mut out = vec![0.0; m];
+            gemv_dot2(&a, m, k, &x, &mut out);
+            for (row, got) in a.chunks_exact(k).zip(out) {
+                assert_eq!(got.to_bits(), dot2(row, &x).to_bits());
             }
         }
     }

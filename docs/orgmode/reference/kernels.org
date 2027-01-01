@@ -1391,14 +1391,13 @@ A chunk that fails that proof returns to Knuth's two-sum.
 The step looks at the proof after 32, 128 and 512 entries of a chunk.
 It stops there when the products so far rule the proof out.
 Rounding at the limit can leave the stop to a later look.
-In a large matrix, =gemv_dot2= and =dot2_rows= then prefetch 1024 bytes ahead.
-=gemv_dot2= does so for a matrix of at least twice the second cache of a core.
-Its vector then takes at most half of that cache.
-=dot2_rows= does so when its matrices together take at least 512 KiB.
-They also have to fit in that cache.
-Rows of fewer than 16 entries do not prefetch.
+In a large matrix, =gemv_dot2= then prefetches 1024 bytes ahead.
+The matrix takes at least 512 KiB and at least twice the second cache of a core.
+Its vector takes at most half of that cache.
+Rows of fewer than 1024 entries do not prefetch.
 No argument turns this prefetch off.
-A single =dot2= does not prefetch, and =dot2_tuned= only with =prefetch_bytes=.
+=dot2= and =dot2_rows= do not prefetch.
+=dot2_tuned= does so only with =prefetch_bytes=.
 =ReduceProof::Knuth= still selects that two-sum tail.
 The default proof uses the proved tail and honors a non-default prefix.
 The dominating dot uses that proved tail and honors the prefix.

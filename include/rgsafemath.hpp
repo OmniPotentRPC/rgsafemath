@@ -703,6 +703,20 @@ static inline bool f64_inf(double v) noexcept {
     return (f64_bits(v) & 0x7fffffffffffffffULL) == 0x7ff0000000000000ULL;
 }
 
+// Fast-math can discard nextafter(x, infinity) under the assumption
+// that both operands are finite. Step in binary64 storage order instead.
+static inline double adjacent_f64(double x, bool upward) noexcept {
+    constexpr std::uint64_t sign = 0x8000000000000000ULL;
+    constexpr std::uint64_t inf = 0x7ff0000000000000ULL;
+    const auto bits = f64_bits(x);
+    const auto magnitude = bits & ~sign;
+    if (magnitude == 0) return f64_from_bits((upward ? 0 : sign) | 1);
+    if (magnitude > inf) return f64_from_bits(bits | 0x0008000000000000ULL);
+    const bool away = ((bits & sign) == 0) == upward;
+    if (magnitude == inf && away) return x;
+    return f64_from_bits(away ? bits + 1 : bits - 1);
+}
+
 /// Canonical Rust `f64::NAN` (`0x7ff8000000000000`).
 static inline double rust_nan() noexcept { return f64_from_bits(0x7ff8000000000000ull); }
 
@@ -4362,6 +4376,10 @@ public:
     double shift() const noexcept { return rgsafemath_spd_factor_shift(handle_.get()); }
     double log_det() const noexcept { return rgsafemath_spd_factor_log_det(handle_.get()); }
     double cond_one_norm() const noexcept { return rgsafemath_spd_factor_cond_one(handle_.get()); }
+    /// Upper bound of the 2-norm of `|L| |L^T|`.
+    double abs_product_bound() const noexcept {
+        return rgsafemath_spd_factor_abs_product_bound(handle_.get());
+    }
 
     /// `L` with zeros above the diagonal.
     std::vector<double> lower(int order) const {
@@ -4407,6 +4425,30 @@ public:
 
     static SpdFactor from_packed(const double *a_packed, std::size_t n, double shift = 0.0) {
         return from_packed(a_packed, n, &shift, 1);
+    }
+
+    /// Takes over a factor `L` that something else has made, such as `dpotrf` or a GPU.
+    ///
+    /// Only the lower triangle is read, and the shift is 0. A diagonal entry that is not finite
+    /// and positive throws `std::runtime_error`, any other bad entry `std::invalid_argument`.
+    static SpdFactor from_lower(const double *lower, std::size_t n, int order) {
+        rgsafemath_spd_factor *handle = nullptr;
+        std::size_t column = 0;
+        double value = 0.0;
+        const int32_t rc =
+            rgsafemath_spd_factor_from_lower(lower, n, order, &handle, &column, &value);
+        return taken_over(rc, handle, column, value);
+    }
+
+    /// `from_lower` for a row-major packed lower triangle of length `n * (n + 1) / 2`, as
+    /// `lower_packed` returns it.
+    static SpdFactor from_lower_packed(const double *lower_packed, std::size_t n) {
+        rgsafemath_spd_factor *handle = nullptr;
+        std::size_t column = 0;
+        double value = 0.0;
+        const int32_t rc =
+            rgsafemath_spd_factor_from_lower_packed(lower_packed, n, &handle, &column, &value);
+        return taken_over(rc, handle, column, value);
     }
 
     /// Appends `b` rows and columns in place. On error the factor is unchanged.
@@ -4478,6 +4520,20 @@ public:
 
 private:
     explicit SpdFactor(rgsafemath_spd_factor *handle) noexcept : handle_(handle) {}
+    static SpdFactor taken_over(
+        int32_t rc, rgsafemath_spd_factor *handle, std::size_t column, double value) {
+        if (rc == RGSAFEMATH_ERR_PIVOT) {
+            char text[128];
+            std::snprintf(
+                text, sizeof text,
+                "rgsafemath::SpdFactor: entry %.17g of column %zu on the diagonal is not finite and "
+                "positive",
+                value, column);
+            rgsafemath::detail::fail_runtime(text);
+        }
+        detail::require_ok(rc, "rgsafemath::SpdFactor: invalid factor");
+        return SpdFactor(handle);
+    }
     struct Free {
         void operator()(rgsafemath_spd_factor *factor) const noexcept {
             rgsafemath_spd_factor_free(factor);

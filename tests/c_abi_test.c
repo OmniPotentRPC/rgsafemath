@@ -968,10 +968,47 @@ int main(void) {
               RGSAFEMATH_ERR_SHAPE);
         rgsafemath_spd_factor_free(factor);
 
-        const double ones[4] = {1.0, 1.0, 1.0, 1.0};
-        const double shifts[2] = {0.0, 3.0};
+        /* The same factor from elsewhere, with a NaN above its diagonal. */
+        const double lower[4] = {2.0, NAN, 1.0, 2.0};
+        const double lower_packed[3] = {2.0, 1.0, 2.0};
         size_t column = 9;
         double value = 1.0;
+        for (int packed = 0; packed < 2; ++packed) {
+            factor = NULL;
+            CHECK((packed ? rgsafemath_spd_factor_from_lower_packed(
+                                lower_packed, 2, &factor, NULL, NULL)
+                          : rgsafemath_spd_factor_from_lower(
+                                lower, 2, RGSAFEMATH_ORDER_ROW_MAJOR, &factor, NULL, NULL)) ==
+                  RGSAFEMATH_OK);
+            CHECK(rgsafemath_spd_factor_dim(factor) == 2);
+            CHECK(rgsafemath_spd_factor_solve(factor, b, x, 1, RGSAFEMATH_ORDER_COL_MAJOR) ==
+                  RGSAFEMATH_OK);
+            CHECK(x[0] == 1.5 && x[1] == 1.0);
+            CHECK(rgsafemath_spd_factor_cond_one(factor) == 3.0625);
+            /* The largest column sum is 3 and so is the largest row sum. */
+            const double bound = rgsafemath_spd_factor_abs_product_bound(factor);
+            CHECK(bound >= 9.0 && bound < 9.0 + 1e-14);
+            rgsafemath_spd_factor_free(factor);
+        }
+        const double negative[4] = {2.0, 0.0, 1.0, -2.0};
+        CHECK(rgsafemath_spd_factor_from_lower(
+                  negative, 2, RGSAFEMATH_ORDER_ROW_MAJOR, &factor, &column, &value) ==
+              RGSAFEMATH_ERR_PIVOT);
+        CHECK(factor == NULL && column == 1 && value == -2.0);
+        CHECK(rgsafemath_spd_factor_from_lower(
+                  lower, 2, RGSAFEMATH_ORDER_COL_MAJOR, &factor, NULL, NULL) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_spd_factor_from_lower(lower, 2, 2, &factor, NULL, NULL) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_spd_factor_from_lower_packed(NULL, 2, &factor, NULL, NULL) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_spd_factor_from_lower_packed(
+                  lower_packed, SIZE_MAX, &factor, NULL, NULL) == RGSAFEMATH_ERR_SHAPE);
+        CHECK(factor == NULL);
+        CHECK(isnan(rgsafemath_spd_factor_abs_product_bound(NULL)));
+
+        const double ones[4] = {1.0, 1.0, 1.0, 1.0};
+        const double shifts[2] = {0.0, 3.0};
         CHECK(rgsafemath_spd_factor_new(
                   ones, 2, RGSAFEMATH_ORDER_COL_MAJOR, shifts, 1, &factor, &column, &value) ==
               RGSAFEMATH_ERR_PIVOT);

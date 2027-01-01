@@ -104,8 +104,11 @@ from the C ABI representation of `rgsafemath_repro_acc_t`.
   can also use 64-bit sums. At 24 moduli,
   [paired24.hpp](integrations/gpu_ozaki/paired24.hpp) provides two-sum
   plans with 101-bit weights or 96-bit table entries.
+  [paired_coefficients.hpp](integrations/gpu_ozaki/paired_coefficients.hpp)
+  generates the same 96-bit entries from 504 bytes of coefficients,
+  or the 98-bit entries in the given order from 648 bytes.
   [triple24.hpp](integrations/gpu_ozaki/triple24.hpp) uses three sums
-  with 70-bit weights or 65-bit entries. Both headers take the residues
+  with 70-bit weights or 65-bit entries. These plans take the residues
   in the original order and return the full signed integer.
   [range24.hpp](integrations/gpu_ozaki/range24.hpp) uses 52 linear terms
   or 48 lookups when a bound on the dot product saves three range bits.
@@ -127,7 +130,7 @@ from the C ABI representation of `rgsafemath_repro_acc_t`.
   - Powers and roots: `pow_certified` with the special cases of C99, `hypot_certified`, and `cbrt_certified` (`0.501 ULP`).
   - Special: pole-free Mobius `(11, 11)` `erfcx_certified` (`0.510 ULP`) and its derivative `erfcx_deriv_certified` (`0.503 ULP`), `erfc_certified` (`0.511 ULP`, subnormal results included), `erf_certified` (`0.505 ULP`), `lambert_w0_certified` (`0.519 ULP`), `lambert_wm1_certified` (`0.509 ULP`), Kassam-Trefethen `phi1_certified` (`0.519 ULP`) and `phi2_certified` (`0.508 ULP`), IEEE 754-2019 `sinpi_certified` (`0.511 ULP`), `cospi_certified` (`0.511 ULP`), and fused `sincospi_certified`, `sinhc_pair_certified` (`sinh(x)/x` at `0.514 ULP` and `(x*cosh(x)-sinh(x))/x^3` at `0.510 ULP`), and Blanchard-Higham-Higham `log_add_exp_certified` and `log_sum_exp_certified`.
   - Statistics: `ln_gamma_certified` (`0.506 ULP`, next to its zeros at 1 and 2 too), `ln_beta_certified` (`0.501 ULP`), `beta_inc_certified`, which returns both tails of the incomplete beta function (`0.501 ULP` each), its inverse `beta_quantile_certified`, the quantile of the beta distribution (`0.501 ULP`), and `gamma_inc_certified`, which returns those of the incomplete gamma function (`0.502 ULP` each) and with them the tails of the gamma, chi-squared, and Poisson distributions. The Student t distribution for every real number of degrees of freedom has `student_t_cdf_certified` and `student_t_sf_certified` (`0.501 ULP`) and `student_t_quantile_certified` (`0.502 ULP`). The standard normal distribution has `normal_cdf_certified` and `normal_sf_certified` (`0.511 ULP`, down to subnormal tails), `normal_pdf_certified` (`0.502 ULP`), and the inverses `normal_quantile_certified` and `normal_isf_certified` (`0.508 ULP`). Rust, C11, and C++20 have them.
-- **Cholesky factor (`spd`, `no_std`):** `SpdFactor` factors a symmetric positive definite matrix in row-major or column-major order, with a shift of the diagonal or a list of shifts to try. Every inner product is compensated, so `|A - L L^T|` stays below 4 units of roundoff relative to the diagonal for every order up to `2^25`. A pivot that is not positive is an error with its column and its value, never a floor. The factor solves for several right-hand sides and gives the inverse, the log-determinant, and an estimate of the condition number. `proves_positive_definite` proves that every eigenvalue is positive, and `proves_noise_floor` checks an entrywise positive diagonal floor. Rust, C11, and C++20 have both.
+- **Cholesky factor (`spd`, `no_std`):** `SpdFactor` factors a symmetric positive definite matrix in row-major or column-major order, with a shift of the diagonal or a list of shifts to try. Every inner product is compensated, so `|A - L L^T|` stays below 4 units of roundoff relative to the diagonal for every order up to `2^25`. A pivot that is not positive is an error with its column and its value, never a floor. `from_lower` and `from_lower_packed` import an existing factor from LAPACK or a GPU. They check its entries and pivots. A residual against the original matrix is needed to verify its accuracy. The factor solves for several right-hand sides and gives the inverse, the log-determinant, and an estimate of the condition number. `proves_positive_definite` proves that every eigenvalue is positive, and `proves_noise_floor` checks an entrywise positive diagonal floor. Rust, C11, and C++20 expose these operations.
 - **Simpson rule (`simpson`, `no_std`):** `simpson_weights_certified` and `simpson_sum_certified` for equally spaced samples, with an even or an odd number of intervals. Every weight is within `0.501 ULP`, and the sum is rounded once. Rust has them.
 - **Double-double vectors (`double_double`, `no_std`):** `dd_axpy`, `dd_divide` and `dd_dot` for slices of pairs `[f64; 2]`, with AVX-512F and AVX2+FMA. Every element of a sum or a quotient comes from the accurate scalar algorithms of Joldes, Muller and Popescu, with the same bits at any place of the slice. Rust has them.
 - **Verification primitives:** Directed-rounding `Interval`, sums, products, quotients and roots rounded to one side (`outward`), `ErrorClass` error-budget algebra, and a zero-dependency infinite-precision dyadic-rational oracle (`exact_sum_f64`, `exact_dot_f64`) for property-based and MPFR-free ground-truth audits. Finite `Interval` `+`, `-`, `*`, `div_scalar`, and `square` each move an endpoint by at most 1 ULP, outward, on AVX-512F embedded rounding, on the portable residual path, and on `no_std`.
@@ -152,6 +155,26 @@ checks the rounding of each dot of the original binary64 rows. The C
 interface marks undecided entries. The C++17 `certified_gram` wrapper
 completes them with exact products. Both can use one extra byte matrix
 product to correct the input rounding error before checking the bounds.
+
+For the 24 byte-range moduli, choose the operation before the format.
+
+- [deferred_dot.hpp](integrations/gpu_ozaki/deferred_dot.hpp) keeps
+  the rounded dot and supports any later finite subtraction in 128
+  bits. For only the two finite neighbors of the rounded dot,
+  [adjacent_dot.hpp](integrations/gpu_ozaki/adjacent_dot.hpp) packs
+  four 118-bit records in 59 bytes.
+- [wire24.hpp](integrations/gpu_ozaki/wire24.hpp) combines complete
+  subtotals modulo the product in 23 bytes, or 183 bytes for eight
+  dots. The caller shares scales and checks the final range.
+- [compact24.hpp](integrations/gpu_ozaki/compact24.hpp) generates rounded
+  table entries from short coefficients. Construct a 256-column GPU
+  Gram workspace with `Reader::compact` to avoid the lookup table.
+- [word187.hpp](integrations/gpu_ozaki/word187.hpp) computes only the
+  final binary64 word. Its intermediate integer can differ by one.
+- [ordered256.cuh](integrations/gpu_ozaki/ordered256.cuh) matches the
+  host panel and substitution order for a dense Cholesky solve on a GPU.
+  Choose separate or fused rounding for the trailing updates. The result
+  still needs its own error bound.
 
 These contracts are separate from reproducible finite summation. The **2.00 Gelem/s** figure above is the v0.4.0 AVX-512 `repro_sum` measurement at `N = 65536`. The mixed-exponent comparison is `benchmarks/results/xsum_parity_9950x.json`.
 

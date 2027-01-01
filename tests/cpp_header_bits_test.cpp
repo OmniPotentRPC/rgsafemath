@@ -366,6 +366,27 @@ void double_double(Report &report) {
 
 void intervals(Report &report) {
     using rgsafemath::Interval;
+    // Compare encodings so that signed zeros and subnormals stay visible
+    // even if the calling program flushes small arithmetic results to zero.
+    const auto neighbours = [&report](std::uint64_t x, std::uint64_t down, std::uint64_t up) {
+        report.same("Interval down", Interval::down(from_bits(x)), from_bits(down));
+        report.same("Interval up", Interval::up(from_bits(x)), from_bits(up));
+    };
+    constexpr std::uint64_t sign = 0x8000000000000000ULL;
+    constexpr std::uint64_t inf = 0x7ff0000000000000ULL;
+    constexpr std::uint64_t one = 0x3ff0000000000000ULL;
+    neighbours(0, sign | 1, 1);
+    neighbours(sign, sign | 1, 1);
+    neighbours(1, 0, 2);
+    neighbours(sign | 1, sign | 2, sign);
+    neighbours(one, one - 1, one + 1);
+    neighbours(sign | one, sign | (one + 1), sign | (one - 1));
+    neighbours(inf - 1, inf - 2, inf);
+    neighbours(sign | (inf - 1), sign | inf, sign | (inf - 2));
+    neighbours(inf, inf - 1, inf);
+    neighbours(sign | inf, sign | inf, sign | (inf - 1));
+    constexpr std::uint64_t nan = 0x7ff8000000000042ULL;
+    neighbours(nan, nan, nan);
     Inputs in;
     const auto encloses = [&report](const Interval &r, double a, double b, bool product) {
         for (const double end : {r.lo, r.hi}) {

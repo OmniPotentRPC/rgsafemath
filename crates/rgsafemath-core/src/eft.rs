@@ -1745,6 +1745,27 @@ pub(crate) fn dot_block(x: &[f64], y: &[f64]) -> Sum2 {
     acc
 }
 
+/// [`dot2`] that prefetches 1024 bytes ahead once a proof has failed.
+///
+/// Only the AVX-512 kernel prefetches. [`gemv_fetching`] tells where that pays.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[inline(never)]
+fn dot2_fetching(x: &[f64], y: &[f64]) -> f64 {
+    if x.len() >= 16 && x.len() == y.len() && isa_flags().avx512f {
+        // Safety: the cached check confirmed AVX-512F (includes FMA).
+        return unsafe {
+            dot2_avx512_dominating::<false, { ProductFloor::DEFAULT as u8 }, 128>(
+                x,
+                y,
+                0,
+                0,
+                DOT_TWOSUM_PREFIX,
+            )
+        };
+    }
+    dot2(x, y)
+}
+
 /// The wide kernels reserve a large frame. Keeping that frame in its own
 /// function leaves the length-3 call on `dot2_seq`.
 #[inline(never)]
@@ -2591,9 +2612,10 @@ fn dot_chunk_proved(lane_min: f64, prod_max: f64, steps: usize, same_sign: bool)
 /// A chunk that fails is added with Knuth's two-sum, and so is the rest.
 /// Looks after 32, 128 and 512 entries stop a chunk early when its products so far rule
 /// out the proof, apart from rounding at the limit.
+/// After a failed proof, the kernel prefetches `AHEAD` entries ahead. Zero is no prefetch.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
-unsafe fn dot2_avx512_dominating<const ON: bool, const FLOOR: u8>(
+unsafe fn dot2_avx512_dominating<const ON: bool, const FLOOR: u8, const AHEAD: usize>(
     x: &[f64],
     y: &[f64],
     ahead: usize,
@@ -2601,12 +2623,12 @@ unsafe fn dot2_avx512_dominating<const ON: bool, const FLOOR: u8>(
     twosum_prefix: usize,
 ) -> f64 {
     use core::arch::x86_64::{
-        __m512d, __m512i, __mmask8, _CMP_NEQ_UQ, _mm512_add_pd, _mm512_and_si512,
-        _mm512_castpd_si512, _mm512_cmp_pd_mask, _mm512_cmpeq_epi64_mask, _mm512_cmpgt_epu64_mask,
-        _mm512_fmsub_pd, _mm512_loadu_pd, _mm512_max_epu64, _mm512_min_epu64, _mm512_mul_pd,
-        _mm512_or_si512, _mm512_reduce_max_epu64, _mm512_reduce_min_epu64, _mm512_set1_epi64,
-        _mm512_setzero_pd, _mm512_setzero_si512, _mm512_sub_epi64, _mm512_sub_pd,
-        _mm512_test_epi64_mask, _mm512_xor_si512,
+        __m512d, __m512i, __mmask8, _CMP_NEQ_UQ, _MM_HINT_T0, _mm_prefetch, _mm512_add_pd,
+        _mm512_and_si512, _mm512_castpd_si512, _mm512_cmp_pd_mask, _mm512_cmpeq_epi64_mask,
+        _mm512_cmpgt_epu64_mask, _mm512_fmsub_pd, _mm512_loadu_pd, _mm512_max_epu64,
+        _mm512_min_epu64, _mm512_mul_pd, _mm512_or_si512, _mm512_reduce_max_epu64,
+        _mm512_reduce_min_epu64, _mm512_set1_epi64, _mm512_setzero_pd, _mm512_setzero_si512,
+        _mm512_sub_epi64, _mm512_sub_pd, _mm512_test_epi64_mask, _mm512_xor_si512,
     };
 
     #[inline(always)]
@@ -2722,6 +2744,13 @@ unsafe fn dot2_avx512_dominating<const ON: bool, const FLOOR: u8>(
     while i + 16 <= aligned {
         if !speculating {
             unsafe {
+                if AHEAD != 0 {
+                    // An address past the end is harmless, and in a matrix it is the next row.
+                    for k in [i + AHEAD, i + AHEAD + 8] {
+                        _mm_prefetch::<_MM_HINT_T0>(px.wrapping_add(k) as *const i8);
+                        _mm_prefetch::<_MM_HINT_T0>(py.wrapping_add(k) as *const i8);
+                    }
+                }
                 serial_prefetch::<ON>(px, i, ahead, n, hint);
                 serial_prefetch::<ON>(px, i + 8, ahead, n, hint);
                 serial_prefetch::<ON>(py, i, ahead, n, hint);
@@ -3076,36 +3105,43 @@ unsafe fn dot2_avx512_with_floor<const ON: bool>(
             ProductFloor::Magnitude => dot2_avx512_dominating::<
                 ON,
                 { ProductFloor::Magnitude as u8 },
+                0,
             >(x, y, ahead, hint, twosum_prefix),
-            ProductFloor::Mask => dot2_avx512_dominating::<ON, { ProductFloor::Mask as u8 }>(
+            ProductFloor::Mask => dot2_avx512_dominating::<ON, { ProductFloor::Mask as u8 }, 0>(
                 x,
                 y,
                 ahead,
                 hint,
                 twosum_prefix,
             ),
-            ProductFloor::Rescan => dot2_avx512_dominating::<ON, { ProductFloor::Rescan as u8 }>(
-                x,
-                y,
-                ahead,
-                hint,
-                twosum_prefix,
-            ),
-            ProductFloor::Repair => dot2_avx512_dominating::<ON, { ProductFloor::Repair as u8 }>(
-                x,
-                y,
-                ahead,
-                hint,
-                twosum_prefix,
-            ),
-            ProductFloor::Dropped => dot2_avx512_dominating::<ON, { ProductFloor::Dropped as u8 }>(
-                x,
-                y,
-                ahead,
-                hint,
-                twosum_prefix,
-            ),
-            ProductFloor::Bits => dot2_avx512_dominating::<ON, { ProductFloor::Bits as u8 }>(
+            ProductFloor::Rescan => {
+                dot2_avx512_dominating::<ON, { ProductFloor::Rescan as u8 }, 0>(
+                    x,
+                    y,
+                    ahead,
+                    hint,
+                    twosum_prefix,
+                )
+            }
+            ProductFloor::Repair => {
+                dot2_avx512_dominating::<ON, { ProductFloor::Repair as u8 }, 0>(
+                    x,
+                    y,
+                    ahead,
+                    hint,
+                    twosum_prefix,
+                )
+            }
+            ProductFloor::Dropped => {
+                dot2_avx512_dominating::<ON, { ProductFloor::Dropped as u8 }, 0>(
+                    x,
+                    y,
+                    ahead,
+                    hint,
+                    twosum_prefix,
+                )
+            }
+            ProductFloor::Bits => dot2_avx512_dominating::<ON, { ProductFloor::Bits as u8 }, 0>(
                 x,
                 y,
                 ahead,
@@ -3124,7 +3160,7 @@ unsafe fn dot2_avx512(x: &[f64], y: &[f64]) -> f64 {
     // The floor is [`ProductFloor::DEFAULT`].
     // Safety: the caller confirmed AVX-512F.
     unsafe {
-        dot2_avx512_dominating::<false, { ProductFloor::DEFAULT as u8 }>(
+        dot2_avx512_dominating::<false, { ProductFloor::DEFAULT as u8 }, 0>(
             x,
             y,
             0,
@@ -3500,6 +3536,37 @@ pub fn dot_k(x: &[f64], y: &[f64], k: usize) -> f64 {
 // Compensated dense GEMV / GEMM and sparse CSR residual
 // ============================================================================
 
+/// Fewer entries do not repay the wake of the threads on every CPU.
+const SHARED_GEMV: usize = 1 << 22;
+
+/// [`gemv_dot2`] with [`dot2_fetching`], or false without a result where that does not pay.
+///
+/// It pays when only the rows come from beyond the second cache, and the vector stays in it.
+/// With a matrix of the size of that cache, 2 MiB, a Xeon of model 143 took 3 to 5% longer.
+/// It stays out of line: inlined, Rust 1.89 spilled registers in the loop for short rows.
+#[inline(never)]
+fn gemv_fetching(a: &[f64], m: usize, k: usize, x: &[f64], out: &mut [f64]) -> bool {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if isa_flags().avx512f {
+        let l2 = crate::hwtopo::HardwareTopology::detect_core().l2_bytes;
+        if 8 * a.len() >= 2 * l2 && 8 * k <= l2 / 2 {
+            let rows = |at: usize, out: &mut [f64]| {
+                for (a, out) in a[at * k..].chunks_exact(k).zip(out) {
+                    *out = dot2_fetching(a, x);
+                }
+            };
+            if a.len() >= SHARED_GEMV {
+                for_parts(out, 1, dot2_ns(m, k), rows);
+            } else {
+                rows(0, out);
+            }
+            return true;
+        }
+    }
+    let _ = (a, m, k, x, out);
+    false
+}
+
 /// Compensated row-major dense matrix-vector product `y = A * x` via SIMD [`dot2`].
 ///
 /// `a` has shape `m x k` (row-major), `x` has length `k`, `out` has length `m`. Threads of the
@@ -3508,8 +3575,12 @@ pub fn gemv_dot2(a: &[f64], m: usize, k: usize, x: &[f64], out: &mut [f64]) {
     assert_eq!(a.len(), m * k, "gemv_dot2: a.len() != m * k");
     assert_eq!(x.len(), k, "gemv_dot2: x.len() != k");
     assert_eq!(out.len(), m, "gemv_dot2: out.len() != m");
-    // Fewer entries do not repay the wake of the threads on every CPU.
-    if a.len() >= 1 << 22 {
+    // Shorter rows gain little: on a Xeon of model 207, with arrays at fixed page offsets,
+    // rows of 128 to 512 entries took at most 7% less time.
+    if k >= 1024 && a.len() >= 1 << 16 && gemv_fetching(a, m, k, x, out) {
+        return;
+    }
+    if a.len() >= SHARED_GEMV {
         return shared_rows_dot2(a, m, k, x, out);
     }
     for i in 0..m {
@@ -5944,9 +6015,26 @@ mod tests {
                     };
                     *v *= scale;
                     let want = unsafe { dot2_avx512_twosum::<false>(&x, &y, 0, 0) };
-                    let got = dot2(&x, &y);
-                    assert_eq!(got.to_bits(), want.to_bits(), "n={n} at={at} scale={scale}");
+                    for got in [dot2(&x, &y), dot2_fetching(&x, &y)] {
+                        assert_eq!(got.to_bits(), want.to_bits(), "n={n} at={at} scale={scale}");
+                    }
                 }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rows_of_a_large_matrix_keep_the_bits_of_their_dots() {
+        // At least twice a second cache of 1 and of 2 MiB. Threads can share the last one.
+        for (m, k) in [(65, 4099), (700, 1100), (1025, 4099)] {
+            let entry = |i: usize| (((i % 1009) * 7919 % 1009) as f64 - 504.0) * 0.37;
+            let a: Vec<f64> = (0..m * k).map(entry).collect();
+            let x: Vec<f64> = (0..k).map(|i| entry(i * 31 + 5)).collect();
+            let mut out = vec![0.0; m];
+            gemv_dot2(&a, m, k, &x, &mut out);
+            for (row, got) in a.chunks_exact(k).zip(out) {
+                assert_eq!(got.to_bits(), dot2(row, &x).to_bits());
             }
         }
     }

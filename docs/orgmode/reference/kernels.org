@@ -189,6 +189,19 @@ The proof is =proves_positive_definite=.
 | 200 | 0.77 ms | 1.33 ms | 43.2 us | 46.1 us | 0.44 ms |
 | 400 | 5.53 ms | 11.3 ms | 110 us | 191 us | 2.98 ms |
 
+This table compares =SpdFactor= with =dpotrf=, =dpotrs= and =dtrtrs= of OpenBLAS
+0.3.26, on one core of a Xeon with AVX-512.
+A time is the median of 15 interleaved rounds.
+The last two rows have as many right-hand sides as the matrix has rows.
+The input is row-major, and the times of LAPACK include the change of order.
+
+| Work | 10 rows | LAPACK | 100 rows | LAPACK | 1000 rows | LAPACK |
+|------+---------+--------+----------+--------+-----------+--------|
+| Factor | 0.89 us | 0.39 us | 71.5 us | 36.9 us | 43.3 ms | 16.4 ms |
+| Solution | 0.42 us | 0.29 us | 7.75 us | 5.42 us | 684 us | 653 us |
+| Solutions | 2.02 us | 1.24 us | 373 us | 198 us | 290 ms | 75.8 ms |
+| Half solutions | 1.09 us | 0.73 us | 212 us | 129 us | 137 ms | 45.4 ms |
+
 The bounds for the residual of the factor and for the residual of a solution do
 not grow with the order.
 With ordinary products both are proportional to it.
@@ -1391,6 +1404,13 @@ A chunk that fails that proof returns to Knuth's two-sum.
 The step looks at the proof after 32, 128 and 512 entries of a chunk.
 It stops there when the products so far rule the proof out.
 Rounding at the limit can leave the stop to a later look.
+In a large matrix, =gemv_dot2= then prefetches 1024 bytes ahead.
+The matrix takes at least 512 KiB and at least twice the second cache of a core.
+Its vector takes at most half of that cache.
+Rows of fewer than 1024 entries do not prefetch.
+No argument turns this prefetch off.
+=dot2= and =dot2_rows= do not prefetch.
+=dot2_tuned= does so only with =prefetch_bytes=.
 =ReduceProof::Knuth= still selects that two-sum tail.
 The default proof uses the proved tail and honors a non-default prefix.
 The dominating dot uses that proved tail and honors the prefix.

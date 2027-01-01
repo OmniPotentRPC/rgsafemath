@@ -1210,6 +1210,21 @@ int main() {
         CHECK(threw_gev([&] { (void)first.lower(SpdFactor::row_major); }, false));
         CHECK(threw_gev([&] { factor.solve(b, solution, 2, 7); }, false));
 
+        // The same factor from elsewhere, with a NaN above its diagonal.
+        const double lower[4] = {2.0, nan, 1.0, 2.0};
+        const double bad[4] = {2.0, nan, 1.0, 0.0};
+        const SpdFactor taken = SpdFactor::from_lower(lower, 2, SpdFactor::row_major);
+        const SpdFactor unpacked = SpdFactor::from_lower_packed(taken.lower_packed().data(), 2);
+        for (const SpdFactor *other : {&taken, &unpacked}) {
+            CHECK(other->lower(SpdFactor::row_major) == factor.lower(SpdFactor::row_major));
+            CHECK(other->inverse() == factor.inverse());
+            CHECK(other->cond_one_norm() == 3.0625);
+            CHECK(other->abs_product_bound() == factor.abs_product_bound());
+        }
+        CHECK(threw_gev([&] { (void)SpdFactor::from_lower(bad, 2, SpdFactor::row_major); }, true));
+        CHECK(threw_gev([&] { (void)SpdFactor::from_lower(bad, 2, SpdFactor::col_major); }, false));
+        CHECK(threw_gev([&] { (void)SpdFactor::from_lower_packed(nullptr, 2); }, false));
+
         const double ones[4] = {1.0, 1.0, 1.0, 1.0};
         CHECK(threw_gev([&] { (void)SpdFactor(ones, 2, SpdFactor::row_major); }, true));
         CHECK(threw_gev([&] { (void)SpdFactor(nullptr, 2, SpdFactor::row_major); }, false));

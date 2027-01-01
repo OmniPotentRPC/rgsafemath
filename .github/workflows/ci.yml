@@ -579,3 +579,8 @@ jobs:
           export LFORTRAN="${HOME}/.local/lfortran/bin/lfortran"
           bash scripts/check_wasm_abi.sh
           grep -q 'Fortran rgsafemath tests PASSED' dist/pyodide-logs/fortran_wasm.txt
+      - name: Combine 183-bit messages and reject malformed inputs
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
+            -fno-sanitize-recover=all tests/wire24.cpp -o "$RUNNER_TEMP/wire24"
+          "$RUNNER_TEMP/wire24"

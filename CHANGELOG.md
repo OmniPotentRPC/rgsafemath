@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-31
+
 ### Changed
 - The inline rounding functions of `rgsafemath.hpp` take the rounding
   instruction of SSE4.1 and of 64-bit Arm.

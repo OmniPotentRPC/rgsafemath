@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define RGSM_GRAM_INLINE __host__ __device__ __forceinline__
@@ -50,6 +51,53 @@ inline int8_t byte(double v) {
   return int8_t(std::max(-128.0, std::min(127.0, std::nearbyint(v))));
 }
 
+namespace detail {
+struct Scaled {
+  double value;
+  bool tiny, valid;
+};
+
+// Return the exact scaled word, or reject a shift that discards a bit.
+// A nonzero magnitude below 2^-42 contributes one unit to the outward
+// error grid and zero to each integer plane. Keep that case separate
+// so a subnormal operand is never consumed by floating-point arithmetic.
+inline Scaled scaled(const double &x, int shift) {
+  constexpr u64 sign = u64{1} << 63, leading = u64{1} << 52;
+  u64 word;
+  static_assert(sizeof(word) == sizeof(x), "binary64 required");
+  std::memcpy(&word, &x, sizeof word);
+  int e = int((word & ~sign) >> 52);
+  if (e == 2047)
+    return {};
+  u64 significand = word & (leading - 1);
+  if (e) {
+    significand += leading;
+  } else {
+    if (!significand)
+      return {0., false, true};
+    e = 1;
+    while (significand < leading) {
+      significand <<= 1;
+      --e;
+    }
+  }
+  e += shift;
+  if (e >= 1023 + 92)
+    return {};
+  if (e <= 0) {
+    const int drop = 1 - e;
+    if (drop > 52 || (significand & ((u64{1} << drop) - 1)))
+      return {};
+  }
+  if (e < 1023 - 42)
+    return {0., true, true};
+  word = (word & sign) | (u64(e) << 52) | (significand - leading);
+  double y;
+  std::memcpy(&y, &word, sizeof y);
+  return {y, false, true};
+}
+} // namespace detail
+
 // In scaled units X = A + E, with A the nearest integer. U approximates
 // 256 E, V approximates 2^-power A. The subtractions are exact by Sterbenz
 // or involve a zero. Reject rows for which scaling loses information.
@@ -59,12 +107,10 @@ inline Row prepare(const double *x, std::int64_t stride, int n, int shift,
     return {};
   double peak = 0;
   for (int j = 0; j < n; ++j) {
-    const double value = x[j * stride];
-    const double y = std::ldexp(value, shift);
-    if (!std::isfinite(y) || std::abs(y) >= 0x1p92 ||
-        std::ldexp(y, -shift) != value)
+    const auto scaled = detail::scaled(x[j * stride], shift);
+    if (!scaled.valid)
       return {};
-    peak = std::max(peak, std::abs(std::nearbyint(y)));
+    peak = std::max(peak, std::abs(std::nearbyint(scaled.value)));
   }
   int e = 0;
   std::frexp(peak, &e);
@@ -74,7 +120,16 @@ inline Row prepare(const double *x, std::int64_t stride, int n, int shift,
   const int grid = std::max(14, e - 52);
   u128 aa = 0, ee = 0, at = 0, et = 0, eh = 0;
   for (int j = 0; j < n; ++j) {
-    const double y = std::ldexp(x[j * stride], shift);
+    const auto scaled = detail::scaled(x[j * stride], shift);
+    if (scaled.tiny) {
+      ++ee;
+      if (u && v) {
+        u[j] = v[j] = 0;
+        ++et;
+      }
+      continue;
+    }
+    const double y = scaled.value;
     const double a = std::nearbyint(y);
     const double r = y - a;
     aa += square_up(a, -grid);

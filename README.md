@@ -104,8 +104,11 @@ from the C ABI representation of `rgsafemath_repro_acc_t`.
   can also use 64-bit sums. At 24 moduli,
   [paired24.hpp](integrations/gpu_ozaki/paired24.hpp) provides two-sum
   plans with 101-bit weights or 96-bit table entries.
+  [paired_coefficients.hpp](integrations/gpu_ozaki/paired_coefficients.hpp)
+  generates the same 96-bit entries from 504 bytes of coefficients,
+  or the 98-bit entries in the given order from 648 bytes.
   [triple24.hpp](integrations/gpu_ozaki/triple24.hpp) uses three sums
-  with 70-bit weights or 65-bit entries. Both headers take the residues
+  with 70-bit weights or 65-bit entries. These plans take the residues
   in the original order and return the full signed integer.
   [range24.hpp](integrations/gpu_ozaki/range24.hpp) uses 52 linear terms
   or 48 lookups when a bound on the dot product saves three range bits.

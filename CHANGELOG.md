@@ -10,6 +10,12 @@ All notable changes to `rgsafemath` will be documented in this file.
   pivots. The caller can then verify the residual against the input matrix.
   `abs_product_bound` bounds the 2-norm of `|L| |L^T|`. Rust, C and C++
   expose all three operations.
+- `paired_coefficients.hpp` generates the 96-bit and 98-bit table
+  contributions from 36 weights and 36 short corrections. The coefficients
+  occupy 504 and 648 bytes, respectively, apart from plan metadata.
+- `round24::AdjacentDot` packs four rounded dots and the two subtractions
+  at each dot's finite neighbors into 59 bytes. Use `DeferredDot` for a
+  later subtraction at any other entry.
 - `wire24.hpp` combines 24-channel subtotals modulo their product in
   23-byte messages. Eight messages pack into 183 bytes. The decoder
   rejects noncanonical fields and rounds once at the shared scale.

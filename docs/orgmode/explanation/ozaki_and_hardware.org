@@ -1065,8 +1065,9 @@ build/word187
 The paired test compares every signed contribution with the stored
 table. It recomputes both digit peaks and checks the three magnitude
 words and the sign against a wider plan. With the supplement, pass
-=integers.txt=, =frequency.txt= and =nearest.txt= from the proof
-directory to add the exact integer and scaled rounding controls.
+=integers.txt=, =frequency.txt=, =nearest.txt= and =paired.txt= from
+the proof directory to add the exact integer, scaled rounding and
+three-product controls.
 
 #+BEGIN_SRC bash
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
@@ -1084,8 +1085,20 @@ c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
 build/wire24
 #+END_SRC
 
-For the two neighboring entries, set =vectors= to =adjacent.txt= from
-the numerical supplement. Each line gives seven hexadecimal words.
+The standalone neighbor test checks both signs at every binary64
+exponent. For each dot it packs the record, unpacks it and compares
+both answers with fresh exact sums of the entry and the negated
+products. The smallest exact product moves a tie in either direction.
+
+#+BEGIN_SRC bash
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -ffp-contract=off \
+  -fsanitize=undefined -fno-sanitize-recover=all -Iinclude \
+  tests/adjacent_exact.cpp -o build/adjacent_exact
+build/adjacent_exact
+#+END_SRC
+
+For a second check, set =vectors= to =adjacent.txt= from the numerical
+supplement. Each line gives seven hexadecimal words.
 The first three form \(a+b+c/4\). The next three specify the rounded
 sum and answers at the lower and upper neighbors. The last gives the
 number of admissible indices.

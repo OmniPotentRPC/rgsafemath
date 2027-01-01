@@ -814,7 +814,7 @@ terms.
 the same input checks and rounding rule.
 
 Choose the default reader when constructing the workspace. For instance,
-=panels::Gram gram(n, stream, panels::Reader::compact)= allocates no
+=p::Gram gram(n, stream, p::Reader::compact)= allocates no
 device lookup table. Pass the operation to =enqueue= and omit its last
 reader argument to use this default. An explicit choice of =fixed= or
 =adaptive= prepares a cached table on its first use. This includes
@@ -842,6 +842,62 @@ build/fused256
 Set =arch= for the target GPU.
 The tests in =tests/gram256.cu= use the same build options and check the other
 two operations.
+
+** Keeping the arithmetic order through a solve
+
+A reproducible Gram update consumes two fixed rows.
+Changing the factorization of the diagonal block or the triangular solve
+can change the rows passed to the next update.
+=OrderedCholesky= fixes those operations to the order in
+=rgsafemath_covariance.hpp= for a dense real matrix and one right hand side.
+
+#+BEGIN_SRC cpp
+#include "integrations/gpu_ozaki/ordered256.cuh"
+
+int solve(int n, double *a, int ld, double *b, cudaStream_t stream) {
+  namespace p = rgsm::round24::panel256;
+  p::OrderedCholesky plan(n, stream);
+  return plan.solve(n, a, ld, b, p::Operation::fused);
+}
+#+END_SRC
+
+Provide the lower triangle of a positive definite matrix in column-major
+device storage and a disjoint device vector of length \(n\).
+The leading dimension is at least \(n\), and \(n\) times the leading
+dimension must fit in a signed 32-bit integer.
+The plan accepts orders from one to its capacity, at most 9712.
+Above 256 it reserves a =Gram= workspace for the capacity minus 256.
+The default reader is =compact=. An optional third constructor argument
+selects another =Reader=.
+
+A panel contains at most 256 columns. For each entry, visit the preceding
+columns in increasing order and round the product and subtraction separately.
+Take the rounded square root on the diagonal. Below it multiply by the
+rounded reciprocal of that root. The panel code uses explicit binary64
+rounding instructions on the device. The two substitutions use division
+and visit the contributing columns in increasing order in both directions.
+The trailing updates use =subtract= or =fused=, as specified above.
+Use round-to-nearest with ties to even, gradual underflow and no contraction
+for the matching host calculation.
+
+On success the lower triangle holds the factor and =b= holds the solution.
+The strict upper triangle and padding retain their input values.
+The call waits for the stream and returns the count of trailing entries
+completed by exact accumulation. A zero count says nothing about the
+forward error. Discard the partial results on an exception. Even a positive
+definite input can give a nonpositive pivot in finite precision.
+A pivot error reports its one-based position. Neither substitution tests
+whether the exact solution would round to the computed weights.
+
+#+BEGIN_SRC bash
+nvcc -std=c++17 -O3 -arch="$arch" --fmad=false -Xcompiler=-ffp-contract=off \
+  -Iinclude tests/ordered256.cu -lcublas -o build/ordered256
+build/ordered256
+#+END_SRC
+
+The host check forms each trailing update from unscaled binary64 products
+in an integer accumulator. It compares every entry of the factor, both
+solutions for the two rounding rules, and the unused regions of the arrays.
 
 ** Using a table in a device kernel
 

@@ -16,6 +16,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 - `panel256::Gram` supports `Reader::compact` for products and both
   subtraction rules. A compact or linear default allocates no device
   lookup table until the caller requests a tabulated reader.
+- `panel256::OrderedCholesky` uses a fixed panel and substitution order
+  on the device, with a choice of separate and fused Gram updates.
 
 ### Changed
 - `gemv_dot2` with AVX-512 prefetches the rows of a large matrix after a failed

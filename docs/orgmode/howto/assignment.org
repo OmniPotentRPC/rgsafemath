@@ -5,12 +5,10 @@ The cost buffer is row-major, with =rows= rows and =columns= columns.
 The solver matches =min(rows, columns)= pairs.
 =rgsafemath_core::frameops= also returns the full Horn spectrum of a 3 by 3
 covariance.
-The calls below use the signatures of this release.
-@@rst::cite:`goswamiAnnealGlobalOptimization2026`@@ records the square
-permutations, ties included.
-=Guard::Preserve= returns those permutations.
-@@rst::cite:`goswamiAdaptivePruningGaussian2026`@@ sums a Wasserstein-1 distance
-inside each atom type, which is this matching.
+The calls below use the signatures of this release. @@rst::cite:`goswamiAnnealGlobalOptimization2026`@@
+records the square permutations, ties included.
+=Guard::Preserve= returns those permutations. @@rst::cite:`goswamiAdaptivePruningGaussian2026`@@
+sums a Wasserstein-1 distance inside each atom type, which is this matching.
 
 * Add the crate
 
@@ -349,12 +347,9 @@ convention.
 =signed_singular_values= returns three numbers =s0=, =s1=, and =s2= with =s0= at
 least =s1= and =s1= at least =s2=.
 =s2= is negative when the determinant of =H= is negative.
-The eigenvalue of each quaternion is =trace(H R)=, in the units of =H=.
-@@rst::cite:`hornClosedFormAbsoluteOrientation1987`@@ builds that symmetric
-matrix.
-@@rst::cite:`kabschSolutionBestRotation1976`@@ is the rotation that brings the
-rows =b_i R= onto the rows =a_i=.
-@@rst::cite:`theobaldQuaternionCharacteristicPolynomial2005`@@ is the
-characteristic polynomial of the same matrix.
+The eigenvalue of each quaternion is =trace(H R)=, in the units of =H=. @@rst::cite:`hornClosedFormAbsoluteOrientation1987`@@
+builds that symmetric matrix. @@rst::cite:`kabschSolutionBestRotation1976`@@ is
+the rotation that brings the rows =b_i R= onto the rows =a_i=. @@rst::cite:`theobaldQuaternionCharacteristicPolynomial2005`@@
+is the characteristic polynomial of the same matrix.
 =frame_symmetric_eigen= uses cyclic Jacobi and the relative stopping rule of @@rst::cite:`demmelJacobiMethodMoreAccurate1992`@@.
 A subnormal block is scaled up by a power of two before those sweeps.

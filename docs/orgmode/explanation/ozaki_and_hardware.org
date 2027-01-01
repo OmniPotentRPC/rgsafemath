@@ -48,8 +48,8 @@ build/round_once
 
 The first example prints a zero numerator for the full fraction.
 The prefix of three moduli has product 15614208.
-Combining its fraction with the full fraction gives the scaled integer one
-and the binary64 answer =0x1p-118=.
+Combining its fraction with the full fraction gives the scaled integer one and
+the binary64 answer =0x1p-118=.
 
 The second example forms \((1,t)\cdot(1,-t)\) with \(t=2^{-44}\).
 The rows and all 24 integer channel sums stay the same for the two queries.
@@ -77,18 +77,21 @@ Here even exact integer recovery cannot repair rounding the dot too soon.
 
 ** What to send in a reduction
 
-Choose the two input scales before partitioning the terms. Each rank computes
-the 24 centered residues of its subtotal in the original order. The scale,
-moduli and channel order must agree across ranks. Keep partial products
-within the accumulator bound above. A rank can reduce its blocks modulo
-each channel before combining them.
+Choose the two input scales before partitioning the terms.
+Each rank computes the 24 centered residues of its subtotal in the original
+order.
+The scale, moduli and channel order must agree across ranks.
+Keep partial products within the accumulator bound above.
+A rank can reduce its blocks modulo each channel before combining them.
 
 =wire24.hpp= represents the complete residue vector by the least nonnegative
-integer below \(P\), written in 23 bytes with the least significant byte
-first. The high bit must be zero. The decoder rejects all values at least
-\(P\), including some with the high bit clear. Construct the codec once.
-The following example merges two valid subtotals and rounds the result
-after applying a shared binary shift.
+integer below \(P\), written in 23 bytes with the least significant byte first.
+The high bit must be zero.
+The decoder rejects all values at least \(P\), including some with the high bit
+clear.
+Construct the codec once.
+The following example merges two valid subtotals and rounds the result after
+applying a shared binary shift.
 
 #+BEGIN_SRC cpp
 #include "wire24.hpp"
@@ -108,30 +111,36 @@ int main() {
 }
 #+END_SRC
 
-=combine= adds modulo \(P\), so the message for zero is the identity and
-every ordering and tree gives the same message. A malformed input to
-=encode= or =combine= gives an invalid message that propagates through
-the tree. Check the return value of =decode= or =rounded_bits= at the root.
-A valid message establishes only a residue class. The caller checks the
-range of the final dot and any input quantization error separately.
+=combine= adds modulo \(P\), so the message for zero is the identity and every
+ordering and tree gives the same message.
+A malformed input to =encode= or =combine= gives an invalid message that
+propagates through the tree.
+Check the return value of =decode= or =rounded_bits= at the root.
+A valid message establishes only a residue class.
+The caller checks the range of the final dot and any input quantization error
+separately.
 
-For eight independent dots, =pack= writes an array of eight =Message=
-objects into one =Block= of 183 bytes. The spare high bit of message
-\(j\), \(0\le j<7\), holds bit \(176+j\) of the last message.
-=unpack= restores the array. Both functions check every member before
-writing the output. Use a custom modular operation for an MPI reduction.
+For eight independent dots, =pack= writes an array of eight =Message= objects
+into one =Block= of 183 bytes.
+The spare high bit of message \(j\), \(0\le j<7\), holds bit \(176+j\) of the
+last message.
+=unpack= restores the array.
+Both functions check every member before writing the output.
+Use a custom modular operation for an MPI reduction.
 Adding corresponding bytes over MPI would lose carries.
 
-The full 183-bit field can be necessary even when the consumer asks
-only for one rounded word. For example, let \(R=P/2-1\), let the
-possible sums outside an edge fill \([-B,B]\), and let the transmitting
-subtree independently realize every integer in \([B-R,R-B]\).
-At scale one a binary64 rounding cell contains at most \(2^{129}+1\)
-integers in this domain. For \(B=2^{128}\) an adjacent pair of
-subtotals and all their translates cover \(2B+2\) integers, so at
-least one translate separates the pair. By monotonicity every two
-different subtotals can be distinguished. There are \(P-1-2B>2^{182}\)
-of them. This is a worst case for one deterministic message per edge.
+The full 183-bit field can be necessary even when the consumer asks only for one
+rounded word.
+For example, let \(R=P/2-1\), let the possible sums outside an edge fill
+\([-B,B]\), and let the transmitting subtree independently realize every integer
+in \([B-R,R-B]\).
+At scale one a binary64 rounding cell contains at most \(2^{129}+1\) integers in
+this domain.
+For \(B=2^{128}\) an adjacent pair of subtotals and all their translates cover
+\(2B+2\) integers, so at least one translate separates the pair.
+By monotonicity every two different subtotals can be distinguished.
+There are \(P-1-2B>2^{182}\) of them.
+This is a worst case for one deterministic message per edge.
 Smaller known budgets can admit shorter messages.
 
 ** Two fractions
@@ -316,21 +325,23 @@ The value at magnitude 128 is needed for the residue -128 modulo 256.
 =Table98= uses four and takes 60384 bytes.
 These sizes exclude the offsets and plan metadata.
 
-=paired_coefficients.hpp= generates these same contributions from 36
-weights and 36 signed corrections. The 24 full weights precede the 12
-prefix weights. Each term uses the rounded weight times the centered
-residue and adds the correction from =guarded.hpp=. No address depends
-on a residue. The correction uses 14 fractional bits for both widths.
+=paired_coefficients.hpp= generates these same contributions from 36 weights and
+36 signed corrections.
+The 24 full weights precede the 12 prefix weights.
+Each term uses the rounded weight times the centered residue and adds the
+correction from =guarded.hpp=.
+No address depends on a residue.
+The correction uses 14 fractional bits for both widths.
 
 | Table rule | Stored magnitudes (bytes) | Weights (bytes) | Corrections (bytes) | Coefficients (bytes) |
 |------------+---------------------------+-----------------+---------------------+----------------------|
 | =Table96=  | 43296 | 432 | 72 | 504 |
 | =Table98=  | 60384 | 576 | 72 | 648 |
 
-These counts omit the product, radices and bounds. The constructor
-evaluates the two sharp digit bounds without building a table.
-The method =fractions= returns the two unsigned fractions on the
-112-bit grid. Use =recover= to obtain the complete signed integer.
+These counts omit the product, radices and bounds.
+The constructor evaluates the two sharp digit bounds without building a table.
+The method =fractions= returns the two unsigned fractions on the 112-bit grid.
+Use =recover= to obtain the complete signed integer.
 Both reject residues outside the centered interval.
 
 #+BEGIN_SRC cpp
@@ -485,37 +496,41 @@ Then the nearest entry for centered residue \(c\) is
 \(cW+\operatorname{nint}(cd/m)\).
 The header =guarded.hpp= chooses an integer \(k\) so that
 \(\lfloor ck/2^{14}+1/2\rfloor\) gives the correction for every centered
-residue. It tests the adjacent choices for \(k\) against the open rounding
-intervals. Taking the nearest slope without this test can fail.
-For example, when \(m=211\), \(d=10\) and \(c=95\), the nearest
-14-bit slope has numerator 776 and gives 4 in place of 5.
+residue.
+It tests the adjacent choices for \(k\) against the open rounding intervals.
+Taking the nearest slope without this test can fail.
+For example, when \(m=211\), \(d=10\) and \(c=95\), the nearest 14-bit slope has
+numerator 776 and gives 4 in place of 5.
 
-=compact24.hpp= uses these coefficients with the same order and stopping
-tests as the 64-bit lookup plans. Construct =compact24::make_full()= for
-the full range or =compact24::make_reduced()= with the stricter range
-\((-P/16,P/16]\). Both =recover= functions return the exact representative
-in their specified range. A count returned by =rounded_bits= counts
-generated terms. On a 64-bit host the plans occupy 624 and 592 bytes,
-respectively. The corresponding arrays of stored entries alone occupy
-82440 and 75000 bytes.
+=compact24.hpp= uses these coefficients with the same order and stopping tests
+as the 64-bit lookup plans.
+Construct
+=compact24::make_full()= for the full range or =compact24::make_reduced()= with
+the stricter range \((-P/16,P/16]\).
+Both =recover= functions return the exact representative in their specified
+range.
+A count returned by =rounded_bits= counts generated terms.
+On a 64-bit host the plans occupy 624 and 592 bytes, respectively.
+The corresponding arrays of stored entries alone occupy 82440 and 75000 bytes.
 
 ** One sum for the rounded word
 
 =word187.hpp= exposes =word187::Table= and =word187::Coefficients=.
 Each object accepts the same 24 centered residues as =wire24::Codec=.
-The table stores entries for nonnegative magnitudes and restores the
-sign of the contribution. The coefficient form generates exactly those
-entries with the short correction. The two objects occupy 57696 and
-768 bytes on a 64-bit host.
+The table stores entries for nonnegative magnitudes and restores the sign of the
+contribution.
+The coefficient form generates exactly those entries with the short correction.
+The two objects occupy 57696 and 768 bytes on a 64-bit host.
 
 Use =try_rounded_bits(c, shift, bits)= for the binary64 encoding of
-\(2^{\mathrm{shift}}Z\) rounded once. It returns false on invalid input
-and leaves =bits= unchanged. The proof for this particular modulus set
-uses the integer inputs within one unit of every possible binary64
-rounding boundary, including subnormal and overflow boundaries.
+\(2^{\mathrm{shift}}Z\) rounded once.
+It returns false on invalid input and leaves =bits= unchanged.
+The proof for this particular modulus set uses the integer inputs within one
+unit of every possible binary64 rounding boundary, including subnormal and
+overflow boundaries.
 A one-unit error in the intermediate integer can disappear on rounding.
-Use an exact integer plan when the result enters a later subtraction,
-when communicating a subtotal, or when the integer itself is needed.
+Use an exact integer plan when the result enters a later subtraction, when
+communicating a subtotal, or when the integer itself is needed.
 
 ** Returning a binary64 word without forming every digit
 
@@ -762,11 +777,13 @@ At an overflow it uses the excess over the overflow threshold instead.
 
 ** Subtracting the dot from the two neighbors of its rounded value
 
-If the two entries are the immediate numerical neighbors of the rounded
-dot, =rgsm::round24::AdjacentDot= stores both answers and the rounded
-dot in 118 bits. Keep the original =DeferredDot= for other entries.
-The conversion accepts either signed zero. It rejects both signs of the
-largest finite value and infinities since they lack two finite neighbors.
+If the two entries are the immediate numerical neighbors of the rounded dot,
+=rgsm::round24::AdjacentDot= stores both answers and the rounded dot in 118
+bits.
+Keep the original =DeferredDot= for other entries.
+The conversion accepts either signed zero.
+It rejects both signs of the largest finite value and infinities since they lack
+two finite neighbors.
 Compile the example with =-I. -Iinclude= from the repository root.
 
 #+BEGIN_SRC cpp
@@ -787,19 +804,21 @@ void neighbor_example(const rgsm::round24::DeferredDot &saved) {
 }
 #+END_SRC
 
-The first answer is nonpositive and the second nonnegative, preserving
-the sign of underflow. At either zero the entries are the negative
-and positive least subnormal. The first word of =words()= contains
-the literal bits of the rounded dot. The second holds a 54-bit index
-into the possible answer pairs for this dot. There are at most
-\(3\cdot2^{52}+1\) pairs. Both =from_words= and =unpack= check
-the index against the count for that center.
+The first answer is nonpositive and the second nonnegative, preserving the sign
+of underflow.
+At either zero the entries are the negative and positive least subnormal.
+The first word of =words()= contains the literal bits of the rounded dot.
+The second holds a 54-bit index into the possible answer pairs for this dot.
+There are at most \(3\cdot2^{52}+1\) pairs.
+Both =from_words= and =unpack= check the index against the count for that
+center.
 
-Only the packed block uses 118 bits per dot. The block starts with
-four rows of 14 bytes, each with an eight-byte center and the low six
-bytes of the index. The last three bytes hold four six-bit fields,
-with the first row in the least significant bits. Fields use little
-endian byte order.
+Only the packed block uses 118 bits per dot.
+The block starts with four rows of 14 bytes, each with an eight-byte center and
+the low six bytes of the index.
+The last three bytes hold four six-bit fields, with the first row in the least
+significant bits.
+Fields use little endian byte order.
 
 ** Packing a 256-column panel on the device
 
@@ -903,17 +922,20 @@ The upper triangle and padding are unchanged.
 The default call uses =product= and =adaptive=.
 Choose =Reader::fixed= for 48 table entries or =Reader::linear= for 52 linear
 terms.
-=Reader::compact= uses up to 48 generated terms. All four readers use
-the same input checks and rounding rule.
+=Reader::compact= uses up to 48 generated terms.
+All four readers use the same input checks and rounding rule.
 
-Choose the default reader when constructing the workspace. For instance,
-=p::Gram gram(n, stream, p::Reader::compact)= allocates no
-device lookup table. Pass the operation to =enqueue= and omit its last
-reader argument to use this default. An explicit choice of =fixed= or
-=adaptive= prepares a cached table on its first use. This includes
-a transfer and stream synchronization. Subsequent calls may select
-any reader. The result of =lookup_bytes()= counts device storage for
-the lookup entries alone, either 0 or 75000 bytes.
+Choose the default reader when constructing the workspace.
+For instance, =p::Gram gram(n, stream, p::Reader::compact)= allocates no device
+lookup table.
+Pass the operation to =enqueue= and omit its last reader argument to use this
+default.
+An explicit choice of =fixed= or =adaptive= prepares a cached table on its first
+use.
+This includes a transfer and stream synchronization.
+Subsequent calls may select any reader.
+The result of =lookup_bytes()= counts device storage for the lookup entries
+alone, either 0 or 75000 bytes.
 
 For capacity \(1\le c\le9456\) let \(p=4\lceil c/4\rceil\).
 Reserve space for \(24p^2\) signed 32-bit results, \(24p\cdot256\) signed bytes
@@ -939,8 +961,8 @@ two operations.
 ** Keeping the arithmetic order through a solve
 
 A reproducible Gram update consumes two fixed rows.
-Changing the factorization of the diagonal block or the triangular solve
-can change the rows passed to the next update.
+Changing the factorization of the diagonal block or the triangular solve can
+change the rows passed to the next update.
 =OrderedCholesky= fixes those operations to the order in
 =rgsafemath_covariance.hpp= for a dense real matrix and one right hand side.
 
@@ -954,33 +976,37 @@ int solve(int n, double *a, int ld, double *b, cudaStream_t stream) {
 }
 #+END_SRC
 
-Provide the lower triangle of a positive definite matrix in column-major
-device storage and a disjoint device vector of length \(n\).
-The leading dimension is at least \(n\), and \(n\) times the leading
-dimension must fit in a signed 32-bit integer.
+Provide the lower triangle of a positive definite matrix in column-major device
+storage and a disjoint device vector of length \(n\).
+The leading dimension is at least \(n\), and \(n\) times the leading dimension
+must fit in a signed 32-bit integer.
 The plan accepts orders from one to its capacity, at most 9712.
 Above 256 it reserves a =Gram= workspace for the capacity minus 256.
-The default reader is =compact=. An optional third constructor argument
-selects another =Reader=.
+The default reader is =compact=.
+An optional third constructor argument selects another =Reader=.
 
-A panel contains at most 256 columns. For each entry, visit the preceding
-columns in increasing order and round the product and subtraction separately.
-Take the rounded square root on the diagonal. Below it multiply by the
-rounded reciprocal of that root. The panel code uses explicit binary64
-rounding instructions on the device. The two substitutions use division
-and visit the contributing columns in increasing order in both directions.
+A panel contains at most 256 columns.
+For each entry, visit the preceding columns in increasing order and round the
+product and subtraction separately.
+Take the rounded square root on the diagonal.
+Below it multiply by the rounded reciprocal of that root.
+The panel code uses explicit binary64 rounding instructions on the device.
+The two substitutions use division and visit the contributing columns in
+increasing order in both directions.
 The trailing updates use =subtract= or =fused=, as specified above.
-Use round-to-nearest with ties to even, gradual underflow and no contraction
-for the matching host calculation.
+Use round-to-nearest with ties to even, gradual underflow and no contraction for
+the matching host calculation.
 
 On success the lower triangle holds the factor and =b= holds the solution.
 The strict upper triangle and padding retain their input values.
 The call waits for the stream and returns the count of trailing entries
-completed by exact accumulation. A zero count says nothing about the
-forward error. Discard the partial results on an exception. Even a positive
-definite input can give a nonpositive pivot in finite precision.
-A pivot error reports its one-based position. Neither substitution tests
-whether the exact solution would round to the computed weights.
+completed by exact accumulation.
+A zero count says nothing about the forward error.
+Discard the partial results on an exception.
+Even a positive definite input can give a nonpositive pivot in finite precision.
+A pivot error reports its one-based position.
+Neither substitution tests whether the exact solution would round to the
+computed weights.
 
 #+BEGIN_SRC bash
 nvcc -std=c++17 -O3 -arch="$arch" --fmad=false -Xcompiler=-ffp-contract=off \
@@ -988,9 +1014,10 @@ nvcc -std=c++17 -O3 -arch="$arch" --fmad=false -Xcompiler=-ffp-contract=off \
 build/ordered256
 #+END_SRC
 
-The host check forms each trailing update from unscaled binary64 products
-in an integer accumulator. It compares every entry of the factor, both
-solutions for the two rounding rules, and the unused regions of the arrays.
+The host check forms each trailing update from unscaled binary64 products in an
+integer accumulator.
+It compares every entry of the factor, both solutions for the two rounding
+rules, and the unused regions of the arrays.
 
 ** Using a table in a device kernel
 
@@ -1069,9 +1096,9 @@ It also exercises binary64 ties, underflow and overflow.
 An optional input file supplies external vectors as specified in the test
 source.
 
-The following tests exercise all odd byte moduli and the two one-sum
-word implementations. Both accept a file of scaled 24-residue test
-vectors as an additional argument.
+The following tests exercise all odd byte moduli and the two one-sum word
+implementations.
+Both accept a file of scaled 24-residue test vectors as an additional argument.
 
 #+BEGIN_SRC bash
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
@@ -1082,12 +1109,12 @@ c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
 build/word187
 #+END_SRC
 
-The paired test compares every signed contribution with the stored
-table. It recomputes both digit peaks and checks the three magnitude
-words and the sign against a wider plan. With the supplement, pass
-=integers.txt=, =frequency.txt=, =nearest.txt= and =paired.txt= from
-the proof directory to add the exact integer, scaled rounding and
-three-product controls.
+The paired test compares every signed contribution with the stored table.
+It recomputes both digit peaks and checks the three magnitude words and the sign
+against a wider plan.
+With the supplement, pass =integers.txt=, =frequency.txt=, =nearest.txt= and
+=paired.txt= from the proof directory to add the exact integer, scaled rounding
+and three-product controls.
 
 #+BEGIN_SRC bash
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
@@ -1095,9 +1122,10 @@ c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
 build/paired_coefficients
 #+END_SRC
 
-Run the wire checks separately. They reduce the bytes directly modulo
-each channel and compare two tree shapes. They also exercise the sign
-cut, both ends of the binary64 exponent range and invalid packed fields.
+Run the wire checks separately.
+They reduce the bytes directly modulo each channel and compare two tree shapes.
+They also exercise the sign cut, both ends of the binary64 exponent range and
+invalid packed fields.
 
 #+BEGIN_SRC bash
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
@@ -1105,10 +1133,10 @@ c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
 build/wire24
 #+END_SRC
 
-The standalone neighbor test checks both signs at every binary64
-exponent. For each dot it packs the record, unpacks it and compares
-both answers with fresh exact sums of the entry and the negated
-products. The smallest exact product moves a tie in either direction.
+The standalone neighbor test checks both signs at every binary64 exponent.
+For each dot it packs the record, unpacks it and compares both answers with
+fresh exact sums of the entry and the negated products.
+The smallest exact product moves a tie in either direction.
 
 #+BEGIN_SRC bash
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -ffp-contract=off \
@@ -1118,10 +1146,12 @@ build/adjacent_exact
 #+END_SRC
 
 For a second check, set =vectors= to =adjacent.txt= from the numerical
-supplement. Each line gives seven hexadecimal words.
-The first three form \(a+b+c/4\). The next three specify the rounded
-sum and answers at the lower and upper neighbors. The last gives the
-number of admissible indices.
+supplement.
+Each line gives seven hexadecimal words.
+The first three form \(a+b+c/4\).
+The next three specify the rounded sum and answers at the lower and upper
+neighbors.
+The last gives the number of admissible indices.
 
 #+BEGIN_SRC bash
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
@@ -1216,11 +1246,11 @@ Use one workspace per concurrent caller.
 
 The host row check reads the exponent and fraction before scaling.
 It rejects a nonfinite entry or a shift that discards a nonzero bit.
-For example, multiplying the least positive binary64 number by one half
-would erase the whole input.
-If the exact scaled magnitude lies strictly between zero and \(2^{-42}\),
-the two byte planes take zero and each residual sum of squares receives
-one unit of \(2^{-84}\).
+For example, multiplying the least positive binary64 number by one half would
+erase the whole input.
+If the exact scaled magnitude lies strictly between zero and \(2^{-42}\), the
+two byte planes take zero and each residual sum of squares receives one unit of
+\(2^{-84}\).
 Three such coordinates therefore give a residual norm bound of
 \(2\cdot 2^{-42}\), even when the coordinates are subnormal.
 
@@ -1382,12 +1412,12 @@ Use gradual underflow and compile the covariance calculation without fast math.
 For binary input use =rgsm::covariance::enclosed_kernel_exp_bits(input, out)=
 with two unsigned 64-bit words.
 Both signs of zero give the encoding of one.
-A positive subnormal, either infinity and every NaN leave =out= unchanged
-and return =false=.
+A positive subnormal, either infinity and every NaN leave =out= unchanged and
+return =false=.
 The wrapper below copies the input and output words.
 Neither range reduction nor reconstruction needs floating-point arithmetic.
-This protects the supplied word. It cannot recover low bits lost while
-constructing the argument.
+This protects the supplied word.
+It cannot recover low bits lost while constructing the argument.
 
 #+BEGIN_SRC cpp
 #include "integrations/gpridge/rgsafemath_kernel_exp.hpp"

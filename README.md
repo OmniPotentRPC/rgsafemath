@@ -298,3 +298,6 @@ meson setup build --buildtype=release && meson compile -C build && meson test -C
 - [rgmin](https://rgmin.rgoswami.me) -- Local first-order minimization over `eindir` objectives
 - [rgsaddle](https://rgsaddle.rgoswami.me) -- Minimum-mode and nudged-elastic-band saddle searches
 - [rgdesc](https://rgdesc.rgoswami.me) -- Atomistic structural descriptors (SOAP, ACE, pair)
+  [wire24.hpp](integrations/gpu_ozaki/wire24.hpp) combines complete
+  subtotals modulo the 24-channel product in 23 bytes, or 183 bytes
+  for eight dots. The caller shares scales and checks the final range.

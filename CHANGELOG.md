@@ -1128,3 +1128,8 @@ The speeds below compare medians of both versions on a Ryzen 9 9950X, a Xeon Gol
   - Directed-rounding `Interval`, `ErrorClass`, and zero-dependency exact dyadic-rational oracle (`exact_sum_f64`, `exact_dot_f64`).
 - `rgsafemath-capi` (`cdylib` + `staticlib`), C11 header (`include/rgsafemath.h`), C++20 wrapper (`include/rgsafemath.hpp` with FP-contraction guards), Fortran 2008 `iso_c_binding` module (`fortran/`), and PyO3 + NumPy Python bindings (`rgsafemath`).
 - CMake, Meson, FPM, and Pixi build definitions plus Org-mode/Sphinx/Shibuya/Doxygen/FORD documentation.
+### Added
+- `wire24.hpp` combines 24-channel subtotals modulo their product in
+  23-byte messages. Eight messages pack into 183 bytes. The decoder
+  rejects noncanonical fields and rounds once at the shared scale.
+

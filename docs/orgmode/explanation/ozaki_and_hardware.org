@@ -55,6 +55,65 @@ matrix multiplication.
   Its wider intermediate bound must also be checked before increasing the
   shipped sizes.
 
+** What to send in a reduction
+
+Choose the two input scales before partitioning the terms. Each rank computes
+the 24 centered residues of its subtotal in the original order. The scale,
+moduli and channel order must agree across ranks. Keep partial products
+within the accumulator bound above. A rank can reduce its blocks modulo
+each channel before combining them.
+
+=wire24.hpp= represents the complete residue vector by the least nonnegative
+integer below \(P\), written in 23 bytes with the least significant byte
+first. The high bit must be zero. The decoder rejects all values at least
+\(P\), including some with the high bit clear. Construct the codec once.
+The following example merges two valid subtotals and rounds the result
+after applying a shared binary shift.
+
+#+BEGIN_SRC cpp
+#include "wire24.hpp"
+#include <cassert>
+
+int main() {
+  const rgsm::wire24::Codec codec;
+  int x[24], y[24];
+  for (int i = 0; i < 24; ++i) {
+    x[i] = 7;
+    y[i] = -5;
+  }
+  auto sum = codec.combine(codec.encode(x), codec.encode(y));
+  rgsm::q112::u64 bits;
+  const bool ok = codec.rounded_bits(sum, -1, bits);
+  assert(ok && bits == 0x3ff0000000000000ULL);
+}
+#+END_SRC
+
+=combine= adds modulo \(P\), so the message for zero is the identity and
+every ordering and tree gives the same message. A malformed input to
+=encode= or =combine= gives an invalid message that propagates through
+the tree. Check the return value of =decode= or =rounded_bits= at the root.
+A valid message establishes only a residue class. The caller checks the
+range of the final dot and any input quantization error separately.
+
+For eight independent dots, =pack= writes an array of eight =Message=
+objects into one =Block= of 183 bytes. The spare high bit of message
+\(j\), \(0\le j<7\), holds bit \(176+j\) of the last message.
+=unpack= restores the array. Both functions check every member before
+writing the output. Use a custom modular operation for an MPI reduction.
+Adding corresponding bytes over MPI would lose carries.
+
+The full 183-bit field can be necessary even when the consumer asks
+only for one rounded word. For example, let \(R=P/2-1\), let the
+possible sums outside an edge fill \([-B,B]\), and let the transmitting
+subtree independently realize every integer in \([B-R,R-B]\).
+At scale one a binary64 rounding cell contains at most \(2^{129}+1\)
+integers in this domain. For \(B=2^{128}\) an adjacent pair of
+subtotals and all their translates cover \(2B+2\) integers, so at
+least one translate separates the pair. By monotonicity every two
+different subtotals can be distinguished. There are \(P-1-2B>2^{182}\)
+of them. This is a worst case for one deterministic message per edge.
+Smaller known budgets can admit shorter messages.
+
 ** Two fractions
 
 Let \(L=2^{112}\), \(P_j\) be a prefix product and \(P_0=1\).
@@ -810,6 +869,16 @@ change, and compares the two widths.
 It also exercises binary64 ties, underflow and overflow.
 An optional input file supplies external vectors as specified in the test
 source.
+
+Run the wire checks separately. They reduce the bytes directly modulo
+each channel and compare two tree shapes. They also exercise the sign
+cut, both ends of the binary64 exponent range and invalid packed fields.
+
+#+BEGIN_SRC bash
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
+  -fno-sanitize-recover=all tests/wire24.cpp -o build/wire24
+build/wire24
+#+END_SRC
 
 ** GPRidge training product
 

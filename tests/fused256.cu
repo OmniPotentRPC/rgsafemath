@@ -119,11 +119,16 @@ void exercise(p::Gram &gram, int n, Case which) {
   if (which == low_bits || which == cancellation)
     require(changed == n * (n + 1) / 2, "separate subtraction");
   x.put();
-  for (auto mode : {p::Reader::linear, p::Reader::adaptive, p::Reader::fixed}) {
+  int reference_pending = -1;
+  for (auto mode : {p::Reader::linear, p::Reader::adaptive, p::Reader::fixed,
+                    p::Reader::compact}) {
     y.h = initial;
     y.put();
     gram.enqueue(n, x.p, ldx, y.p, ld, p::Operation::fused, mode);
     const int pending = gram.finish();
+    if (reference_pending < 0)
+      reference_pending = pending;
+    require(pending == reference_pending, "inconsistent fused completion");
     if (which == cancellation)
       require(pending == n * (n + 1) / 2, "full translated queue");
     if (which == low_bits)

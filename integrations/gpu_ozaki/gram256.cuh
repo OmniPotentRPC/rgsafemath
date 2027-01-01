@@ -3,14 +3,15 @@
 // 256 columns. The scale, byte products and final rounding stay on the
 // same device. Only three status integers return to the caller.
 #pragma once
+#include "compact24.hpp"
 #include "exact256.cuh"
-#include "update24.hpp"
 #include <climits>
 #include <cublas_v2.h>
+#include <optional>
 #include <string>
 
 namespace rgsm::round24::panel256 {
-enum class Reader { adaptive, fixed, linear };
+enum class Reader { adaptive, fixed, linear, compact };
 enum class Operation { product, subtract, fused };
 
 namespace detail {
@@ -77,6 +78,8 @@ __global__ void convert(Work w, Plan plan) {
   q112::Integer z{};
   u64 word;
   bool certain;
+  constexpr bool adaptive =
+      method == Reader::adaptive || method == Reader::compact;
   u64 addend = 0;
   if constexpr (fused) {
     addend = w.out.read(i, j);
@@ -84,13 +87,13 @@ __global__ void convert(Work w, Plan plan) {
       atomicExch(&w.status->bad_addend, 1);
       return;
     }
-    if constexpr (method == Reader::adaptive)
+    if constexpr (adaptive)
       certain = certify_reduced_update(plan, c, shift, radius, addend, word, z);
     else {
       z = range24::recover_reduced(plan, c);
       certain = certify_update(addend, z, shift, radius, word);
     }
-  } else if constexpr (method == Reader::adaptive) {
+  } else if constexpr (adaptive) {
     const auto cert = certify_reduced_bits(plan, c, shift, radius, &z);
     certain = cert.certain;
     word = cert.value.bits;
@@ -149,6 +152,20 @@ template <class T> struct Space {
   ~Space() { cudaFree(data); }
 };
 
+// Materialize the residue-indexed entries only for the two table readers.
+struct Lookup {
+  const range24::Plan layout = range24::make_plan();
+  Space<u64> entries{layout.entries.size()};
+  const range24::TableView view = range24::view(layout, entries.data);
+
+  explicit Lookup(cudaStream_t stream) {
+    check_cuda(cudaMemcpyAsync(entries.data, layout.entries.data(),
+                               sizeof(u64) * layout.entries.size(),
+                               cudaMemcpyHostToDevice, stream));
+    check_cuda(cudaStreamSynchronize(stream));
+  }
+};
+
 struct Context {
   cublasHandle_t handle{};
   Context() { check_blas(cublasCreate(&handle)); }
@@ -180,37 +197,57 @@ class Gram {
   detail::Space<Mask> masks_;
   detail::Space<int> raw_, queue_;
   detail::Space<detail::Status> status_{1};
-  const range24::Plan layout_ = range24::make_plan();
-  detail::Space<u64> entries_{layout_.entries.size()};
-  const range24::TableView table_ = range24::view(layout_, entries_.data);
+  const Reader default_reader_;
+  std::optional<detail::Lookup> lookup_;
+  std::optional<compact24::Reduced> compact_;
   const range24::LinearPlan linear_ = range24::make_linear_plan();
   bool active_ = false, submitted_ = false;
+
+  void prepare(Reader reader) {
+    if (reader == Reader::adaptive || reader == Reader::fixed) {
+      if (!lookup_)
+        lookup_.emplace(stream_);
+    } else if (reader == Reader::compact) {
+      if (!compact_)
+        compact_.emplace(compact24::make_reduced());
+    } else if (reader != Reader::linear) {
+      throw std::invalid_argument("invalid panel256 reader");
+    }
+  }
 
   template <bool fused> void launch(const detail::Work &w, Reader reader) {
     const int n = w.n;
     const dim3 threads(32, 4), blocks((n + 31) / 32, (n + 3) / 4);
     if (reader == Reader::adaptive)
       detail::convert<Reader::adaptive, fused>
-          <<<blocks, threads, 0, stream_>>>(w, table_);
+          <<<blocks, threads, 0, stream_>>>(w, lookup_->view);
+    else if (reader == Reader::compact)
+      detail::convert<Reader::compact, fused>
+          <<<blocks, threads, 0, stream_>>>(w, *compact_);
     else if (reader == Reader::fixed)
       detail::convert<Reader::fixed, fused>
-          <<<blocks, threads, 0, stream_>>>(w, table_);
+          <<<blocks, threads, 0, stream_>>>(w, lookup_->view);
     else
       detail::convert<Reader::linear, fused>
           <<<blocks, threads, 0, stream_>>>(w, linear_);
   }
 
 public:
-  explicit Gram(int capacity, cudaStream_t stream = nullptr)
+  // A compact or linear default avoids the lookup allocation and upload.
+  // An explicit table operation prepares and caches its entries on first use.
+  explicit Gram(int capacity, cudaStream_t stream = nullptr,
+                Reader reader = Reader::adaptive)
       : capacity_(detail::size(capacity)), storage_((capacity_ + 3) & ~3),
         stream_(stream), bytes_(24 * 256 * storage_), rows_(capacity_),
         masks_(capacity_), raw_(24 * storage_ * storage_),
-        queue_(capacity_ * (capacity_ + 1) / 2) {
+        queue_(capacity_ * (capacity_ + 1) / 2), default_reader_(reader) {
     detail::check_blas(cublasSetStream(context_.handle, stream_));
-    detail::check_cuda(cudaMemcpyAsync(entries_.data, layout_.entries.data(),
-                                       sizeof(u64) * layout_.entries.size(),
-                                       cudaMemcpyHostToDevice, stream_));
-    detail::check_cuda(cudaStreamSynchronize(stream_));
+    prepare(default_reader_);
+  }
+
+  // Device storage in bytes for residue-indexed entries only.
+  std::size_t lookup_bytes() const {
+    return lookup_ ? sizeof(u64) * lookup_->layout.entries.size() : 0;
   }
   Gram(const Gram &) = delete;
   Gram &operator=(const Gram &) = delete;
@@ -225,16 +262,19 @@ public:
   // operation rounds the dot and the difference separately. The fused
   // operation requires finite lower entries and rounds Y-X*X' once.
   void enqueue(int n, const double *x, int ldx, double *y, int ldy,
-               Operation op = Operation::product,
-               Reader reader = Reader::adaptive) {
+               Operation op = Operation::product) {
+    enqueue(n, x, ldx, y, ldy, op, default_reader_);
+  }
+
+  void enqueue(int n, const double *x, int ldx, double *y, int ldy,
+               Operation op, Reader reader) {
     if (active_)
       throw std::logic_error("call finish before reusing a panel256 plan");
     if (!x || !y || x == y || n < 1 || n > capacity_ || ldx < n || ldy < n ||
         (op != Operation::product && op != Operation::subtract &&
-         op != Operation::fused) ||
-        (reader != Reader::adaptive && reader != Reader::linear &&
-         reader != Reader::fixed))
+         op != Operation::fused))
       throw std::invalid_argument("invalid panel256 arguments");
+    prepare(reader);
     // Some integer kernels reject odd matrix dimensions even with
     // aligned strides. Pad both dimensions and ignore the extra cells.
     const int pitch = (n + 3) & ~3;

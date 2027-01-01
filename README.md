@@ -155,6 +155,11 @@ product to correct the input rounding error before checking the bounds.
 
 For the 24 byte-range moduli, choose the operation before the format.
 
+- [deferred_dot.hpp](integrations/gpu_ozaki/deferred_dot.hpp) keeps
+  the rounded dot and supports any later finite subtraction in 128
+  bits. For only the two finite neighbors of the rounded dot,
+  [adjacent_dot.hpp](integrations/gpu_ozaki/adjacent_dot.hpp) packs
+  four 118-bit records in 59 bytes.
 - [wire24.hpp](integrations/gpu_ozaki/wire24.hpp) combines complete
   subtotals modulo the product in 23 bytes, or 183 bytes for eight
   dots. The caller shares scales and checks the final range.

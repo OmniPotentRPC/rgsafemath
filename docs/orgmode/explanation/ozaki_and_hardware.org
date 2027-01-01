@@ -708,6 +708,46 @@ from a distance to a boundary.
 The query reader inverts an integer index within a binade.
 At an overflow it uses the excess over the overflow threshold instead.
 
+** Subtracting the dot from the two neighbors of its rounded value
+
+If the two entries are the immediate numerical neighbors of the rounded
+dot, =rgsm::round24::AdjacentDot= stores both answers and the rounded
+dot in 118 bits. Keep the original =DeferredDot= for other entries.
+The conversion accepts either signed zero. It rejects both signs of the
+largest finite value and infinities since they lack two finite neighbors.
+
+#+BEGIN_SRC cpp
+#include "integrations/gpu_ozaki/adjacent_dot.hpp"
+#include <cassert>
+#include <cmath>
+
+void neighbor_example(const rgsm::round24::DeferredDot &saved) {
+  using rgsm::round24::AdjacentDot;
+  const AdjacentDot pair(saved);
+  const auto packed = AdjacentDot::pack({pair, pair, pair, pair});
+  static_assert(sizeof packed == 59);
+  const auto restored = AdjacentDot::unpack(packed)[0];
+  const double s = restored.rounded();
+  const auto answers = restored.updates();
+  assert(answers[0] == saved.update(std::nextafter(s, -INFINITY)));
+  assert(answers[1] == saved.update(std::nextafter(s, INFINITY)));
+}
+#+END_SRC
+
+The first answer is nonpositive and the second nonnegative, preserving
+the sign of underflow. At either zero the entries are the negative
+and positive least subnormal. The first word of =words()= contains
+the literal bits of the rounded dot. The second holds a 54-bit index
+into the possible answer pairs for this dot. There are at most
+\(3\cdot2^{52}+1\) pairs. Both =from_words= and =unpack= check
+the index against the count for that center.
+
+Only the packed block uses 118 bits per dot. The block starts with
+four rows of 14 bytes, each with an eight-byte center and the low six
+bytes of the index. The last three bytes hold four six-bit fields,
+with the first row in the least significant bits. Fields use little
+endian byte order.
+
 ** Packing a 256-column panel on the device
 
 The CUDA kernel =round24::panel256::pack= uses the same scale and rounding as
@@ -997,6 +1037,18 @@ cut, both ends of the binary64 exponent range and invalid packed fields.
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
   -fno-sanitize-recover=all tests/wire24.cpp -o build/wire24
 build/wire24
+#+END_SRC
+
+For the two neighboring entries, set =vectors= to =adjacent.txt= from
+the numerical supplement. Each line gives seven hexadecimal words.
+The first three form \(a+b+c/4\). The next three specify the rounded
+sum and answers at the lower and upper neighbors. The last gives the
+number of admissible indices.
+
+#+BEGIN_SRC bash
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
+  -fno-sanitize-recover=all tests/adjacent_dot.cpp -o build/adjacent_dot
+build/adjacent_dot "$vectors"
 #+END_SRC
 
 ** GPRidge training product

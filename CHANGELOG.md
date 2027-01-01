@@ -1133,3 +1133,6 @@ The speeds below compare medians of both versions on a Ryzen 9 9950X, a Xeon Gol
   23-byte messages. Eight messages pack into 183 bytes. The decoder
   rejects noncanonical fields and rounds once at the shared scale.
 
+- `panel256::Gram` supports `Reader::compact` for products and both
+  subtraction rules. A compact or linear default allocates no device
+  lookup table until the caller requests a tabulated reader.

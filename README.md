@@ -301,3 +301,8 @@ meson setup build --buildtype=release && meson compile -C build && meson test -C
   [wire24.hpp](integrations/gpu_ozaki/wire24.hpp) combines complete
   subtotals modulo the 24-channel product in 23 bytes, or 183 bytes
   for eight dots. The caller shares scales and checks the final range.
+  [compact24.hpp](integrations/gpu_ozaki/compact24.hpp) generates the
+  same entries from two coefficients. Construct a 256-column GPU Gram
+  workspace with `Reader::compact` to avoid the lookup table.
+  [word187.hpp](integrations/gpu_ozaki/word187.hpp) computes only the
+  final binary64 word. Its intermediate integer can differ by one.

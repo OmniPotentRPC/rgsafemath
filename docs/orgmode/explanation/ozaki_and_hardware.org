@@ -425,6 +425,46 @@ For both table orders, storing values by residue gave lower medians than storing
 them by digit.
 These timings compare conversions with plans already built.
 
+** Forming entries from two coefficients
+
+For a grid of size \(L\), an odd modulus \(m\) and inverse \(w\), write
+\(W=\operatorname{nint}(Lw/m)\) and \(d=Lw-mW\).
+Then the nearest entry for centered residue \(c\) is
+\(cW+\operatorname{nint}(cd/m)\).
+The header =guarded.hpp= chooses an integer \(k\) so that
+\(\lfloor ck/2^{14}+1/2\rfloor\) gives the correction for every centered
+residue. It tests the adjacent choices for \(k\) against the open rounding
+intervals. Taking the nearest slope without this test can fail.
+For example, when \(m=211\), \(d=10\) and \(c=95\), the nearest
+14-bit slope has numerator 776 and gives 4 in place of 5.
+
+=compact24.hpp= uses these coefficients with the same order and stopping
+tests as the 64-bit lookup plans. Construct =compact24::make_full()= for
+the full range or =compact24::make_reduced()= with the stricter range
+\((-P/16,P/16]\). Both =recover= functions return the exact representative
+in their specified range. A count returned by =rounded_bits= counts
+generated terms. On a 64-bit host the plans occupy 624 and 592 bytes,
+respectively. The corresponding arrays of stored entries alone occupy
+82440 and 75000 bytes.
+
+** One sum for the rounded word
+
+=word187.hpp= exposes =word187::Table= and =word187::Coefficients=.
+Each object accepts the same 24 centered residues as =wire24::Codec=.
+The table stores entries for nonnegative magnitudes and restores the
+sign of the contribution. The coefficient form generates exactly those
+entries with the short correction. The two objects occupy 57696 and
+768 bytes on a 64-bit host.
+
+Use =try_rounded_bits(c, shift, bits)= for the binary64 encoding of
+\(2^{\mathrm{shift}}Z\) rounded once. It returns false on invalid input
+and leaves =bits= unchanged. The proof for this particular modulus set
+uses the integer inputs within one unit of every possible binary64
+rounding boundary, including subnormal and overflow boundaries.
+A one-unit error in the intermediate integer can disappear on rounding.
+Use an exact integer plan when the result enters a later subtraction,
+when communicating a subtotal, or when the integer itself is needed.
+
 ** Returning a binary64 word without forming every digit
 
 Suppose the caller needs the bits of \(2^e Z\) rounded to nearest with ties to
@@ -770,7 +810,17 @@ The upper triangle and padding are unchanged.
 The default call uses =product= and =adaptive=.
 Choose =Reader::fixed= for 48 table entries or =Reader::linear= for 52 linear
 terms.
-All three use the same input checks and rounding rule.
+=Reader::compact= uses up to 48 generated terms. All four readers use
+the same input checks and rounding rule.
+
+Choose the default reader when constructing the workspace. For instance,
+=panels::Gram gram(n, stream, panels::Reader::compact)= allocates no
+device lookup table. Pass the operation to =enqueue= and omit its last
+reader argument to use this default. An explicit choice of =fixed= or
+=adaptive= prepares a cached table on its first use. This includes
+a transfer and stream synchronization. Subsequent calls may select
+any reader. The result of =lookup_bytes()= counts device storage for
+the lookup entries alone, either 0 or 75000 bytes.
 
 For capacity \(1\le c\le9456\) let \(p=4\lceil c/4\rceil\).
 Reserve space for \(24p^2\) signed 32-bit results, \(24p\cdot256\) signed bytes
@@ -869,6 +919,19 @@ change, and compares the two widths.
 It also exercises binary64 ties, underflow and overflow.
 An optional input file supplies external vectors as specified in the test
 source.
+
+The following tests exercise all odd byte moduli and the two one-sum
+word implementations. Both accept a file of scaled 24-residue test
+vectors as an additional argument.
+
+#+BEGIN_SRC bash
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
+  -fno-sanitize-recover=all tests/compact24.cpp -o build/compact24
+build/compact24
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
+  -fno-sanitize-recover=all tests/word187.cpp -o build/word187
+build/word187
+#+END_SRC
 
 Run the wire checks separately. They reduce the bytes directly modulo
 each channel and compare two tree shapes. They also exercise the sign

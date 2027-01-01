@@ -3,6 +3,7 @@
 #include "../integrations/gpridge/rgsafemath_kernel_exp.hpp"
 #include "../integrations/gpu_ozaki/gram_certificate.hpp"
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -36,7 +37,7 @@ void check_kernel(Word input, bool valid, Word expected) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
   const auto plan = rgsm::q112::make_plan(24);
   for (Word s : {Word{0}, sign}) {
     for (Word payload : {Word{0}, Word{1}, unit / 2, unit - 1}) {
@@ -45,7 +46,8 @@ int main() {
       const double row[] = {1., number(word), 2.};
       std::int8_t u[3] = {7, 8, 9}, v[3] = {-7, -8, -9};
       if (rgsm::gram::prepare(row, 1, 3, 0, plan, u, v).valid ||
-          u[0] != 7 || v[0] != -7 || u[2] != 9 || v[2] != -9)
+          u[0] != 7 || v[0] != -7 || u[1] != 8 || v[1] != -8 ||
+          u[2] != 9 || v[2] != -9)
         throw std::logic_error("nonfinite row");
     }
     check_kernel(s, true, one);
@@ -70,4 +72,30 @@ int main() {
   check_kernel(sign | (969 * unit + 1), true, one - 1);
   check_kernel(bits(-745.), true, 1);
   check_kernel(bits(-746.), true, 0);
+  if (argc == 1)
+    return 0;
+  if (argc != 2)
+    throw std::invalid_argument("expected a file of hex input and output pairs");
+  // Reuse the independent interval vectors, comparing all 64 bits even
+  // when floating-point comparisons would treat a subnormal as zero.
+  std::FILE *file = std::fopen(argv[1], "r");
+  if (!file)
+    throw std::runtime_error("cannot open input");
+  unsigned count = 0, subnormal = 0;
+  double x, y;
+  while (true) {
+    const int fields = std::fscanf(file, "%la %la", &x, &y);
+    if (fields == EOF)
+      break;
+    if (fields != 2)
+      throw std::runtime_error("incomplete pair");
+    const Word expected = bits(y);
+    check_kernel(bits(x), true, expected);
+    ++count;
+    subnormal += expected && expected < unit;
+  }
+  const bool failed = std::ferror(file);
+  if (std::fclose(file) || failed || !count)
+    throw std::runtime_error("empty input or failed read");
+  std::printf("Checked %u kernel words, %u subnormal outputs\n", count, subnormal);
 }

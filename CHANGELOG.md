@@ -10,6 +10,22 @@ All notable changes to `rgsafemath` will be documented in this file.
   pivots. The caller can then verify the residual against the input matrix.
   `abs_product_bound` bounds the 2-norm of `|L| |L^T|`. Rust, C and C++
   expose all three operations.
+- `enclosed_kernel_exp_bits` accepts a binary64 storage word and returns
+  the rounded exponential as a word when both endpoint roundings agree.
+- `paired_coefficients.hpp` generates the 96-bit and 98-bit table
+  contributions from 36 weights and 36 short corrections. The coefficients
+  occupy 504 and 648 bytes, respectively, apart from plan metadata.
+- `round24::AdjacentDot` packs four rounded dots and the two subtractions
+  at each dot's finite neighbors into 59 bytes. Use `DeferredDot` for a
+  later subtraction at any other entry.
+- `wire24.hpp` combines 24-channel subtotals modulo their product in
+  23-byte messages. Eight messages pack into 183 bytes. The decoder
+  rejects noncanonical fields and rounds once at the shared scale.
+- `panel256::Gram` supports `Reader::compact` for products and both
+  subtraction rules. A compact or linear default allocates no device
+  lookup table until the caller requests a tabulated reader.
+- `panel256::OrderedCholesky` uses a fixed panel and substitution order
+  on the device, with a choice of separate and fused Gram updates.
 
 ### Changed
 - `gemv_dot2` with AVX-512 prefetches the rows of a large matrix after a failed
@@ -27,6 +43,11 @@ All notable changes to `rgsafemath` will be documented in this file.
 - Interval operations step to the adjacent binary64 value even when the
   caller compiles with Clang and fast math. The lower and upper bounds
   then enclose the exact result for the tested sums and products.
+- The covariance kernel checks the input word before reducing its argument.
+  Both entry points reject nonfinite inputs and positive subnormals without
+  writing to the destination.
+- The Gram row check rejects inexact shifts and accounts for nonzero
+  residuals below the norm grid, including the smallest subnormal.
 
 ## [0.27.1] - 2026-12-31
 

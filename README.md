@@ -104,8 +104,11 @@ from the C ABI representation of `rgsafemath_repro_acc_t`.
   can also use 64-bit sums. At 24 moduli,
   [paired24.hpp](integrations/gpu_ozaki/paired24.hpp) provides two-sum
   plans with 101-bit weights or 96-bit table entries.
+  [paired_coefficients.hpp](integrations/gpu_ozaki/paired_coefficients.hpp)
+  generates the same 96-bit entries from 504 bytes of coefficients,
+  or the 98-bit entries in the given order from 648 bytes.
   [triple24.hpp](integrations/gpu_ozaki/triple24.hpp) uses three sums
-  with 70-bit weights or 65-bit entries. Both headers take the residues
+  with 70-bit weights or 65-bit entries. These plans take the residues
   in the original order and return the full signed integer.
   [range24.hpp](integrations/gpu_ozaki/range24.hpp) uses 52 linear terms
   or 48 lookups when a bound on the dot product saves three range bits.
@@ -152,6 +155,26 @@ checks the rounding of each dot of the original binary64 rows. The C
 interface marks undecided entries. The C++17 `certified_gram` wrapper
 completes them with exact products. Both can use one extra byte matrix
 product to correct the input rounding error before checking the bounds.
+
+For the 24 byte-range moduli, choose the operation before the format.
+
+- [deferred_dot.hpp](integrations/gpu_ozaki/deferred_dot.hpp) keeps
+  the rounded dot and supports any later finite subtraction in 128
+  bits. For only the two finite neighbors of the rounded dot,
+  [adjacent_dot.hpp](integrations/gpu_ozaki/adjacent_dot.hpp) packs
+  four 118-bit records in 59 bytes.
+- [wire24.hpp](integrations/gpu_ozaki/wire24.hpp) combines complete
+  subtotals modulo the product in 23 bytes, or 183 bytes for eight
+  dots. The caller shares scales and checks the final range.
+- [compact24.hpp](integrations/gpu_ozaki/compact24.hpp) generates rounded
+  table entries from short coefficients. Construct a 256-column GPU
+  Gram workspace with `Reader::compact` to avoid the lookup table.
+- [word187.hpp](integrations/gpu_ozaki/word187.hpp) computes only the
+  final binary64 word. Its intermediate integer can differ by one.
+- [ordered256.cuh](integrations/gpu_ozaki/ordered256.cuh) matches the
+  host panel and substitution order for a dense Cholesky solve on a GPU.
+  Choose separate or fused rounding for the trailing updates. The result
+  still needs its own error bound.
 
 These contracts are separate from reproducible finite summation. The **2.00 Gelem/s** figure above is the v0.4.0 AVX-512 `repro_sum` measurement at `N = 65536`. The mixed-exponent comparison is `benchmarks/results/xsum_parity_9950x.json`.
 

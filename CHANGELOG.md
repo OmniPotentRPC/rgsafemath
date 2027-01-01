@@ -5,6 +5,15 @@ All notable changes to `rgsafemath` will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- `gemv_dot2` with AVX-512 prefetches the rows of a large matrix after a failed
+  proof.
+  On two Xeon models with 2 MiB of second-level cache, `gemv_dot2` of
+  4096 by 1024 entries of both signs takes about `0.85` to `0.95` times as long.
+  The bits stay the same.
+
+## [0.27.1] - 2026-12-31
+
+### Changed
 - The inline rounding functions of `rgsafemath.hpp` take the rounding
   instruction of SSE4.1 and of 64-bit Arm.
   These are `floor_inline`, `ceil_inline`, `trunc_inline`, `round_inline` and
@@ -14,11 +23,6 @@ All notable changes to `rgsafemath` will be documented in this file.
   Every result keeps its bits.
 - `LowerCell::fraction_gap` uses one division for both points on processors with
   FMA instructions as well.
-- `gemv_dot2` with AVX-512 prefetches the rows of a large matrix after a failed
-  proof.
-  On two Xeon models with 2 MiB of second-level cache, `gemv_dot2` of
-  4096 by 1024 entries of both signs takes about `0.85` to `0.95` times as long.
-  The bits stay the same.
 
 ### Fixed
 - `nearest_period_inline` gives the bits of `rgsafemath::lanes::wrap` when the

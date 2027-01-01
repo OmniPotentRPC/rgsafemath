@@ -11,6 +11,11 @@ All notable changes to `rgsafemath` will be documented in this file.
   4096 by 1024 entries of both signs takes about `0.85` to `0.95` times as long.
   The bits stay the same.
 
+### Fixed
+- Interval operations step to the adjacent binary64 value even when the
+  caller compiles with Clang and fast math. The lower and upper bounds
+  then enclose the exact result for the tested sums and products.
+
 ## [0.27.1] - 2026-12-31
 
 ### Changed

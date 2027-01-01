@@ -703,6 +703,20 @@ static inline bool f64_inf(double v) noexcept {
     return (f64_bits(v) & 0x7fffffffffffffffULL) == 0x7ff0000000000000ULL;
 }
 
+// Fast-math can discard nextafter(x, infinity) under the assumption
+// that both operands are finite. Step in binary64 storage order instead.
+static inline double adjacent_f64(double x, bool upward) noexcept {
+    constexpr std::uint64_t sign = 0x8000000000000000ULL;
+    constexpr std::uint64_t inf = 0x7ff0000000000000ULL;
+    const auto bits = f64_bits(x);
+    const auto magnitude = bits & ~sign;
+    if (magnitude == 0) return f64_from_bits((upward ? 0 : sign) | 1);
+    if (magnitude > inf) return f64_from_bits(bits | 0x0008000000000000ULL);
+    const bool away = ((bits & sign) == 0) == upward;
+    if (magnitude == inf && away) return x;
+    return f64_from_bits(away ? bits + 1 : bits - 1);
+}
+
 /// Canonical Rust `f64::NAN` (`0x7ff8000000000000`).
 static inline double rust_nan() noexcept { return f64_from_bits(0x7ff8000000000000ull); }
 

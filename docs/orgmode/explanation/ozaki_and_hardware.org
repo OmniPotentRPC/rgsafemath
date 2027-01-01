@@ -37,6 +37,26 @@ Even an exact final multiplication cannot represent the answer one on that grid.
 The first three remainders give the low part of the answer without another
 matrix multiplication.
 
+Run both examples from the repository root with a C++17 compiler.
+They need the headers and no linked numerical library.
+
+#+BEGIN_SRC bash
+mkdir -p build
+c++ -std=c++17 -O2 -ffp-contract=off -Iinclude examples/round_once.cpp -o build/round_once
+build/round_once
+#+END_SRC
+
+The first example prints a zero numerator for the full fraction.
+The prefix of three moduli has product 15614208.
+Combining its fraction with the full fraction gives the scaled integer one
+and the binary64 answer =0x1p-118=.
+
+The second example forms \((1,t)\cdot(1,-t)\) with \(t=2^{-44}\).
+The rows and all 24 integer channel sums stay the same for the two queries.
+=finish= rounds the dot to one, so subtracting that value from one gives zero.
+=finish_update= takes one as its last argument and returns =0x1p-88=.
+Here even exact integer recovery cannot repair rounding the dot too soon.
+
 ** Inputs and conventions
 
 - The moduli are the first \(s\) entries of =rgsm::q112::moduli=, in order.

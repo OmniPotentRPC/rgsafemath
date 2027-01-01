@@ -23,6 +23,12 @@ jobs:
           c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
             -fno-sanitize-recover=all tests/q112_recovery.cpp -o "$RUNNER_TEMP/recovery"
           "$RUNNER_TEMP/recovery"
+      - name: Compare conversion and subtraction with exact powers of two
+        run: |
+          c++ -std=c++17 -O3 -Wall -Wextra -Werror -ffp-contract=off -Iinclude \
+            -fsanitize=undefined -fno-sanitize-recover=all \
+            examples/round_once.cpp -o "$RUNNER_TEMP/round-once"
+          "$RUNNER_TEMP/round-once"
       - name: Check one nearest table sum over the binary64 exponent range
         run: |
           c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \

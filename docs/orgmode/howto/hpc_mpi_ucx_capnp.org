@@ -1,10 +1,9 @@
 #+TITLE: Reproducible HPC collectives: MPI, LD_PRELOAD PMPI, UCX, and Cap'n Proto
 
-A sum of =binary64= numbers over many processes usually changes with their
-number.
+A sum of =binary64= numbers over many processes changes with their number.
 It also changes with the reduction tree and with the order of the messages.
 =ReproAcc= does not depend on any of these.
-It is a =#[repr(C)]= superaccumulator of 552 bytes that holds an exact sum.
+It is a =#[repr(C)]= superaccumulator of 552 bytes that stores an exact sum.
 =merge= adds two of them without a rounding, so their order does not matter.
 The result is rounded once, at the end.
 
@@ -57,7 +56,8 @@ The =MPI_Op= is commutative.
 Each rank may own a different K-slice.
 The root rounds only after the reduction, inside
 =output_lattice_finalize_from_residues=.
-This is not an =MPI_SUM= of binary64 entries.
+The collective reduces integer residues rather than calling =MPI_SUM= on
+binary64 entries.
 =tests/mpi_output_lattice_test.c= checks that split against a serial baseline.
 CMake builds it when =-DRGSAFEMATH_WITH_MPI=ON= (or =AUTO= and MPI is found).
 Meson builds it with =-Dwith_mpi=auto= or =enabled=.
@@ -87,7 +87,7 @@ The library takes the calls of =MPI_Allreduce= and =MPI_Reduce= with
 Every other call goes to MPI as it is.
 Each element of the result is the exact sum of what the ranks contribute,
 rounded once.
-It does not depend on the tree or on the order of the ranks.
+It does not depend on the tree or rank order.
 The contributions still come from the program.
 A partial sum that a rank rounds before the call changes with the number of
 ranks, and so does the result.
@@ -124,7 +124,7 @@ No number goes through a text format, so no bit is lost:
   It takes 576 bytes on the wire, 24 more than =ReproAcc=.
 - =Sum2State=, =Interval=, =ErrorCertificate= and =CertifiedMatrix= hold the
   other results.
-- =MatrixOperand= holds a factor of a product.
+- =MatrixOperand= stores a factor of a product.
 
 The interface =SafeMathService= has five methods:
 
@@ -132,7 +132,7 @@ The interface =SafeMathService= has five methods:
 |--------+------|
 | =verifyNoFpContraction= | says whether the remote build keeps every rounding |
 | =accumulateRepro= | adds a list of numbers into a =ReproAccFrame= |
-| =mergeReproFrames= | merges the frames of several workers |
+| =mergeReproFrames= | merges the frames of multiple workers |
 | =ozaki2Gemm= | multiplies two matrices, on request with error bounds |
 | =evalSpecialBatch= | applies one of 14 functions to a list of numbers |
 

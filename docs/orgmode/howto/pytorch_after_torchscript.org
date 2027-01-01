@@ -67,7 +67,7 @@ A custom op stays in the graph unless a decomposition replaces it.
 This revision exported every =rgsafemath= op at the default =strict=.
 After =run_decompositions= the graph still named that op.
 
-* Ship a server-side package
+* Build a server-side package
 
 AOTInductor takes an exported program.
 =torch._inductor.aoti_compile_and_package= writes one PT2 archive.
@@ -86,7 +86,7 @@ The LibTorch stable ABI is a separate optional library.
 =scripts/build_stable_torch.py= writes =librgsafemath_stable.so=.
 =pip install= skips it and needs no compiler.
 Set =RGSAFEMATH_STABLE_LIB= to that file before import.
-The C++ library then owns the =rgsafemath::*= schemas.
+The C++ library then registers the =rgsafemath::*= schemas.
 The Python functions still apply the dtype policy.
 They then call those kernels.
 Unset, the Python custom ops stay in charge.
@@ -149,7 +149,7 @@ It also names =torch.cond=, =while_loop=, and mutated inputs.
 Data-dependent shapes and random-number ops fail too.
 ROCm is not supported for that capture.
 This revision did not capture an =rgsafemath= op in a CUDA graph.
-=ozaki2_matmul= is CPU-only, so it is not a CUDA graph.
+=ozaki2_matmul= stays CPU-only and cannot be captured in a CUDA graph.
 
 * Transform one sample at a time
 
@@ -258,7 +258,7 @@ The bound is =0x1.800000000000bp+3=.
 That value is about 12.00000000000002.
 The error 1 lies inside it.
 Ozaki, Uchino, and Imamura describe Scheme II @@rst::cite:`ozakiOzakiSchemeIi2025`@@.
-The numbers here are those of the preprint, arXiv:2504.08009.
+The numbers in this section come from the preprint, arXiv:2504.08009.
 Algorithm 1 converts scaled entries to integers.
 The listed steps truncate.
 The caption also names round-to-nearest-even.
@@ -266,7 +266,7 @@ This kernel uses ties-to-even.
 The note after Figure 3 says accuracy depends on the scaling.
 It also depends on how widely the magnitudes spread.
 Uchino, Ozaki, and Imamura bound that wide range @@rst::cite:`uchinoErrorAnalysisOzakiII2026`@@.
-Theorem 2 assumes each modulus is at most 256.
+Theorem 2 requires each modulus to be at most 256.
 This kernel keeps 53-bit integers and six 21-bit primes.
 Theorem 2 is not this certificate.
 The tests lock the bound implemented in =ozaki2_dot=.

@@ -715,6 +715,7 @@ dot, =rgsm::round24::AdjacentDot= stores both answers and the rounded
 dot in 118 bits. Keep the original =DeferredDot= for other entries.
 The conversion accepts either signed zero. It rejects both signs of the
 largest finite value and infinities since they lack two finite neighbors.
+Compile the example with =-I. -Iinclude= from the repository root.
 
 #+BEGIN_SRC cpp
 #include "integrations/gpu_ozaki/adjacent_dot.hpp"
@@ -1047,7 +1048,7 @@ number of admissible indices.
 
 #+BEGIN_SRC bash
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
-  -fno-sanitize-recover=all tests/adjacent_dot.cpp -o build/adjacent_dot
+  -fno-sanitize-recover=all -Iinclude tests/adjacent_dot.cpp -o build/adjacent_dot
 build/adjacent_dot "$vectors"
 #+END_SRC
 

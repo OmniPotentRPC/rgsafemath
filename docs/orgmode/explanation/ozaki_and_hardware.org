@@ -296,6 +296,38 @@ The value at magnitude 128 is needed for the residue -128 modulo 256.
 =Table98= uses four and takes 60384 bytes.
 These sizes exclude the offsets and plan metadata.
 
+=paired_coefficients.hpp= generates these same contributions from 36
+weights and 36 signed corrections. The 24 full weights precede the 12
+prefix weights. Each term uses the rounded weight times the centered
+residue and adds the correction from =guarded.hpp=. No address depends
+on a residue. The correction uses 14 fractional bits for both widths.
+
+| Table rule | Stored magnitudes (bytes) | Weights (bytes) | Corrections (bytes) | Coefficients (bytes) |
+|------------+---------------------------+-----------------+---------------------+----------------------|
+| =Table96=  | 43296 | 432 | 72 | 504 |
+| =Table98=  | 60384 | 576 | 72 | 648 |
+
+These counts omit the product, radices and bounds. The constructor
+evaluates the two sharp digit bounds without building a table.
+The method =fractions= returns the two unsigned fractions on the
+112-bit grid. Use =recover= to obtain the complete signed integer.
+Both reject residues outside the centered interval.
+
+#+BEGIN_SRC cpp
+#include "integrations/gpu_ozaki/paired_coefficients.hpp"
+#include <cassert>
+
+void check_compact_pair() {
+  namespace pair = rgsm::paired24;
+  const pair::Coefficients<pair::Method::Table96> plan;
+  int residues[24];
+  for (auto &c : residues)
+    c = 1;
+  const auto z = plan.recover(residues);
+  assert(!z.negative && z.word[0] == 1 && !z.word[1] && !z.word[2]);
+}
+#+END_SRC
+
 Each sum uses the indicated number of fractional bits.
 The converter appends zeros at the low end of the two sums before calling the
 112-bit digit arithmetic.
@@ -1028,6 +1060,18 @@ build/compact24
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
   -fno-sanitize-recover=all tests/word187.cpp -o build/word187
 build/word187
+#+END_SRC
+
+The paired test compares every signed contribution with the stored
+table. It recomputes both digit peaks and checks the three magnitude
+words and the sign against a wider plan. With the supplement, pass
+=integers.txt=, =frequency.txt= and =nearest.txt= from the proof
+directory to add the exact integer and scaled rounding controls.
+
+#+BEGIN_SRC bash
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
+  -fno-sanitize-recover=all tests/paired_coefficients.cpp -o build/paired_coefficients
+build/paired_coefficients
 #+END_SRC
 
 Run the wire checks separately. They reduce the bytes directly modulo

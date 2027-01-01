@@ -227,7 +227,7 @@ The fields are =(mean_center, mean_half_width, var_lo, var_hi, var_width)=.
 =k_star_diag= has one entry per query column.
 =goal_cert_pcg_refine= returns those five arrays plus refinement metadata.
 The trailing tuple is =(rounds_used, column_updates, converged)=.
-=l_mat= is a coarse lower-triangular factor with positive diagonal pivots.
+=l_mat= is a coarse lower-triangular factor with positive diagonal entries.
 
 #+BEGIN_SRC python
 import numpy as np
@@ -286,7 +286,7 @@ sm.dispatcher_reset()
 
 * PEP 561 static typing
 
-The wheel ships =rgsafemath/py.typed= and =rgsafemath/__init__.pyi=.
+The wheel includes =rgsafemath/py.typed= and =rgsafemath/__init__.pyi=.
 Type checkers such as mypy and pyright read the signatures from that stub.
 
 * Pyodide
@@ -325,7 +325,7 @@ Relaxed madd is not used.
 The kernels match the native build on the public numeric entries.
 Ozaki-II stays the scalar certified approximation.
 It is not =exact_gemm=.
-A cancellation product whose exact entry is 8 can come back as 0.
+A cancellation product whose exact entry is 8 can evaluate to 0.
 
 =torch_ops=, =torch_autograd=, and =jax_ops= import on Pyodide.
 Pyodide 314 has no Torch wheel and no JAX wheel.
@@ -340,7 +340,8 @@ On SwiftShader, =repro_sum= and =sum2= of the length-24 cancellation tile both
 return 8.
 =repro_sum= of the length-4000 tile returns 1500.
 =repro_dot= of [1e16, 1, -1e16] with [1, 1, 1] returns 1.
-A product that needs the wide accumulator returns flags, not a host number.
+A product that needs the wide accumulator returns status flags instead of a host
+number.
 =sum2= of fewer than eight values is one sequential chain.
 Eight or more values use four workgroups of four native lanes.
 Fill, merge, and the scalar tail are separate entry points, so each soft-float
@@ -368,7 +369,7 @@ The scalar tail is last.
 Headless Chrome on SwiftShader returns the native bits, including =dot2= of
 [1e16, 1, -1e16] with [1, 1, 1], which is 1, and =erfcx(1)=.
 Where =webgpu.sum2= or =webgpu.dot2= is not finite, the device also takes the
-exact sum, because a running sum can overflow on the way to a finite one.
+exact sum; a running sum can overflow on the way to a finite one.
 =webgpu.dot2= stays infinite or NaN where a product needs the wide accumulator.
 An empty =dot2= is +0 and is not dispatched.
 A missing adapter raises =RuntimeError= and does not substitute a host result.

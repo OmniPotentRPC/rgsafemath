@@ -86,8 +86,8 @@ library, on one core of a Ryzen 9 9950X.
 With Rust 1.95 those call glibc 2.43, except that the library computes =asinh=,
 =acosh= and =atanh= with its =hypot=, =ln_1p= and =ln=.
 The times are in nanoseconds per number, over 1024 arguments.
-Each is the smallest of ten Criterion medians, because other jobs ran on the
-other cores.
+Each is the smallest of ten Criterion medians; other jobs ran on the other
+cores.
 The slices use AVX-512F.
 =benchmarks/results/beside-std= has all rounds.
 
@@ -166,8 +166,8 @@ shortest of 15 calls, from 18 December 2026:
 | of size 2^-1000 to 2^1000 | 0.450 | 0.455 | 1.372 |
 | 1e300, 1, -1e300, 1e-300, over and over | 0.492 | 0.498 | 1.524 |
 
-With numbers of very different size, =repro_sum= and =xsum_large= take the same
-time.
+With numbers spanning wide exponent ranges, =repro_sum= and =xsum_large= take
+the same time.
 
 * Speed of the Cholesky factor
 
@@ -176,9 +176,9 @@ The table compares it with a loop over rows that uses ordinary products, on one
 core of a Xeon Platinum 8358.
 A time is the median of 201 interleaved rounds.
 The matrix has the entries =exp(-|i - j| / 10)=, with 0.1 added to the diagonal.
-The proof is =proves_positive_definite=.
+The certificate is =proves_positive_definite=.
 
-| Order | Factor | Factor, ordinary | Solution | Solution, ordinary | Proof |
+| Order | Factor | Factor, ordinary | Solution | Solution, ordinary | Certificate |
 |-------+--------+------------------+----------+--------------------+-------|
 | 3 | 149 ns | 46 ns | 164 ns | 30 ns | 83 ns |
 | 6 | 466 ns | 124 ns | 304 ns | 72 ns | 200 ns |
@@ -247,7 +247,7 @@ Compile with binary64 round-to-nearest-even, gradual underflow and no
 reassociation.
 The kernels use explicit fused products.
 On x86 the header uses the FMA instruction if the CPU has it.
-This also holds in a build for any x86-64 CPU.
+That dispatch also applies in a build for any x86-64 CPU.
 On other CPUs the header computes the fused product in software.
 =rgsafemath_fma_scalar(a, b, c)= gives access to both versions.
 It rounds =a * b + c= once for every input, including subnormal results,
@@ -256,7 +256,7 @@ overflow, infinities and NaN.
 To evaluate many pairs, store the arguments in an array and call
 =rgsafemath_exp_array(x, out, n)=.
 Each value has the bits of =rgsafemath_exp_scalar=.
-This holds at any place in the array and on every CPU.
+That bitwise identity applies at any place in the array and on every CPU.
 =out= may be =x= itself.
 With AVX2 and FMA the function takes four values at a time.
 
@@ -313,9 +313,9 @@ It draws 10^7 to 10^8 samples from each of 88 boxes.
 
 =statistics_oracles.py= computes further values of the functions in =statistics=
 with 256-bit =mpmath=.
-They cover the worst samples of that search, subnormal and huge arguments, the
-neighbours of zeros and poles, and probabilities down to the smallest binary64
-number.
+They cover the worst samples of that search, subnormal and large-magnitude
+arguments, the neighbours of zeros and poles, and probabilities down to the
+smallest binary64 number.
 The test =statistics_oracle= compares them, and checks identities such as the
 duplication formula of the gamma function.
 
@@ -385,7 +385,7 @@ Some results have no such figure:
   Its relative error there is at most 2e-16 for negative arguments.
   For positive ones it grows with the argument, to about 2e-14 at 10.
   =erfcx_deriv_certified= has no such region.
-- =log_sum_exp_certified= rounds several times and can be off by a few ULP.
+- =log_sum_exp_certified= rounds multiple times and can be off by a few ULP.
 - =ln_gamma_certified= has two zeros between any two poles below -2.
   There an absolute error of 2^-63 comes on top.
 - =ln_beta_certified= is zero on a curve through (1, 1).
@@ -475,8 +475,7 @@ In =statrs= the largest error of the Student t distribution is at t = 1e160,
 where the square of t overflows.
 That of the incomplete gamma function is at x = 5e-324, where it returns 0.
 An infinite x, which it refuses, is left out for =statrs=.
-Both quantiles have no figure, because they stop with a panic at some of these
-values.
+Both quantiles have no figure; they stop with a panic at some of these values.
 
 * Polyglot API parity
 
@@ -522,8 +521,9 @@ The functions of =frameops=, =batchgeom= and =binary128= are the exception.
 
 - =rgsafemath_core::eft=: =two_sum=, =fast_two_sum=, =two_prod=, =two_prod_fma=.
   Also =exact_fma_ro=, =Sum2=, =Neumaier=, =sum2=, =dot2=, =sum_k=, =dot_k=.
-  Matrix EFTs: =gemv_dot2=, =gemv_dot2_colmajor=, =gemm_dot2=,
-  =gemm_dot2_colmajor=, and =csr_dot2_residual=.
+  Matrix error-free transformations:
+  =gemv_dot2=, =gemv_dot2_colmajor=, =gemm_dot2=, =gemm_dot2_colmajor=, and
+  =csr_dot2_residual=.
   Loops over one number at a time: =sum_plain=, =dot_plain=,
   =sum2_seq=, =dot2_seq=, and =dot2_dekker=, which needs no fused multiply-add.
   Means and rows: =mean2=, =mean2_by=, =mean2_rows=, and =sum2_rows=.
@@ -611,7 +611,7 @@ The functions of =frameops=, =batchgeom= and =binary128= are the exception.
   Orthorhombic cell: =dist2_ortho_many=, =dist2_ortho_pairs=, =wrap_ortho_many=.
   General cell: =dist2_wrap_many=, =dist2_wrap_pairs=, =wrap_many=.
 - =rgsafemath_core::spd=: =SpdFactor=, =SpdFactorError=, =StorageOrder=.
-  Proof alone: =proves_positive_definite=.
+  Certificate alone: =proves_positive_definite=.
 - =rgsafemath_core::cert=: =gamma=, =ErrorClass=, =Interval=.
   Oracles: =exact_sum_f64= and =exact_dot_f64=.
   Finite =Interval= ops move <= 1 ULP outward: =+=, =-=, =*=, =div_scalar=.
@@ -683,7 +683,8 @@ The functions of =frameops=, =batchgeom= and =binary128= are the exception.
   =repro_sum= is reproducible finite summation: one nearest-even rounding.
   It is invariant under permutation and partition.
   =repro_dot= rounds the exact dot once, to nearest even.
-  It is not the 552-byte =repro_sum= partition.
+  It uses a dedicated product accumulator instead of the 552-byte =repro_sum=
+  partition.
   =repro_dot_rows= is =repro_dot= on every row of a matrix.
   A compensated sum with a bound for its error decides most sums and dot
   products.
@@ -768,7 +769,7 @@ The first three need C++17 and no library.
   The functions in =lanes= call the widest set of the processor.
   The sets =sse2=, =avx2= and =avx512= are namespaces, with =scalar= off x86.
   The type =Pack= of a set is for kernels of your own.
-  Every set returns the same bits, because no sum fuses with a product.
+  Every set returns the same bits; no sum fuses with a product.
   =mul_add= and =mul_sub= round once in every set.
   =bytes_below= compares one byte for each lane.
   =store_positions= lists the lanes of a mask.
@@ -865,7 +866,7 @@ Selected timings in microseconds:
 | 256x256x256, 3 percent | 466 | 461 | 463 | 2825 |
 
 Each nonzero entry is an integer of 53 bits times 2^e, with e from -10 to 10.
-Each time is the shortest of several calls.
+Each time is the shortest of repeated calls.
 Every way returns the same bits.
 
 =benchmarks/bench_compare.c= times 451 products with v0.10.1 and v0.11.0.
@@ -891,7 +892,7 @@ The receipts list these tiles, the choice of the engine, and the threads.
 
 With =std=, =ExactGemmSelect::Auto= asks a =BayesianDispatcher= which way to
 take.
-There is one for the whole process.
+One dispatcher instance serves the whole process.
 A product does without it if it has at most 16 outputs, or if a sum with
 certificates is expected to be done before the dispatcher has an answer.
 The first choice of the dispatcher follows from the expected times.
@@ -967,7 +968,7 @@ the tile in =default_cpu_profile= if that is wider.
 
 =centered_crt_gemm_i64= returns one exact integer product.
 The six modes are =Zero=, =Fp32=, =Fp64=, =Mean=, =MeanFp32=, and =MeanFp64=.
-They change the proved radius, not the integer.
+They change the certified radius while leaving the integer unchanged.
 =centered_crt_recommended_mode= picks the cheapest mode.
 The C ABI splits each i128 into =out_hi= and =out_lo=.
 Python returns a Python int, or an object array, plus the pass count.
@@ -1095,7 +1096,7 @@ JAX and PyTorch call these kernels through the libraries of @@rst::doc:`../howto
 Use =gemm_exact_residual(A, B, C)= in Python or C++20.
 In C, call =rgsafemath_gemm_exact_residual=.
 It returns the nearest-even binary64 value of exact =C - A @ B=.
-This is a separate, opt-in CPU operation.
+This residual is a separate, opt-in CPU operation.
 =DeferredDense= takes a dot product for every output.
 It leaves a product to the packed engine if that should save 30 percent of the
 time.
@@ -1142,7 +1143,7 @@ the smallest subnormal.
 For such a column, the solver tries a common denominator =q= up to =2^20= and an
 integer vector =p=.
 It checks every digit of =A p - q b= with the exact product accumulator.
-Only exact cancellation in every row and a proof of positive definiteness
+Only exact cancellation in every row and a certificate of positive definiteness
 justify rounding =p / q= component by component.
 The denominator limit bounds the search and never relaxes the equality.
 The direct check of a supplied high and low pair leaves the pair unchanged.
@@ -1161,10 +1162,11 @@ A serial caller can omit the argument.
 It accumulates =B - A H - A L= exactly before bounding the error.
 For strictly diagonally dominant matrices the smallest row slack bounds the
 inverse infinity norm by its reciprocal.
-Otherwise a shifted Cholesky proof bounds the smallest eigenvalue from below.
+Otherwise a shifted Cholesky certificate bounds the smallest eigenvalue from
+below.
 The error bound must fit inside the gap to each nearest rounding boundary.
-At an exact midpoint the proof requires an exact zero residual and uses ties to
-even.
+At an exact midpoint the certificate requires an exact zero residual and uses
+ties to even.
 
 Only =SolveStatus::certified= writes the output, with each component rounded to
 nearest, ties to even.
@@ -1174,9 +1176,9 @@ Intermediate factors, eigenvectors and other vendor operations have separate
 error bounds.
 Compile the host check with IEEE arithmetic, round to nearest and gradual
 underflow.
-With =-ffast-math= the routine returns =SolveStatus::inconclusive=, because the
-compiler may reorder the bounds.
-This also holds for eigenpairs.
+With =-ffast-math= the routine returns =SolveStatus::inconclusive=; the compiler
+may reorder the bounds.
+The same rule applies to eigenpairs.
 
 =integrations/gpu_ozaki/verified_spd.cpp= uses POTRF once per matrix and reuses
 that factor for four right-hand sides.
@@ -1187,7 +1189,7 @@ Pass its standard output and standard error as the two file arguments of
 It solves each dyadic rank-one update of the identity with rational arithmetic
 and checks every result bit.
 =verified_spd_host.cpp= runs the same matrices and checker with an Eigen factor.
-Compile either driver with OpenMP to distribute the proof rows across
+Compile either driver with OpenMP to distribute the verification rows across
 =OMP_NUM_THREADS= workers.
 Each solver call runs on the calling thread.
 The reported device medians include transfers and synchronization.
@@ -1282,9 +1284,9 @@ It gives no guarantee about how a device computes intermediate values.
 Order-independent =ReproAcc= / =repro_sum= remains the default reduction.
 Use opt-in =OrderedF64= only when explicit operand pairing order matters.
 
-=OrderedF64= represents a partial reduction over a fixed logical index range.
+=OrderedF64= is a partial reduction over a fixed logical index range.
 Use the same stream identifier, length, and operator in each language.
-Give every value its stable logical index, not its local arrival position.
+Give every value its stable logical index instead of its local arrival position.
 Ordinary =push= accepts binary64, and =push_bits= avoids input conversion.
 =push_span_bits= accepts a contiguous bit range efficiently.
 Partial states can be merged or transported in the little-endian RGO1 format.
@@ -1309,12 +1311,12 @@ No BLAS, JAX, device execution, or compiler rewrite is involved here.
 
 The =eig_cert= module refines symmetric pencils =A x = lam B x=.
 =B= is symmetric positive definite.
-There is no binary64 Householder reduction.
+No binary64 Householder reduction runs here.
 A column residual =r = (A - lam B) x= is an exact triple product.
 It is held in a 100-limb superaccumulator (base =3 * (-1074)=).
 Each product is split into 53-bit chunks, added with no intermediate rounding,
 and rounded once, nearest even.
-This is not =ReproAcc= and not =two_prod_fma=.
+That 100-limb accumulator is separate from =ReproAcc= and =two_prod_fma=.
 
 - =sym_gev_exact_residual= and =sym_gev_exact_residual_colmajor= (C11 =rgsafemath_sym_gev_exact_residual= and =_cm=):
   =R = A X - B X diag(lambda)= for row-major or column-major =X=.
@@ -1393,16 +1395,16 @@ Without AVX-512F that span is two AVX2 groups.
 =prefetch_bytes= starts at zero.
 =twosum_prefix= is the aligned entries on Knuth's two-sum before a proved tail.
 The default is 256, and 2048 remains selectable.
-A later chunk that fails the proof returns to Knuth's two-sum.
+A later chunk that fails the bound check returns to Knuth's two-sum.
 =ReduceNormTail::TwoStep= loads two 16-element AVX-512 norm steps in one turn.
 =ReduceNormTail::OneStep= loads one step.
 The two-step tail is the default.
 On AVX-512, =dot2= uses one product step on a proved tail.
 The sign test is one or of the product sign bits.
 A negative lane or a negative product uses the mixed-sign bound.
-A chunk that fails that proof returns to Knuth's two-sum.
-The step looks at the proof after 32, 128 and 512 entries of a chunk.
-It stops there when the products so far rule the proof out.
+A chunk that fails that bound check returns to Knuth's two-sum.
+The step checks the bound after 32, 128 and 512 entries of a chunk.
+It stops there when the products so far rule the bound out.
 Rounding at the limit can leave the stop to a later look.
 In a large matrix, =gemv_dot2= then prefetches 1024 bytes ahead.
 The matrix takes at least 512 KiB and at least twice the second cache of a core.
@@ -1412,7 +1414,7 @@ No argument turns this prefetch off.
 =dot2= and =dot2_rows= do not prefetch.
 =dot2_tuned= does so only with =prefetch_bytes=.
 =ReduceProof::Knuth= still selects that two-sum tail.
-The default proof uses the proved tail and honors a non-default prefix.
+The default mode uses the proved tail and honors a non-default prefix.
 The dominating dot uses that proved tail and honors the prefix.
 Knuth's two-sum tail does not use the prefix.
 Fortran =blue_norm2_tuned= and =dot2_tuned= take these choices.
@@ -1433,7 +1435,7 @@ Lane and block shares stay on Knuth's two-sum and do not read that code.
 =frame_kabsch_rotation=.
 =H[j][k]= is the sum over =i= of =w_i * a_i[j] * b_i[k]=.
 The rotation =R= brings the rows =b_i R= onto the rows =a_i=.
-=values= holds four eigenvalues in descending order, in the units of =H=.
+=values= stores four eigenvalues in descending order, in the units of =H=.
 =vectors[k]= is the quaternion =(w, x, y, z)= of =values[k]=.
 Read as a map of column vectors, =R= is the standard right-handed (Hamilton)
 rotation matrix of the stored quaternion =(w, x, y, z)=.
@@ -1468,11 +1470,11 @@ The functions do not allocate and do not panic.
 =frame_symmetric_eigen= solves the leading =n= by =n= block of a symmetric
 matrix, =n= at most 4, and reads the upper triangle.
 It is the block solve used when a frame alignment refits a tie.
-It is not a general symmetric eigensolver.
+It handles only small tie-refit blocks up to order 4.
 Values past that block are zero, and the matching vectors are unit vectors.
 =n= above 4, or an entry that is not finite, gives NaN in every value and every
 vector.
-There is no C entry and no Python entry. @@rst::cite:`hornClosedFormAbsoluteOrientation1987`@@, @@rst::cite:`kabschSolutionBestRotation1976`@@,
+No C or Python binding exposes it. @@rst::cite:`hornClosedFormAbsoluteOrientation1987`@@, @@rst::cite:`kabschSolutionBestRotation1976`@@,
 and @@rst::cite:`theobaldQuaternionCharacteristicPolynomial2005`@@ are the
 sources.
 =frame_symmetric_eigen= uses cyclic Jacobi and the relative rule of @@rst::cite:`demmelJacobiMethodMoreAccurate1992`@@.

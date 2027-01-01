@@ -58,11 +58,11 @@ That matching is the unique minimum, and its total is 4.
 An empty side returns no pairs and a total of 0, under every solver.
 The other side may be any length.
 The call does not allocate storage for that side.
-A certificate is omitted, because its duals would hold one entry per row and per
+A certificate is omitted; its duals would store one entry per row and per
 column.
 =unique= is =None= when the detail is =Matching=.
 =certificate= is present when the detail is =Certificate= and the stored duals
-prove the matching.
+certify the matching.
 A true =unique= flag can leave =certificate= empty.
 =solver= is =KuhnMunkres= or =ShortestPaths=.
 It names the method whose tie break produced the pairs.
@@ -105,7 +105,7 @@ On a square finite matrix the configured solver runs on those negated costs.
 =Solver::KuhnMunkres= stays Kuhn-Munkres.
 =Detail::Matching= returns the pairs and the total.
 =Detail::Uniqueness= also sets =unique=.
-=Detail::Certificate= also returns duals when those duals prove the matching.
+=Detail::Certificate= also returns duals when those duals certify the matching.
 Each level includes the one before it.
 
 * Rectangular costs and forbidden pairs
@@ -162,7 +162,7 @@ It exceeds any finite slack.
 =Guard::Preserve= returns the unguarded walk.
 A gap near =1e-12= on costs near 1 stays with the walk, including
 =[[1, 1 + 1e-12], [1 + 1e-12, 1]]=.
-The shipped test that puts =1e-12= off a zero diagonal is repaired.
+The bundled test that puts =1e-12= off a zero diagonal is repaired.
 One =1e100=, =1e12=, or =1e15= among small integers is repaired.
 A matrix with half of its entries equal to =1e100= is repaired.
 =Preserve= is the setting for a bit-for-bit walk.
@@ -170,7 +170,8 @@ A rectangular or forbidden scan scales by a power of two only far enough that
 sums of the largest entries stay finite.
 An entry far below the rounding of the largest may flush to zero.
 That flush is not an error.
-Shortest-path optimality holds up to rounding relative to the largest magnitude.
+Shortest-path optimality remains valid up to rounding relative to the largest
+magnitude.
 When every perfect matching must use entries near =1e308=, shortest paths can
 miss a better finite part.
 One such matrix is =[[1, 1e308, 1e308], [2, 1e308, 1e308], [0, 1e308, 1e308]]=.
@@ -183,12 +184,12 @@ Rectangular assignment follows @@rst::cite:`crouseImplementingRectangularAssignm
 
 * Certificate
 
-=Detail::Certificate= returns a =Certificate= when the stored duals prove the
+=Detail::Certificate= returns a =Certificate= when the stored duals certify the
 matching.
-That proof can be absent while =unique= is true.
+That certificate can be absent while =unique= is true.
 On the Kuhn-Munkres path the certificate uses the separation of @@rst::cite:`goswamiAnnealGlobalOptimization2026`@@
 at every order, and =certifies= adds nothing stricter.
-Where that separation holds, =unique= is true even when the dense-scan flag is
+Where that separation applies, =unique= is true even when the dense-scan flag is
 false, and the certificate is still issued.
 Both details report that flag.
 A nearby matrix can reuse those duals.

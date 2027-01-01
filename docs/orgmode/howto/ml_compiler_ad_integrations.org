@@ -5,7 +5,8 @@ It keeps graph capture intact and avoids Python fallback loops.
 
 * MLIR lowering (=integrations/mlir/rgsafemath_kernels.mlir=)
 
-Scientific DSLs in MLIR (=scf=, =arith=, =math=, =memref=) call the C11 ABI.
+Scientific domain-specific languages in MLIR (=scf=, =arith=, =math=, =memref=)
+call the C11 ABI.
 Lower through =mlir-opt=, =mlir-translate --mlir-to-llvmir=, and =llc -O3=.
 Link the resulting native object files against =librgsafemath.so=.
 Naive =math.exp(x*x) * erfc(x)= returns =NaN= at =x = 30=.
@@ -105,8 +106,8 @@ Calls dispatch through =jax.ffi.ffi_call=.
 AD rules use =@jax.custom_jvp= and =@jax.custom_vjp=.
 Row reductions take =axis= and =keepdims=, including nested =vmap=.
 =mode="repro"= and =mode="accurate"= require strict =float64=.
-There is no silent downgrade when =jax_enable_x64= is false.
-Device arrays are never silently copied to the host.
+Neither mode downgrades precision when =jax_enable_x64= is false.
+Device arrays are never copied to the host without an explicit transfer.
 On Linux, start in the repository root with JAX and =rgsafemath= installed in
 the same environment.
 The build needs Cargo and a C++17 compiler with OpenMP.
@@ -131,7 +132,7 @@ A custom =CARGO_TARGET_DIR= works for both.
 
 The CUDA build takes the headers and dynamic runtime from the toolkit containing
 =nvcc=.
-Set =RGSAFEMATH_NVCC= to the compiler path when several toolkits are installed.
+Set =RGSAFEMATH_NVCC= to the compiler path when multiple toolkits are installed.
 The CUDA handler links the runtime directly for =cudaMemsetAsync=.
 It keeps float64 buffers on the XLA stream and never calls =cudaMemcpy=.
 On RTX 5070 (CUDA 13.4, JAX 0.12.1), JAX CUDA FFI passed 6 tests, skipped 0.
@@ -162,7 +163,7 @@ batched = jax.jit(jax.vmap(rgj.repro_sum))
 
 =repro_sum= and =repro_dot= give the same bits in =torch.compile=, in =jax.jit=,
 and in Python.
-These bits do not depend on the number of threads or on the order of the terms.
+These bits do not depend on the number of threads or term order.
 On the CPU, =sum2= also gives the same bits in all three.
 Another order of the terms can change its last bits.
 
@@ -174,7 +175,8 @@ Highway compiles the same source once for each instruction set.
 It dispatches via =HWY_DYNAMIC_DISPATCH= across reductions and special slices.
 Implemented kernels: =sum2=, =dot2=, =erfcx_slice=, and =exp_slice=.
 Also included: =phi1_slice=, =phi2_slice=, and =log_sum_exp=.
-One translation unit (=-ffp-contract=off -O3=) holds the code of every target.
+One translation unit (=-ffp-contract=off -O3=) contains the code of every
+target.
 The test compares each kernel with the Rust one on every target of the CPU.
 All bits agree with Highway 1.0.7 and 1.4.0 on AVX-512, AVX2 and SSE.
 They also agree under emulation on NEON, and on SVE with 128 to 1024 bits.

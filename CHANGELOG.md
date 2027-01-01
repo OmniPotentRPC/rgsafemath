@@ -12,6 +12,11 @@ All notable changes to `rgsafemath` will be documented in this file.
   The bits stay the same.
 
 ### Fixed
+- A CPU that loses its AMX registers during a matrix product can return
+  incorrect sums. Each tile product carries a marker. If the marker changes,
+  the library recomputes the affected sums with vector instructions and
+  stops using AMX in that process. The AMX implementation in
+  `integrations/gpu_ozaki` also checks the marker.
 - Interval operations step to the adjacent binary64 value even when the
   caller compiles with Clang and fast math. The lower and upper bounds
   then enclose the exact result for the tested sums and products.

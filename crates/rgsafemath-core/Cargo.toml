@@ -12,6 +12,7 @@ documentation = "https://docs.rs/rgsafemath-core"
 description = "SOTA certified compensated summation, SIMD EFT, Ozaki Scheme II GEMM/Gram, Sollya elementary reductions, and directed-rounding enclosures."
 keywords.workspace = true
 categories.workspace = true
+autotests = false
 
 [features]
 default = ["std"]
@@ -59,3 +60,35 @@ harness = false
 name = "walk_layout_bench"
 harness = false
 required-features = ["std"]
+
+[[test]]
+name = "kernel_bits"
+path = "tests/kernel_bits.rs"
+
+[[test]]
+name = "certified_hard_cases"
+path = "tests/certified_hard_cases.rs"
+
+[[test]]
+name = "interval_tight_oracle"
+path = "tests/interval_tight_oracle.rs"
+
+[[test]]
+name = "spd_factor"
+path = "tests/spd_factor.rs"
+
+[[test]]
+name = "statistics_oracle"
+path = "tests/statistics_oracle.rs"
+
+[[test]]
+name = "errors"
+path = "tests/errors.rs"
+
+[[test]]
+name = "forked_child"
+path = "tests/forked_child.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

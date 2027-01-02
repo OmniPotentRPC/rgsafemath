@@ -462,3 +462,20 @@ proptest! {
         prop_assert!(e.lo == e.hi || e.lo.next_up() == e.hi);
     }
 }
+
+#[test]
+fn replaced_profiles_stay_inside_the_default_range() {
+    let (exact, iv) = (PrecisionTier::ReproAcc, PrecisionTier::IntervalCertified);
+    let profile = TierProfile {
+        encloses: true,
+        ..exact.profile()
+    };
+    let ladder = Ladder::new(exact.mask_bit() | iv.mask_bit()).with_profile(iv, profile);
+    assert!(ladder.permits(iv, &ErrorBudget::verified(1e-12)));
+    assert!(ladder.permits(iv, &ErrorBudget::invariant()));
+    let capped = ErrorBudget {
+        max_tier: PrecisionTier::F64,
+        ..ErrorBudget::unconstrained()
+    };
+    assert!(!ladder.permits(iv, &capped));
+}

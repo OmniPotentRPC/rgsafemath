@@ -199,14 +199,23 @@ impl Ladder {
 
     /// Whether `budget` permits `tier` on this ladder.
     ///
-    /// `min_tier` and `max_tier` bound the position on the ladder.
+    /// `min_tier` and `max_tier` bound the position on the ladder. A tier with a replaced
+    /// profile is compared with their default profiles by [`TierProfile::rank`] alone.
     #[must_use]
     pub fn permits(&self, tier: PrecisionTier, budget: &ErrorBudget) -> bool {
         let p = self.profile(tier);
-        let key = self.key(tier);
+        let inside = if p == tier.profile() {
+            let key = |t: PrecisionTier| {
+                let (bits, exp) = t.profile().rank();
+                (bits, exp, t as u8)
+            };
+            key(budget.min_tier) <= key(tier) && key(tier) <= key(budget.max_tier)
+        } else {
+            budget.min_tier.profile().rank() <= p.rank()
+                && p.rank() <= budget.max_tier.profile().rank()
+        };
         self.supported & tier.mask_bit() != 0
-            && self.key(budget.min_tier) <= key
-            && key <= self.key(budget.max_tier)
+            && inside
             && (budget.allows_emulation() || !p.emulated)
             && (!budget.requires_rank_invariant() || p.invariant)
             && (!budget.requires_certified_enclosure() || p.encloses)

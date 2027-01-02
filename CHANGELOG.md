@@ -4,12 +4,32 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `bounds` describes each precision tier by precision, range, order independence
+  and verification. `Ladder` and `next_sound_rung` escalate to a tier that
+  improves what was missing. `ErrorBound` pairs a value with an absolute radius,
+  and `ErrorBudget::admits` judges it.
+- `ContextualBandit` gains `try_from_priors`, `state`, `restore`, `select_fresh`
+  and `forget`, with the `BanditState` type.
+- `ozaki_moduli_for_condition` plans moduli for an error relative to the result.
+- `ReproAcc::try_merge_wire`, `add_scaled` and `enclosure`, and
+  `ExactTripleAcc::merge_slice`.
+- `with_default_fp_env` runs code in the default floating-point environment.
+
+### Fixed
+- `EscalationSignal::breaches` refuses infinite and negative reports and applies
+  `max_ulp`.
+- Long runs of `ReproAcc::merge_slice` normalize their limbs.
+- `ErrorBudget` and `EscalationSignal` survive a round trip through JSON.
+
+### Changed
+- The entry for 0.29.0 no longer lists `BanditState`, which that release lacks.
+
 ## [0.29.0] - 2027-01-02
 
 ### Added
-- `ContextualBandit<D, K>` and `BanditState<D, K>` in `rgsafemath-core` provide
-  a `no_std` ridge-regularized LinUCB contextual bandit with deterministic
-  tie-breaking, bounded reward updates, and non-finite input rejection.
+- `ContextualBandit<D, K>` in `rgsafemath-core` provides a `no_std` linear
+  contextual bandit with masked selection and non-finite input rejection.
 - `PrecisionTier`, `ErrorBudget`, `EscalationSignal`, `next_rung`, and
   `ozaki_moduli_for_error` in `rgsafemath-core` provide ordered precision
   rungs with exact dyadic unit roundoffs, monotonic error-budget escalation,

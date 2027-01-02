@@ -3,6 +3,9 @@
 
 //! Device-independent precision ladder, error budgets, and certified escalation transitions.
 //!
+//! The order of [`PrecisionTier`] fixes identifiers. [`crate::bounds`] describes what each tier
+//! offers and judges error bounds with a fixed unit.
+//!
 //! These `no_std` value types define the shared accuracy vocabulary between `rgsafemath-core`
 //! kernels and adaptive batch planners such as `rgweave`. Hardware realization (native GPU FP64,
 //! INT8 Tensor Core Ozaki Scheme II CRT, CPU AVX-512 VNNI/AMX CRT, or SIMD EFT) is chosen
@@ -135,10 +138,13 @@ pub const FLAG_RETURN_BEST_ON_EXHAUSTED: u32 = 1 << 3;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ErrorBudget {
     /// Maximum acceptable relative error (`NaN` means unconstrained).
+    #[cfg_attr(feature = "serde", serde(with = "crate::bounds::nan_as_none"))]
     pub max_rel_err: f64,
     /// Maximum acceptable absolute error (`NaN` means unconstrained).
+    #[cfg_attr(feature = "serde", serde(with = "crate::bounds::nan_as_none"))]
     pub max_abs_err: f64,
     /// Maximum acceptable error in ULPs (`NaN` means unconstrained).
+    #[cfg_attr(feature = "serde", serde(with = "crate::bounds::nan_as_none"))]
     pub max_ulp: f64,
     /// Lowest acceptable starting rung.
     pub min_tier: PrecisionTier,
@@ -280,10 +286,13 @@ pub struct EscalationSignal {
     /// Stable item index in the batch.
     pub item_index: u64,
     /// Relative or absolute residual norm (`NaN` if not reported).
+    #[cfg_attr(feature = "serde", serde(with = "crate::bounds::nan_as_none"))]
     pub residual_norm: f64,
     /// Condition-number estimate (`NaN` if not reported).
+    #[cfg_attr(feature = "serde", serde(with = "crate::bounds::nan_as_none"))]
     pub cond_est: f64,
     /// Certified interval width (`NaN` if not reported).
+    #[cfg_attr(feature = "serde", serde(with = "crate::bounds::nan_as_none"))]
     pub interval_width: f64,
     /// Bitflags (`SIGNAL_OVERFLOW`, `SIGNAL_UNDERFLOW_SUBNORMAL`, `SIGNAL_NAN_DETECTED`,
     /// `SIGNAL_CALLER_REJECTED`).
@@ -304,10 +313,26 @@ impl EscalationSignal {
     }
 
     /// Whether this item breaches `budget` at `current` precision and must escalate.
+    ///
+    /// An infinite or negative report breaches every budget. `max_ulp` counts units in the last
+    /// place of binary64 and limits `cond_est` times the unit roundoff of `current`.
+    /// `residual_norm` and `interval_width` have no unit of their own, so a kernel that reports
+    /// them has to use the unit of the limit that the budget sets.
+    /// [`ErrorBudget::admits`] judges an [`ErrorBound`](crate::ErrorBound), whose unit is fixed.
     #[must_use]
     pub fn breaches(&self, budget: &ErrorBudget, current: PrecisionTier) -> bool {
         if self.flags != 0 {
             return true;
+        }
+        let invalid = |x: f64| !x.is_nan() && !(x.is_finite() && x >= 0.0);
+        if invalid(self.residual_norm) || invalid(self.cond_est) || invalid(self.interval_width) {
+            return true;
+        }
+        if self.cond_est > 0.0 && budget.max_ulp.is_finite() {
+            let est_rel = self.cond_est * current.nominal_unit_roundoff();
+            if est_rel > budget.max_ulp * PrecisionTier::F64.nominal_unit_roundoff() {
+                return true;
+            }
         }
         if self.residual_norm.is_finite() {
             if budget.max_abs_err.is_finite() && self.residual_norm > budget.max_abs_err {

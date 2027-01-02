@@ -42,6 +42,7 @@ mod accurate;
 pub mod affine_norm;
 pub mod batchgeom;
 pub mod binary128;
+pub mod bounds;
 pub mod centered_crt;
 pub mod cert;
 pub mod circular;
@@ -97,6 +98,10 @@ mod wide_sum;
 
 pub use affine_norm::{affine_norm_definitely_outside, affine_norm_sq_cmp};
 pub use binary128::{Acc, Arith, Binary128, Binary128Interval, Binary128Opts, Block, Tier};
+pub use bounds::{
+    BoundKind, BudgetError, EXACT_BITS, ErrorBound, Ladder, Need, TierProfile, gamma_for,
+    magnitude_upper, next_sound_rung, ulp,
+};
 pub use centered_crt::{
     CENTERED_MODULI, CenterMode, CenteredCrtError, CenteredCrtGemm, CenteredCrtModeCost,
     CenteredCrtRecommendation, ExactGemmBackend, ExactGemmSelect, ODD_LATTICE_MODULI,
@@ -116,8 +121,8 @@ pub use circular::{
 };
 pub use cutoff::division_cutoff_ge;
 pub use dispatch::{
-    BayesianDispatcher, ContextualBandit, DispatchPolicy, DispatcherStats, ExactGemmArm,
-    context_features,
+    BanditError, BanditState, BayesianDispatcher, ContextualBandit, DispatchPolicy,
+    DispatcherStats, ExactGemmArm, context_features,
 };
 #[cfg(feature = "std")]
 pub use dispatch::{
@@ -154,6 +159,7 @@ pub use elem::{
     ln_fast, ln_fast_slice, ln_reduced, ln1p_certified, ln1p_certified_slice,
     ln1p_certified_slice_parallel, log2_certified, log10_certified, one_minus_sum,
 };
+pub use environment::{fp_env_is_default, with_default_fp_env};
 pub use erfcx_moments::{
     ERFCX_MOMENTS_MAX_ORDER, ErfcxGap, ErfcxMomentMethod, ErfcxMoments, erfcx_gap_certified,
     erfcx_moments_certified,
@@ -221,10 +227,10 @@ pub use ozaki::{
     OZAKI_II_INT8_MODULI_20, OzakiAccuracyPlan, OzakiCsShift, OzakiError, OzakiGemm, OzakiMode,
     OzakiScalePolicy, f64_to_fp8_e4m3, f64_to_fp8_e5m2, fp8_e4m3_to_f64, fp8_e5m2_to_f64,
     gram_upper_f32, gram_upper_f64, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
-    ozaki_fp8_e4m3_gemm, ozaki_fp8_e5m2_gemm, ozaki_moduli_for_error, ozaki2_certified_cs_shift,
-    ozaki2_dot, ozaki2_gemm, ozaki2_gemm_adaptive, ozaki2_gemm_colmajor, ozaki2_gemm_into,
-    ozaki2_gemm_into_colmajor, ozaki2_sqrt_half_product_lo, plan_ozaki_fp8_slices,
-    plan_ozaki2_moduli, u64_values_fit_f64,
+    ozaki_fp8_e4m3_gemm, ozaki_fp8_e5m2_gemm, ozaki_moduli_for_condition, ozaki_moduli_for_error,
+    ozaki2_certified_cs_shift, ozaki2_dot, ozaki2_gemm, ozaki2_gemm_adaptive, ozaki2_gemm_colmajor,
+    ozaki2_gemm_into, ozaki2_gemm_into_colmajor, ozaki2_sqrt_half_product_lo,
+    plan_ozaki_fp8_slices, plan_ozaki2_moduli, u64_values_fit_f64,
 };
 pub use partial::{
     PartialSum, SumDigits, merge_partial_sums, repro_sum_columns, round_partial_sums,

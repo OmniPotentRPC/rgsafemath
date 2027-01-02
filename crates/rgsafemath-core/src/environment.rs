@@ -18,6 +18,29 @@ pub(crate) fn in_default<R>(work: impl FnOnce() -> R) -> R {
     Environment(register::DEFAULT).run(work)
 }
 
+/// Runs `work` in the default floating-point environment and restores the caller's afterwards,
+/// also when `work` panics or changes the environment itself.
+///
+/// In the default environment operations round to nearest, subnormal numbers count and no
+/// exception traps. This acts on x86 and AArch64.
+pub fn with_default_fp_env<R>(work: impl FnOnce() -> R) -> R {
+    if cfg!(miri) {
+        return work();
+    }
+    let control = register::get();
+    between(
+        register::DEFAULT | (control & register::OCCURRED),
+        control,
+        work,
+    )
+}
+
+/// Whether this thread runs in the default floating-point environment.
+#[must_use]
+pub fn fp_env_is_default() -> bool {
+    Environment::current().0 == register::DEFAULT
+}
+
 /// The environment of a thread, for the threads of the pool that share its loop.
 #[derive(Clone, Copy)]
 pub(crate) struct Environment(u64);
@@ -228,6 +251,19 @@ pub(crate) mod tests {
         };
         let others = OTHERS.iter().filter(|(_, control)| *control != 0);
         others.map(run).collect()
+    }
+
+    #[test]
+    fn the_public_guard_enters_and_leaves_the_default_environment() {
+        assert!(fp_env_is_default());
+        for &(name, control) in OTHERS {
+            let (outside, inside) = between(control, register::DEFAULT, || {
+                (fp_env_is_default(), with_default_fp_env(fp_env_is_default))
+            });
+            assert!(!outside && inside, "{name}");
+            with_default_fp_env(|| register::set(control));
+            assert!(fp_env_is_default(), "{name}");
+        }
     }
 
     #[test]

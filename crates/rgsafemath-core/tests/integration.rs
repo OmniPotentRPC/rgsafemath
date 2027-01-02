@@ -3,6 +3,8 @@
 
 //! Consolidated integration test binary for `rgsafemath-core`.
 
+#[path = "adaptive.rs"]
+mod adaptive;
 #[path = "batched_trsm.rs"]
 mod batched_trsm;
 #[path = "binary128_api.rs"]

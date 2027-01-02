@@ -411,10 +411,197 @@ impl<const D: usize, const K: usize> ContextualBandit<D, K> {
         theta
     }
 
+    /// [`Self::from_priors`] that refuses parameters outside their domain instead of replacing
+    /// them.
+    ///
+    /// # Errors
+    /// [`BanditError::Parameter`] unless all priors are finite, both variances are positive and
+    /// finite, and `dominance_ln` is nonnegative and finite.
+    pub fn try_from_priors(
+        cold_start: [[f64; D]; K],
+        prior_var: f64,
+        noise_var: f64,
+        dominance_ln: f64,
+        policy: DispatchPolicy,
+    ) -> Result<Self, BanditError> {
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        if !positive(prior_var)
+            || !positive(noise_var)
+            || !(dominance_ln.is_finite() && dominance_ln >= 0.0)
+            || cold_start.as_flattened().iter().any(|v| !v.is_finite())
+        {
+            return Err(BanditError::Parameter);
+        }
+        Ok(Self::from_priors(
+            cold_start,
+            prior_var,
+            noise_var,
+            dominance_ln,
+            policy,
+        ))
+    }
+
+    /// The learned posteriors and counters.
+    #[must_use]
+    pub fn state(&self) -> BanditState<D, K> {
+        BanditState {
+            means: self.arms.map(|a| a.mu),
+            covariances: self.arms.map(|a| a.sigma),
+            counts: self.counts(),
+            selects: self.selects(),
+        }
+    }
+
+    /// Continues from a saved state. Policy, noise and dominance stay.
+    ///
+    /// # Errors
+    /// [`BanditError::State`] if an entry is not finite or a covariance is not symmetric with a
+    /// nonnegative diagonal. The bandit is then unchanged.
+    pub fn restore(&mut self, state: &BanditState<D, K>) -> Result<(), BanditError> {
+        for (mu, sigma) in state.means.iter().zip(&state.covariances) {
+            if mu.iter().any(|v| !v.is_finite()) {
+                return Err(BanditError::State);
+            }
+            for i in 0..D {
+                if !(sigma[i][i].is_finite() && sigma[i][i] >= 0.0) {
+                    return Err(BanditError::State);
+                }
+                for j in 0..D {
+                    let (a, b) = (sigma[i][j], sigma[j][i]);
+                    let scale = sigma[i][i].abs() + sigma[j][j].abs();
+                    if !a.is_finite() || (a - b).abs() > 1e-8 * scale + f64::MIN_POSITIVE {
+                        return Err(BanditError::State);
+                    }
+                }
+            }
+        }
+        for (i, arm) in self.arms.iter_mut().enumerate() {
+            arm.mu = state.means[i];
+            arm.sigma = state.covariances[i];
+            arm.obs_count = state.counts[i];
+            arm.selects = state.selects[i];
+            arm.total_ns = 0;
+        }
+        Ok(())
+    }
+
+    /// Selects among the eligible arms, each with its own context, and counts the selection.
+    ///
+    /// Only eligible arms are read. An eligible arm whose context or prediction is not finite
+    /// is passed over, and `None` means that no arm is left. [`DispatchPolicy::Thompson`] takes
+    /// a new draw for every decision, fixed by the seed and the number of earlier decisions,
+    /// and respects the dominance guard.
+    pub fn select_fresh(&mut self, phis: &[[f64; D]; K], active_mask: u64) -> Option<usize> {
+        let mut mean = [f64::INFINITY; K];
+        let mut best_mean = f64::INFINITY;
+        for i in 0..K {
+            if (active_mask >> i) & 1 == 0 || phis[i].iter().any(|v| !v.is_finite()) {
+                continue;
+            }
+            let m = dot_d(phis[i], self.arms[i].mu);
+            if m.is_finite() {
+                mean[i] = m;
+                best_mean = best_mean.min(m);
+            }
+        }
+        let round = self
+            .arms
+            .iter()
+            .fold(0_u64, |n, a| n.wrapping_add(a.selects));
+        let mut best: Option<(usize, f64)> = None;
+        for i in 0..K {
+            if !mean[i].is_finite() {
+                continue;
+            }
+            let guarded = !matches!(self.policy, DispatchPolicy::AnalyticalOnly);
+            if guarded && mean[i] > best_mean + self.dominance_ln {
+                continue;
+            }
+            let score = match self.policy {
+                DispatchPolicy::Thompson { seed } => {
+                    let mixed = mix64(seed ^ mix64(round));
+                    dot_d(phis[i], self.thompson_theta(i, mixed))
+                }
+                _ => self.score(i, phis[i], mean[i]),
+            };
+            let score = if score.is_nan() { mean[i] } else { score };
+            if best.is_none_or(|(_, s)| score < s) {
+                best = Some((i, score));
+            }
+        }
+        let (arm, _) = best?;
+        self.arms[arm].selects = self.arms[arm].selects.saturating_add(1);
+        Some(arm)
+    }
+
+    /// Weakens what was learned, so that later observations weigh more after conditions change.
+    ///
+    /// Every covariance is divided by `factor` in `(0, 1]`, as in discounted linear bandits
+    /// (Russac, Vernade and Cappe 2019), and no variance grows beyond `max_var`. Other factors
+    /// change nothing.
+    pub fn forget(&mut self, factor: f64, max_var: f64) {
+        if !(factor > 0.0 && factor <= 1.0 && max_var.is_finite() && max_var > 0.0) {
+            return;
+        }
+        for arm in &mut self.arms {
+            let widest = (0..D).map(|i| arm.sigma[i][i]).fold(0.0, f64::max);
+            if widest <= 0.0 || widest >= max_var {
+                continue;
+            }
+            let scale = (1.0 / factor).min(max_var / widest);
+            for row in &mut arm.sigma {
+                for cell in row.iter_mut() {
+                    *cell *= scale;
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     fn shift_intercept_idx(&mut self, arm: usize, delta: f64) {
         self.arms[arm].mu[0] += delta;
     }
+}
+
+/// What a [`ContextualBandit`] has learned.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BanditState<const D: usize, const K: usize> {
+    /// Posterior means of the coefficients.
+    pub means: [[f64; D]; K],
+    /// Posterior covariances of the coefficients.
+    pub covariances: [[[f64; D]; D]; K],
+    /// Observations per arm.
+    pub counts: [u64; K],
+    /// Selections per arm.
+    pub selects: [u64; K],
+}
+
+/// Why a [`ContextualBandit`] refused its input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BanditError {
+    /// A prior, a variance or the dominance margin is outside its domain.
+    Parameter,
+    /// A saved state holds invalid numbers.
+    State,
+}
+
+impl core::fmt::Display for BanditError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Parameter => "invalid parameter of a contextual bandit",
+            Self::State => "invalid saved state of a contextual bandit",
+        })
+    }
+}
+
+impl core::error::Error for BanditError {}
+
+/// The finalizer of SplitMix64.
+fn mix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// Per-process linear bandit for bit-exact GEMM arm selection. The posterior lives on the stack.

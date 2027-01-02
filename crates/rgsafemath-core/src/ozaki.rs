@@ -816,6 +816,33 @@ pub fn ozaki_moduli_for_error(
     )
 }
 
+/// Modulus plan for an error relative to each entry of the product.
+///
+/// [`plan_ozaki2_moduli`] limits the error relative to `||a_i||_2 ||b_j||_2`. An entry whose
+/// magnitude is `condition` times smaller than that product has a relative error `condition`
+/// times larger. This plan divides the tolerance of `budget` by `condition` after it sets aside
+/// the final rounding to binary64. `condition` below 1 counts as 1.
+///
+/// The plan is infeasible when the tolerance leaves no room beyond that rounding, when
+/// `condition` is not finite, or when twenty moduli do not suffice.
+#[must_use]
+pub fn ozaki_moduli_for_condition(
+    inner_k: usize,
+    budget: &crate::precision::ErrorBudget,
+    condition: f64,
+) -> OzakiAccuracyPlan {
+    let tol = budget.effective_rel_tol();
+    // The bound of `ozaki2_gemm_adaptive` adds `u |c|` and a few outward roundings.
+    let room = (tol - 2.0 * U).next_down();
+    let target = if room > 0.0 && condition.is_finite() && condition >= 0.0 {
+        (room / condition.max(1.0)).next_down()
+    } else {
+        0.0
+    };
+    // The integer scale is a power of two, which can cost one bit on each operand.
+    plan_ozaki2_moduli(0.25 * target, inner_k, &OZAKI_II_INT8_MODULI_20)
+}
+
 /// Computes the exact scale-invariant Cauchy-Schwarz shift `alpha` for slice `x` against a lower
 /// bound `sqrt_half_p_lo <= sqrt(P / 2)`.
 ///

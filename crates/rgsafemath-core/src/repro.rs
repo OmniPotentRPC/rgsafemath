@@ -598,15 +598,120 @@ impl ReproAcc {
     /// Associatively merge a slice of partial [`ReproAcc`] superaccumulators into `self`.
     pub fn merge_slice(&mut self, others: &[Self]) {
         for other in others {
-            self.merge(other);
+            self.merge_counted(other);
         }
     }
 
     /// Deserialize and associatively merge canonical 552-byte [`ReproAcc`] wire blobs into `self`.
+    ///
+    /// [`Self::try_merge_wire`] checks blobs that come from another process.
     pub fn merge_wire_slices(&mut self, blobs: &[[u8; REPRO_ACC_WIRE_BYTES]]) {
         for blob in blobs {
             let other = Self::from_bytes(blob);
-            self.merge(&other);
+            self.merge_counted(&other);
+        }
+    }
+
+    /// [`Self::merge`] that counts a normalized operand, whose `pending` is zero, so that long
+    /// runs of merges carry between limbs.
+    fn merge_counted(&mut self, other: &Self) {
+        self.merge(other);
+        self.pending = self.pending.saturating_add(1);
+        if self.pending >= NORMALIZE_INTERVAL {
+            self.normalize();
+        }
+    }
+
+    /// Merges consecutive canonical blobs, as [`Self::to_bytes`] writes them.
+    ///
+    /// # Errors
+    /// Returns the index of the first blob that is cut off or not canonical. `self` is then
+    /// unchanged.
+    pub fn try_merge_wire(&mut self, bytes: &[u8]) -> Result<(), usize> {
+        let (blobs, rest) = bytes.as_chunks::<REPRO_ACC_WIRE_BYTES>();
+        for (i, blob) in blobs.iter().enumerate() {
+            if !Self::is_canonical(blob) {
+                return Err(i);
+            }
+        }
+        if !rest.is_empty() {
+            return Err(blobs.len());
+        }
+        self.merge_wire_slices(blobs);
+        Ok(())
+    }
+
+    fn is_canonical(blob: &[u8; REPRO_ACC_WIRE_BYTES]) -> bool {
+        const ALL: u32 = FLAG_HAS_NAN
+            | FLAG_HAS_POS_INF
+            | FLAG_HAS_NEG_INF
+            | FLAG_HAS_POS_ZERO_OR_NONZERO
+            | FLAG_HAS_NEG_ZERO;
+        let acc = Self::from_bytes(blob);
+        let digits = acc.bins[..REPRO_LIMBS - 1]
+            .iter()
+            .all(|&d| (0..1 << 32).contains(&d));
+        let top = acc.bins[REPRO_LIMBS - 1].unsigned_abs() < 1 << 40;
+        digits && top && acc.flags & !ALL == 0 && acc.to_bytes() == *blob
+    }
+
+    /// Adds `mantissa * 2^exp` exactly. Returns `false` and adds nothing if a bit of that
+    /// number lies outside `[2^-1074, 2^1060)`.
+    ///
+    /// This takes in fixed-point partial sums that another device computed.
+    pub fn add_scaled(&mut self, mantissa: i128, exp: i32) -> bool {
+        if mantissa == 0 {
+            self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
+            return true;
+        }
+        let magnitude = mantissa.unsigned_abs();
+        let low = i64::from(exp) + i64::from(magnitude.trailing_zeros());
+        let high = i64::from(exp) + i64::from(128 - magnitude.leading_zeros());
+        if low < i64::from(MIN_EXP) || high > 1060 {
+            return false;
+        }
+        let shift = magnitude.trailing_zeros();
+        let mut rest = magnitude >> shift;
+        let bit = (low - i64::from(MIN_EXP)) as u32;
+        let mut left = bit % 32;
+        for bin in &mut self.bins[(bit / 32) as usize..] {
+            if rest == 0 {
+                break;
+            }
+            let digit = i64::from((rest as u32) << left);
+            *bin += if mantissa < 0 { -digit } else { digit };
+            rest >>= 32 - left;
+            left = 0;
+        }
+        self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
+        self.count();
+        true
+    }
+
+    /// The tightest binary64 interval around the exact sum. An exact binary64 sum gives a
+    /// point. Infinities and NaNs give the interval of [`Self::finalize`].
+    #[must_use]
+    pub fn enclosure(&self) -> crate::cert::Interval {
+        let nearest = self.finalize();
+        if !nearest.is_finite() {
+            return if self.infinity_or_nan().is_some() {
+                crate::cert::Interval::point(nearest)
+            } else if nearest > 0.0 {
+                crate::cert::Interval::new(f64::MAX, f64::INFINITY)
+            } else {
+                crate::cert::Interval::new(f64::NEG_INFINITY, -f64::MAX)
+            };
+        }
+        let mut rest = *self;
+        rest.normalize();
+        rest.add(-nearest);
+        let r = rest.rounded();
+        if r > 0.0 {
+            crate::cert::Interval::new(nearest, nearest.next_up())
+        } else if r < 0.0 {
+            crate::cert::Interval::new(nearest.next_down(), nearest)
+        } else {
+            crate::cert::Interval::point(nearest)
         }
     }
 
@@ -997,6 +1102,13 @@ impl ExactTripleAcc {
             let sum = u128::from(self.words[i]) + u128::from(other.words[i]) + carry;
             self.words[i] = sum as u64;
             carry = sum >> 64;
+        }
+    }
+
+    /// Merges every accumulator of `others` into `self`.
+    pub fn merge_slice(&mut self, others: &[Self]) {
+        for other in others {
+            self.merge(other);
         }
     }
 

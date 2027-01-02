@@ -435,6 +435,14 @@ impl<V: Lanes> Lanes for Pair<V> {
 
 /// A function of one variable with a branch-free form on part of its domain.
 pub(crate) trait Kernel<const OUT: usize> {
+    /// Whether [`Kernel::scalar`] is faster than simd128 lanes. Those have no fused
+    /// multiply-add.
+    #[cfg_attr(
+        not(all(target_arch = "wasm32", target_feature = "simd128")),
+        allow(dead_code)
+    )]
+    const SCALAR_ON_SIMD128: bool = false;
+
     /// Whether [`Kernel::eval`] is valid for every lane of `x`.
     fn covers<L: Lanes>(x: L) -> bool;
     /// The branch-free form.
@@ -601,7 +609,7 @@ pub(crate) fn map_slice<F: Kernel<OUT>, const OUT: usize>(xs: &[f64], mut outs: 
         return unsafe { neon::map_slice_neon::<F, OUT>(xs, &mut outs) };
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if xs.len() >= 2 && crate::wasm_select::on(crate::wasm_select::ELEM) {
+    if !F::SCALAR_ON_SIMD128 && xs.len() >= 2 && crate::wasm_select::on(crate::wasm_select::ELEM) {
         // Safety: this binary was compiled with simd128, and the slices have one length.
         return unsafe { wasm::map_slice_simd128::<F, OUT>(xs, &mut outs) };
     }

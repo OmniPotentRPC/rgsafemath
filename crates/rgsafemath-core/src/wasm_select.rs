@@ -15,8 +15,9 @@ pub const ALL: u32 = SUM2 | DOT2 | BLUE | ELEM | GEMV;
 
 /// Every bit beat the scalar body in one `+simd128` emscripten binary and
 /// matched its bits. Ratios of simd time over scalar time were sum2 0.9485,
-/// dot2 0.4936, vector blue_norm2 0.3813, exp 0.9505, erfcx 0.7726, and gemv 0.4854.
+/// dot2 0.4936, vector blue_norm2 0.3813, erfcx 0.7726, and gemv 0.4854.
 /// The paired-add blue_norm2 pass was 0.9236 of scalar, slower than the vector pass.
+/// The elementwise slices leave `exp` to its scalar body, which is faster there.
 pub const DEFAULT: u32 = ALL;
 
 /// The simd128 vector `blue_norm2` pass was faster than the paired-add pass.
@@ -93,11 +94,6 @@ mod bench {
         let sum_scalar = crate::eft::sum2(&x);
         let dot_scalar = crate::eft::dot2(&x, &y);
         let blue_scalar = crate::siam::blue_norm2_pass_scalar(&x);
-        let mut exp_scalar = vec![0.0; 65_536];
-        let exp_x: Vec<f64> = (0..65_536)
-            .map(|i| -8.0 + 16.0 * (i as f64) / 65535.0)
-            .collect();
-        crate::elem::exp_certified_slice(&exp_x, &mut exp_scalar);
         let mut erfcx_scalar = vec![0.0; 50_000];
         let erfcx_x: Vec<f64> = (0..50_000)
             .map(|i| -1.0 + 5.0 * (i as f64) / 49999.0)
@@ -118,8 +114,6 @@ mod bench {
         let dot_simd = crate::eft::dot2(&x, &y);
         let blue_vector = unsafe { crate::simd_wasm::blue_norm2_pass_simd128(&x) };
         let blue_paired = crate::siam::blue_norm2_pass_simd128(&x);
-        let mut exp_simd = vec![0.0; exp_x.len()];
-        crate::elem::exp_certified_slice(&exp_x, &mut exp_simd);
         let mut erfcx_simd = vec![0.0; erfcx_x.len()];
         crate::special::erfcx_certified_slice(&erfcx_x, &mut erfcx_simd);
         let mut gemv_simd = vec![0.0; m];
@@ -138,12 +132,6 @@ mod bench {
             "vector blue sum"
         );
         assert!(
-            exp_simd
-                .iter()
-                .zip(&exp_scalar)
-                .all(|(a, b)| bits_eq(*a, *b))
-        );
-        assert!(
             erfcx_simd
                 .iter()
                 .zip(&erfcx_scalar)
@@ -156,7 +144,6 @@ mod bench {
                 .all(|(a, b)| bits_eq(*a, *b))
         );
 
-        let mut exp_out = vec![0.0; exp_x.len()];
         let mut erfcx_out = vec![0.0; erfcx_x.len()];
         let mut gemv_out = vec![0.0; m];
         set_mask(0);
@@ -169,13 +156,6 @@ mod bench {
             || {
                 let got = crate::siam::blue_norm2_pass_scalar(std::hint::black_box(&x));
                 got.0 + got.1.value()
-            },
-            1,
-        );
-        let exp_s = time_min(
-            || {
-                crate::elem::exp_certified_slice(std::hint::black_box(&exp_x), &mut exp_out);
-                mix(&exp_out)
             },
             1,
         );
@@ -227,13 +207,6 @@ mod bench {
             1,
         );
         set_mask(ELEM);
-        let exp_v = time_min(
-            || {
-                crate::elem::exp_certified_slice(std::hint::black_box(&exp_x), &mut exp_out);
-                mix(&exp_out)
-            },
-            1,
-        );
         let erfcx_v = time_min(
             || {
                 crate::special::erfcx_certified_slice(
@@ -275,11 +248,6 @@ mod bench {
             "BENCH blue_vector n={n} scalar={blue_s:.6e} \
              simd={blue_vector_s:.6e} ratio={:.4} bits=1",
             blue_vector_s / blue_s
-        );
-        println!(
-            "BENCH exp n={} scalar={exp_s:.6e} simd={exp_v:.6e} ratio={:.4} bits=1",
-            exp_x.len(),
-            exp_v / exp_s
         );
         println!(
             "BENCH erfcx n={} scalar={erfcx_s:.6e} simd={erfcx_v:.6e} ratio={:.4} bits=1",

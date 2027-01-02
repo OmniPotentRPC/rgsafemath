@@ -4,6 +4,14 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- `exp_certified` and `exp_certified_slice` take less than a tenth of the time
+  on CPUs without a fused multiply-add.
+  So do `rgsafemath_exp_scalar` and `rgsafemath_exp_array` of
+  `rgsafemath_exp.h`.
+  WebAssembly builds gain as well.
+  The output bits stay the same on every CPU.
+
 ## [0.28.1] - 2027-01-01
 
 ### Fixed

@@ -12,8 +12,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 - `ContextualBandit` gains `try_from_priors`, `state`, `restore`, `select_fresh`
   and `forget`, with the `BanditState` type.
 - `ozaki_moduli_for_condition` plans moduli for an error relative to the result.
-- `ReproAcc::try_merge_wire`, `add_scaled` and `enclosure`, and
-  `ExactTripleAcc::merge_slice`.
+- `ReproAcc::try_merge_wire`, `add_scaled` and `enclosure`,
+  `ExactTripleAcc::merge_slice` and `enclosure`, and `Sum2::parts`.
 - `with_default_fp_env` runs code in the default floating-point environment.
 
 ### Fixed

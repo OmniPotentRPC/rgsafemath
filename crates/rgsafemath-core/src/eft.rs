@@ -966,6 +966,13 @@ impl Sum2 {
         compensated(self.sum, self.comp)
     }
 
+    /// The pair `(sum, comp)` that [`Self::from_parts`] takes back.
+    #[inline]
+    #[must_use]
+    pub const fn parts(&self) -> (f64, f64) {
+        (self.sum, self.comp)
+    }
+
     /// Correctly rounded quotient `(sum + comp) / count` of the accumulated pair.
     ///
     /// The exact pair is rounded once, to nearest and ties to even. A floating-point quotient

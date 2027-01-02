@@ -1112,6 +1112,32 @@ impl ExactTripleAcc {
         }
     }
 
+    /// The tightest binary64 interval around the exact sum, as [`ReproAcc::enclosure`].
+    #[must_use]
+    pub fn enclosure(&self) -> crate::cert::Interval {
+        use crate::cert::Interval;
+        let nearest = self.finalize();
+        if self.flags & (FLAG_HAS_NAN | FLAG_HAS_POS_INF | FLAG_HAS_NEG_INF) != 0 {
+            return Interval::point(nearest);
+        }
+        if nearest.is_infinite() {
+            return if nearest > 0.0 {
+                Interval::new(f64::MAX, f64::INFINITY)
+            } else {
+                Interval::new(f64::NEG_INFINITY, -f64::MAX)
+            };
+        }
+        let mut rest = *self;
+        rest.add(-nearest);
+        if (rest.words[TRIPLE_LIMBS - 1] as i64) < 0 {
+            Interval::new(nearest.next_down(), nearest)
+        } else if rest.words.iter().any(|&w| w != 0) {
+            Interval::new(nearest, nearest.next_up())
+        } else {
+            Interval::point(nearest)
+        }
+    }
+
     /// Correctly round the exact accumulated value once to nearest-even IEEE 754 `binary64`.
     #[must_use]
     pub fn finalize(&self) -> f64 {

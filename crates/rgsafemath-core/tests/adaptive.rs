@@ -370,6 +370,7 @@ fn scaled_integers_and_enclosures() {
 
     let mut t = ExactTripleAcc::new();
     t.add_prod(1e-200, 1e-200);
+    assert_eq!(t.enclosure(), Interval::new(0.0, f64::from_bits(1)));
     let mut u = ExactTripleAcc::new();
     u.merge_slice(&[t, t]);
     u.add_prod(-2e-200, 1e-200);

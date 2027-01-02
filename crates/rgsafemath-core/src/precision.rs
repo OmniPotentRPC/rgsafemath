@@ -104,15 +104,18 @@ impl PrecisionTier {
     /// Nominal unit roundoff `u = 2^-p` associated with this rung.
     #[must_use]
     pub const fn nominal_unit_roundoff(self) -> f64 {
+        const fn pow2_neg(p: u64) -> f64 {
+            f64::from_bits((1023 - p) << 52)
+        }
         match self {
-            Self::Fp8E4M3 => 0.0625,                  // 2^-4
-            Self::Fp8E5M2 => 0.125,                   // 2^-3
-            Self::Bf16 => 3.90625e-3,                 // 2^-8
-            Self::F16 | Self::Tf32 => 4.8828125e-4,   // 2^-11
-            Self::F32 => 5.960_464_477_539_063e-8,    // 2^-24
-            Self::F64 => 1.110_223_024_625_156_5e-16, // 2^-53
-            Self::EftSum2Dot2 | Self::OzakiII | Self::ReproAcc => 1.232_595_164_407_831e-32, // 2^-106
-            Self::Binary128 | Self::IntervalCertified => 9.629_649_721_936_179e-35, // 2^-113
+            Self::Fp8E4M3 => pow2_neg(4),
+            Self::Fp8E5M2 => pow2_neg(3),
+            Self::Bf16 => pow2_neg(8),
+            Self::F16 | Self::Tf32 => pow2_neg(11),
+            Self::F32 => pow2_neg(24),
+            Self::F64 => pow2_neg(53),
+            Self::EftSum2Dot2 | Self::OzakiII | Self::ReproAcc => pow2_neg(106),
+            Self::Binary128 | Self::IntervalCertified => pow2_neg(113),
         }
     }
 }

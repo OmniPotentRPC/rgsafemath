@@ -55,6 +55,17 @@ pub mod elem;
 mod environment;
 pub mod erfcx_moments;
 pub mod exact;
+#[cfg_attr(
+    all(
+        feature = "std",
+        any(
+            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_feature = "fma")
+        )
+    ),
+    allow(dead_code)
+)]
+mod exp_split;
 pub mod frameops;
 pub mod goal_cert;
 pub mod gth_dense;

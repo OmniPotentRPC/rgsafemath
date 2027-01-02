@@ -164,10 +164,10 @@ static int check_array(const double *x, size_t n) {
     for (int pass = 0; pass < 2; ++pass) {
         for (size_t i = 0; i < n; ++i) {
             const double one = rgsafemath_exp_scalar(x[i]);
-            const double soft = rgsm_exp_soft(x[i]);
-            if (same(out[i], one) && same(soft, one)) continue;
-            fprintf(stderr, "exp(%a) = %a, in an array of %d %a, without FMA %a\n", x[i], one,
-                    (int)n, out[i], soft);
+            const double soft = rgsm_exp_soft(x[i]), split = rgsm_exp_split(x[i]);
+            if (same(out[i], one) && same(soft, one) && same(split, one)) continue;
+            fprintf(stderr, "exp(%a) = %a, in an array of %d %a, without FMA %a and %a\n", x[i],
+                    one, (int)n, out[i], soft, split);
             return 1;
         }
         memcpy(out, x, n * sizeof(*x));

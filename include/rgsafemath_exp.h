@@ -455,6 +455,55 @@ RGSM_COLD double rgsm_exp_soft(double x) {
     return rgsm_exp_kernel(x, 0);
 }
 
+/* The upper 26 bits of the significand. The product of two such numbers has
+ * no rounding error. */
+RGSM_INLINE double rgsm_exp_head(double value) {
+    return rgsm_exp_value(rgsm_exp_bits(value) & (UINT64_MAX << 27));
+}
+
+/* rgsm_exp_soft in fewer operations, from exp_split.rs. The sum hi + lo is
+ * within 6e-20 of exp(x), relative to it. If every number that close rounds
+ * to y, then so does exp(x), and y is the result of the kernel. Contraction
+ * changes neither the exact steps nor that bound. */
+static inline double rgsm_exp_split(double x) {
+#if defined(FLT_EVAL_METHOD) && (FLT_EVAL_METHOD == 0 || FLT_EVAL_METHOD == 16)
+    if (fabs(x) < 706.0) {
+        const double shift = 6755399441055744.0;
+        const double t = x * rgsm_exp_value(UINT64_C(0x40471547652b82fe)) + shift;
+        const double k = t - shift;
+        const double first = x - k * rgsm_exp_value(UINT64_C(0x3f962e42ff000000));
+        const double second = k * rgsm_exp_value(UINT64_C(0xbd7718432a1b0e26));
+        const double r = first - second;
+        const double rh = rgsm_exp_head(r);
+        const double rl = (first - rh) - second;
+
+        /* 2^(j/32) as th + tl, and its product with 1 + r. */
+        const uint64_t *const pair = rgsm_exp_pair((int)(rgsm_exp_bits(t) & 31));
+        const double power = rgsm_exp_value(pair[0]);
+        const double th = rgsm_exp_head(power);
+        const double tl = (power - th) + rgsm_exp_value(pair[1]);
+        const double product = th * rh;
+        const double hi = th + product;
+        const double hi_lo = product - (hi - th);
+
+        const double rr = r * r;
+        const double q76 = rgsm_exp_value(UINT64_C(0x3f56c170c64fd0a9)) +
+                           r * rgsm_exp_value(UINT64_C(0x3f2a0197cad13036));
+        const double q54 = rgsm_exp_value(UINT64_C(0x3fa555555554f078)) +
+                           r * rgsm_exp_value(UINT64_C(0x3f81111111130864));
+        const double q = rgsm_exp_value(UINT64_C(0x3fc5555555555555)) + r * (q54 + rr * q76);
+        const double lo = power * (rr * (0.5 + r * q)) + ((tl + hi_lo) + (tl * r + th * rl));
+
+        /* 1 / (1 - 2^54 * 6e-20) */
+        const double margin = 1.0010820334414658;
+        const double y = hi + lo;
+        if (y + (lo - (y - hi)) * margin == y)
+            return rgsm_exp_value(rgsm_exp_bits(y) + ((rgsm_exp_bits(t) >> 5) << 52));
+    }
+#endif
+    return rgsm_exp_soft(x);
+}
+
 #if defined(RGSM_FMA_X86)
 RGSM_TARGET("fma")
 static inline double rgsm_exp_fma(double x) {
@@ -563,7 +612,7 @@ static inline double rgsafemath_exp_scalar(double x) {
 #if defined(RGSM_FMA_X86)
     if (rgsm_cpu() & 1) return rgsm_exp_fma(x);
 #endif
-    return rgsm_exp_soft(x);
+    return rgsm_exp_split(x);
 #endif
 }
 

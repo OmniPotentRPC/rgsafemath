@@ -470,7 +470,7 @@ pub(crate) fn erfcx(x: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{elem, special};
+    use crate::{elem, exp_split, special};
 
     /// The sum of the quick path and that of the kernel.
     type Sums = [(f64, f64); 2];
@@ -507,6 +507,23 @@ mod tests {
         distance: EXP_DISTANCE,
         range: [-640.0, 705.0],
         left: 0.026,
+    };
+    const EXP_WITHOUT_FMA: Path = Path {
+        name: "exp without FMA",
+        quick: exp_split::exp,
+        sums: |x| {
+            let ((hi, lo), m) = exp_split::exp_sum(x)?;
+            let ((kernel, kernel_lo), word) = elem::exp_close_unscaled(x);
+            let power = scale(1.0, m);
+            assert_eq!(power, elem::pow2_normal(elem::exp_scale_exponent(word)));
+            Some([
+                (hi * power, lo * power),
+                (kernel * power, kernel_lo * power),
+            ])
+        },
+        distance: exp_split::DISTANCE,
+        left: 0.002,
+        ..EXP
     };
     const EXPM1: Path = Path {
         name: "expm1",
@@ -631,8 +648,9 @@ mod tests {
         ..ERFCX_ROWS
     };
 
-    const PATHS: [Path; 18] = [
+    const PATHS: [Path; 19] = [
         EXP,
+        EXP_WITHOUT_FMA,
         EXPM1,
         Path {
             name: "expm1 near 0",
@@ -709,6 +727,10 @@ mod tests {
         let (found, expected) = ((path.public)(x), (path.kernel)(x));
         let name = path.name;
         assert_eq!(found.to_bits(), expected.to_bits(), "{name}, {x:e}");
+        // The public function takes one of two quick paths of `exp`.
+        if let Some(quick) = (path.quick)(x) {
+            assert_eq!(quick.to_bits(), expected.to_bits(), "quick {name}, {x:e}");
+        }
     }
 
     #[test]

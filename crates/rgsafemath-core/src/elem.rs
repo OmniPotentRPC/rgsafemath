@@ -910,9 +910,9 @@ pub const ELEM_CERTIFIED_MAX_ULP: f64 = 0.52;
 /// notice at <https://doi.org/10.1016/0096-0551(81)90076-x>).
 pub(crate) const INV_LN2_32: f64 = f64::from_bits(0x4047_1547_652b_82fe);
 /// High 33-bit part of `ln(2)/32` (bottom 20 mantissa bits zero -> `k * LN2_32_HI` is bit-exact).
-const LN2_32_HI: f64 = f64::from_bits(0x3f96_2e42_ff00_0000);
+pub(crate) const LN2_32_HI: f64 = f64::from_bits(0x3f96_2e42_ff00_0000);
 /// Second Cody--Waite chunk of `ln(2)/32` (~86 bits combined).
-const LN2_32_LO: f64 = f64::from_bits(0xbd77_1843_2a1b_0e26);
+pub(crate) const LN2_32_LO: f64 = f64::from_bits(0xbd77_1843_2a1b_0e26);
 /// Third Cody--Waite chunk of `ln(2)/32` (~139 bits combined).
 const LN2_32_LO2: f64 = f64::from_bits(0xba09_ff03_4254_2fc3);
 
@@ -949,7 +949,7 @@ const EXP_POLY6: [u64; 5] = [
 
 /// Degree-7 Sollya `fpminimax` coefficients `[c3, c4, c5, c6, c7]` (with exact `c2 = 0.5`)
 /// for `expm1(r) = r + 0.5*r^2 + r^3 * (c3 + c4*r + c5*r^2 + c6*r^3 + c7*r^4)`.
-const EXPM1_POLY7: [u64; 5] = [
+pub(crate) const EXPM1_POLY7: [u64; 5] = [
     0x3fc5_5555_5555_5555, // c3
     0x3fa5_5555_5554_f078, // c4
     0x3f81_1111_1113_0864, // c5
@@ -1131,7 +1131,7 @@ const fn atan_rows() -> [AtanRow; 65] {
 static ATAN_ROWS: [AtanRow; 65] = atan_rows();
 
 /// [`EXP2_TABLE_HI_LO`] in the layouts that the lanes read.
-static EXP2: Table32 = Table32::new(&EXP2_TABLE_HI_LO);
+pub(crate) static EXP2: Table32 = Table32::new(&EXP2_TABLE_HI_LO);
 
 // Absolute margins on the unscaled significand. The compensated polynomial
 // retains the low part of r^2/2 and uses the narrower margin.
@@ -1303,6 +1303,8 @@ fn exp_boundary_inline(x: f64) -> f64 {
 pub(crate) struct Exp;
 
 impl Kernel<1> for Exp {
+    const SCALAR_ON_SIMD128: bool = true;
+
     #[inline(always)]
     fn covers<L: Lanes>(x: L) -> bool {
         // The scalar path handles both ends of the exponent range.
@@ -1340,7 +1342,8 @@ pub(crate) fn exp_inline(x: f64) -> f64 {
 fma_dispatch! {
     /// Exponential `exp(x)` over the full binary64 domain, subnormal results included,
     /// with no `libm` dependency. The certification limit is `0.502 ULP`.
-    pub fn exp_certified(x: f64) -> f64 => crate::quick::exp, else exp_inline;
+    pub fn exp_certified(x: f64) -> f64
+        => crate::quick::exp, without FMA crate::exp_split::exp, else exp_inline;
 }
 
 /// `out[i] = exp_certified(xs[i])`, with the same bits.

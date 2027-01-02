@@ -543,6 +543,10 @@ pub(crate) fn find_fma() -> bool {
 ///
 /// `=> QUICK, else BODY` first tries a path of [`crate::quick`] where the CPU has the
 /// instruction. It returns the result of the body, or `None`.
+///
+/// `=> QUICK, without FMA SPLIT, else BODY` tries `SPLIT` in the same way where the CPU has no
+/// such instruction. Each fused multiply-add of the body is then a call, which takes longer than
+/// all of `SPLIT`.
 macro_rules! fma_dispatch {
     ($(#[$meta:meta])* pub fn $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty => $body:ident;) => {
         $crate::eft::fma_dispatch! {
@@ -570,25 +574,46 @@ macro_rules! fma_dispatch {
         $crate::eft::fma_dispatch! {
             $(#[$meta])*
             pub fn $name($x: f64) -> f64 {
-                fused => {
-                    #[cold]
-                    #[inline(never)]
-                    #[cfg_attr(
-                        all(target_arch = "x86_64", not(target_feature = "fma")),
-                        target_feature(enable = "fma")
-                    )]
-                    fn kernel($x: f64) -> f64 {
-                        $body($x)
-                    }
-                    match $quick($x) {
-                        Some(y) => y,
-                        None => kernel($x),
-                    }
-                },
+                fused => $crate::eft::fma_dispatch! { @fused $quick, else $body($x) },
                 other => $body($x),
             }
         }
     };
+    ($(#[$meta:meta])* pub fn $name:ident($x:ident: f64) -> f64
+        => $quick:path, without FMA $split:path, else $body:ident;) => {
+        $crate::eft::fma_dispatch! {
+            $(#[$meta])*
+            pub fn $name($x: f64) -> f64 {
+                fused => $crate::eft::fma_dispatch! { @fused $quick, else $body($x) },
+                other => {
+                    #[cold]
+                    #[inline(never)]
+                    fn kernel($x: f64) -> f64 {
+                        $body($x)
+                    }
+                    match $split($x) {
+                        Some(y) => y,
+                        None => kernel($x),
+                    }
+                },
+            }
+        }
+    };
+    (@fused $quick:path, else $body:ident($x:ident)) => {{
+        #[cold]
+        #[inline(never)]
+        #[cfg_attr(
+            all(target_arch = "x86_64", not(target_feature = "fma")),
+            target_feature(enable = "fma")
+        )]
+        fn kernel($x: f64) -> f64 {
+            $body($x)
+        }
+        match $quick($x) {
+            Some(y) => y,
+            None => kernel($x),
+        }
+    }};
     ($(#[$meta:meta])* pub fn $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty {
         fused => $fused:expr,
         other => $other:expr,

@@ -4,6 +4,19 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.29.0] - 2027-01-02
+
+### Added
+- `ContextualBandit<D, K>` and `BanditState<D, K>` in `rgsafemath-core` provide
+  a `no_std` ridge-regularized LinUCB contextual bandit with deterministic
+  tie-breaking, bounded reward updates, and non-finite input rejection.
+- `PrecisionTier`, `ErrorBudget`, `EscalationSignal`, `next_rung`, and
+  `ozaki_moduli_for_error` in `rgsafemath-core` provide ordered precision
+  rungs with exact dyadic unit roundoffs, monotonic error-budget escalation,
+  and certified Ozaki Scheme II modulus count selection.
+- `ReproAcc::merge_slice` folds slices of reproducible accumulators into a
+  single accumulator independent of partition order.
+
 ## [0.28.1] - 2027-01-01
 
 ### Fixed

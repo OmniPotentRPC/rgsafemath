@@ -99,19 +99,19 @@ pub struct DispatcherStats {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ArmPosterior {
-    mu: [f64; DIM],
-    sigma: [[f64; DIM]; DIM],
+struct ArmPosterior<const D: usize> {
+    mu: [f64; D],
+    sigma: [[f64; D]; D],
     obs_count: u64,
     total_ns: u64,
     selects: u64,
 }
 
-impl ArmPosterior {
-    fn new(mu: [f64; DIM]) -> Self {
-        let mut sigma = [[0.0; DIM]; DIM];
+impl<const D: usize> ArmPosterior<D> {
+    fn new(mu: [f64; D], prior_var: f64) -> Self {
+        let mut sigma = [[0.0; D]; D];
         for (i, row) in sigma.iter_mut().enumerate() {
-            row[i] = PRIOR_VAR;
+            row[i] = prior_var;
         }
         Self {
             mu,
@@ -123,11 +123,304 @@ impl ArmPosterior {
     }
 }
 
-/// Per-process linear bandit. The posterior lives on the stack.
+/// Stack-allocated online linear contextual bandit over `K` arms and `D` context features.
+///
+/// The reward is `ln(elapsed_ns)`. Each arm keeps a Gaussian posterior over a `D`-coefficient
+/// mean updated in `O(D^2)` via rank-1 Sherman-Morrison without heap allocation.
+///
+/// Compile-time invariant: `1 <= D` and `1 <= K <= 64` so arm eligibility bitmasks fit in `u64`.
+#[derive(Clone, Debug)]
+pub struct ContextualBandit<const D: usize, const K: usize> {
+    arms: [ArmPosterior<D>; K],
+    noise_var: f64,
+    dominance_ln: f64,
+    policy: DispatchPolicy,
+}
+
+impl<const D: usize, const K: usize> ContextualBandit<D, K> {
+    /// Construct a cold-started bandit with per-arm prior means and isotropic prior variance.
+    #[must_use]
+    pub fn from_priors(
+        cold_start: [[f64; D]; K],
+        prior_var: f64,
+        noise_var: f64,
+        dominance_ln: f64,
+        policy: DispatchPolicy,
+    ) -> Self {
+        const {
+            assert!(D > 0, "ContextualBandit requires D >= 1");
+            assert!(K > 0 && K <= 64, "ContextualBandit requires 1 <= K <= 64");
+        }
+        let arms = cold_start.map(|mu| ArmPosterior::new(mu, prior_var));
+        Self {
+            arms,
+            noise_var: if noise_var.is_finite() && noise_var > 0.0 {
+                noise_var
+            } else {
+                NOISE_VAR
+            },
+            dominance_ln: if dominance_ln.is_finite() && dominance_ln >= 0.0 {
+                dominance_ln
+            } else {
+                DOMINANCE_LN
+            },
+            policy,
+        }
+    }
+
+    /// Restore all arm posteriors to `cold_start` with isotropic variance `prior_var`, keeping the
+    /// current policy and noise/dominance parameters.
+    pub fn reset_to_priors(&mut self, cold_start: [[f64; D]; K], prior_var: f64) {
+        self.arms = cold_start.map(|mu| ArmPosterior::new(mu, prior_var));
+    }
+
+    /// Replace the selection policy without clearing learned posteriors.
+    pub fn set_policy(&mut self, policy: DispatchPolicy) {
+        self.policy = policy;
+    }
+
+    /// Active selection policy.
+    #[must_use]
+    pub const fn policy(&self) -> DispatchPolicy {
+        self.policy
+    }
+
+    /// Observation counts for all `K` arms.
+    #[must_use]
+    pub fn counts(&self) -> [u64; K] {
+        let mut out = [0u64; K];
+        for (dst, arm) in out.iter_mut().zip(&self.arms) {
+            *dst = arm.obs_count;
+        }
+        out
+    }
+
+    /// Cumulative observed nanoseconds for all `K` arms.
+    #[must_use]
+    pub fn total_ns(&self) -> [u64; K] {
+        let mut out = [0u64; K];
+        for (dst, arm) in out.iter_mut().zip(&self.arms) {
+            *dst = arm.total_ns;
+        }
+        out
+    }
+
+    /// Selection counts for all `K` arms.
+    #[must_use]
+    pub fn selects(&self) -> [u64; K] {
+        let mut out = [0u64; K];
+        for (dst, arm) in out.iter_mut().zip(&self.arms) {
+            *dst = arm.selects;
+        }
+        out
+    }
+
+    /// Current posterior mean vector for `arm` (`None` if `arm >= K`).
+    #[must_use]
+    pub fn arm_mean(&self, arm: usize) -> Option<[f64; D]> {
+        self.arms.get(arm).map(|a| a.mu)
+    }
+
+    /// Current posterior covariance matrix for `arm` (`None` if `arm >= K`).
+    #[must_use]
+    pub fn arm_cov(&self, arm: usize) -> Option<[[f64; D]; D]> {
+        self.arms.get(arm).map(|a| a.sigma)
+    }
+
+    /// Read-only posterior `(mean, std)` of `ln(elapsed_ns)` for `arm` at `features`.
+    ///
+    /// Returns `(f64::INFINITY, f64::INFINITY)` if `arm >= K` or if any feature is non-finite.
+    #[must_use]
+    pub fn predict_log_ns(&self, arm: usize, features: &[f64; D]) -> (f64, f64) {
+        if arm >= K || features.iter().any(|v| !v.is_finite()) {
+            return (f64::INFINITY, f64::INFINITY);
+        }
+        let mean = dot_d(*features, self.arms[arm].mu);
+        let var = self.variance(arm, *features);
+        if !mean.is_finite() || var.is_nan() || var < 0.0 {
+            return (f64::INFINITY, f64::INFINITY);
+        }
+        (mean, sqrt_f64(var))
+    }
+
+    /// Lowest-cost eligible arm in `active_mask` without mutating selection counters, using a
+    /// distinct context feature vector per arm.
+    #[must_use]
+    pub fn select_masked_per_arm(&self, phis: &[[f64; D]; K], active_mask: u64) -> Option<usize> {
+        let valid_mask = if K == 64 {
+            active_mask
+        } else {
+            active_mask & ((1u64 << K) - 1)
+        };
+        if valid_mask == 0 {
+            return None;
+        }
+        let first_eligible = valid_mask.trailing_zeros() as usize;
+        if phis.as_flattened().iter().any(|v| !v.is_finite()) {
+            return Some(first_eligible);
+        }
+        let mut mean = [f64::INFINITY; K];
+        let mut best_mean = f64::INFINITY;
+        for i in 0..K {
+            if ((valid_mask >> i) & 1) == 0 {
+                continue;
+            }
+            mean[i] = dot_d(phis[i], self.arms[i].mu);
+            if mean[i] < best_mean {
+                best_mean = mean[i];
+            }
+        }
+        let guard = matches!(self.policy, DispatchPolicy::BayesianLcb { .. });
+        let mut best_arm = first_eligible;
+        let mut best_score = f64::INFINITY;
+        let mut any = false;
+        for i in 0..K {
+            if ((valid_mask >> i) & 1) == 0 || !mean[i].is_finite() {
+                continue;
+            }
+            if guard && mean[i] > best_mean + self.dominance_ln {
+                continue;
+            }
+            let score = self.score(i, phis[i], mean[i]);
+            if !any || score < best_score {
+                best_score = score;
+                best_arm = i;
+                any = true;
+            }
+        }
+        if !any {
+            for (i, &m) in mean.iter().enumerate() {
+                if ((valid_mask >> i) & 1) != 0 && m <= best_mean {
+                    best_arm = i;
+                    break;
+                }
+            }
+        }
+        Some(best_arm)
+    }
+
+    /// Lowest-cost eligible arm in `active_mask` without mutating selection counters, using a
+    /// shared feature vector across all arms.
+    #[must_use]
+    pub fn select_masked_read_only(&self, features: &[f64; D], active_mask: u64) -> Option<usize> {
+        self.select_masked_per_arm(&[*features; K], active_mask)
+    }
+
+    /// Select the lowest-cost eligible arm in `active_mask` and increment its selection counter.
+    #[must_use]
+    pub fn select_masked(&mut self, features: &[f64; D], active_mask: u64) -> Option<usize> {
+        let arm = self.select_masked_read_only(features, active_mask)?;
+        self.arms[arm].selects = self.arms[arm].selects.saturating_add(1);
+        Some(arm)
+    }
+
+    /// Rank-1 Sherman-Morrison update using an explicit `log_elapsed_ns = ln(elapsed_ns)`.
+    ///
+    /// Out-of-range arm indices or non-finite inputs are ignored; numerical anomalies roll back.
+    pub fn observe_log_ns(&mut self, arm: usize, features: &[f64; D], log_elapsed_ns: f64) {
+        self.observe_inner(arm, features, log_elapsed_ns, 0);
+    }
+
+    /// Rank-1 Sherman-Morrison update from a raw nanosecond duration.
+    ///
+    /// Zero durations, out-of-range arm indices, or non-finite features are ignored.
+    pub fn observe_ns(&mut self, arm: usize, features: &[f64; D], elapsed_ns: u128) {
+        if elapsed_ns == 0 {
+            return;
+        }
+        let y = ln_f64(elapsed_ns as f64);
+        let ns = u64::try_from(elapsed_ns).unwrap_or(u64::MAX);
+        self.observe_inner(arm, features, y, ns);
+    }
+
+    fn observe_inner(&mut self, arm: usize, features: &[f64; D], y: f64, add_ns: u64) {
+        if arm >= K || !y.is_finite() || features.iter().any(|v| !v.is_finite()) {
+            return;
+        }
+        let phi = *features;
+        let slot = &mut self.arms[arm];
+        let saved = *slot;
+        let mut sphi = [0.0; D];
+        for (out, &row) in sphi.iter_mut().zip(&slot.sigma) {
+            *out = dot_d(row, phi);
+        }
+        let quad = dot_d(phi, sphi);
+        let denom = self.noise_var + quad;
+        let resid = y - dot_d(phi, slot.mu);
+        let step = resid / denom;
+        for (mu_i, &sphi_i) in slot.mu.iter_mut().zip(&sphi) {
+            *mu_i += sphi_i * step;
+        }
+        let scale = 1.0 / denom;
+        for (row, &sphi_i) in slot.sigma.iter_mut().zip(&sphi) {
+            for (cell, &sphi_j) in row.iter_mut().zip(&sphi) {
+                *cell -= sphi_i * sphi_j * scale;
+            }
+        }
+        slot.obs_count = slot.obs_count.saturating_add(1);
+        slot.total_ns = slot.total_ns.saturating_add(add_ns);
+        let nonfinite = slot.mu.iter().any(|v| !v.is_finite())
+            || slot
+                .sigma
+                .iter()
+                .any(|row| row.iter().any(|v| !v.is_finite()));
+        let neg_diag = (0..D).any(|i| slot.sigma[i][i] < 0.0);
+        if nonfinite || neg_diag {
+            *slot = saved;
+        }
+    }
+
+    fn score(&self, index: usize, phi: [f64; D], mean: f64) -> f64 {
+        match self.policy {
+            DispatchPolicy::AnalyticalOnly => mean,
+            DispatchPolicy::BayesianLcb { beta } => {
+                let var = self.variance(index, phi);
+                if !mean.is_finite() || var.is_nan() || var < 0.0 {
+                    return f64::INFINITY;
+                }
+                let std = sqrt_f64(var);
+                mean - beta.max(0.0) * std
+            }
+            DispatchPolicy::Thompson { seed } => {
+                let theta = self.thompson_theta(index, seed);
+                dot_d(phi, theta)
+            }
+        }
+    }
+
+    fn variance(&self, index: usize, phi: [f64; D]) -> f64 {
+        let mut sphi = [0.0; D];
+        for (out, &row) in sphi.iter_mut().zip(&self.arms[index].sigma) {
+            *out = dot_d(row, phi);
+        }
+        dot_d(phi, sphi)
+    }
+
+    fn thompson_theta(&self, index: usize, seed: u64) -> [f64; D] {
+        let z = standard_normals_d::<D>(seed, index as u64);
+        let lower = cholesky_d(&self.arms[index].sigma);
+        let mu = self.arms[index].mu;
+        let mut theta = [0.0; D];
+        for i in 0..D {
+            let mut acc = mu[i];
+            for (l_ij, &z_j) in lower[i][..=i].iter().zip(&z[..=i]) {
+                acc += l_ij * z_j;
+            }
+            theta[i] = acc;
+        }
+        theta
+    }
+
+    #[cfg(test)]
+    fn shift_intercept_idx(&mut self, arm: usize, delta: f64) {
+        self.arms[arm].mu[0] += delta;
+    }
+}
+
+/// Per-process linear bandit for bit-exact GEMM arm selection. The posterior lives on the stack.
 #[derive(Clone, Debug)]
 pub struct BayesianDispatcher {
-    arms: [ArmPosterior; N_ARMS],
-    policy: DispatchPolicy,
+    inner: ContextualBandit<DIM, N_ARMS>,
 }
 
 impl BayesianDispatcher {
@@ -139,8 +432,13 @@ impl BayesianDispatcher {
     #[must_use]
     pub fn new(policy: DispatchPolicy) -> Self {
         Self {
-            arms: COLD_START.map(ArmPosterior::new),
-            policy,
+            inner: ContextualBandit::from_priors(
+                COLD_START,
+                PRIOR_VAR,
+                NOISE_VAR,
+                DOMINANCE_LN,
+                policy,
+            ),
         }
     }
 
@@ -155,30 +453,26 @@ impl BayesianDispatcher {
     }
 
     pub fn set_policy(&mut self, policy: DispatchPolicy) {
-        self.policy = policy;
+        self.inner.set_policy(policy);
     }
 
     pub fn reset(&mut self) {
-        let policy = self.policy;
-        *self = Self::new(policy);
+        self.inner.reset_to_priors(COLD_START, PRIOR_VAR);
     }
 
     #[must_use]
     pub fn stats(&self) -> DispatcherStats {
-        let mut observations = [0; N_ARMS];
-        let mut total_ns = [0; N_ARMS];
-        let mut selects = [0; N_ARMS];
-        for (i, arm) in self.arms.iter().enumerate() {
-            observations[i] = arm.obs_count;
-            total_ns[i] = arm.total_ns;
-            selects[i] = arm.selects;
-        }
         DispatcherStats {
-            observations,
-            total_ns,
-            selects,
-            policy: self.policy,
+            observations: self.inner.counts(),
+            total_ns: self.inner.total_ns(),
+            selects: self.inner.selects(),
+            policy: self.inner.policy(),
         }
+    }
+
+    #[inline]
+    const fn eligibility_mask(crt_eligible: bool, low_byte_eligible: bool) -> u64 {
+        0b0011 | ((crt_eligible as u64) << 2) | ((low_byte_eligible as u64) << 3)
     }
 
     /// Lowest-cost eligible arm for this context without mutating counters.
@@ -198,52 +492,11 @@ impl BayesianDispatcher {
         crt_eligible: bool,
         low_byte_eligible: bool,
     ) -> ExactGemmArm {
-        if phis.as_flattened().iter().any(|v| !v.is_finite()) {
-            return ExactGemmArm::BoundedLimb;
+        let mask = Self::eligibility_mask(crt_eligible, low_byte_eligible);
+        match self.inner.select_masked_per_arm(&phis, mask) {
+            Some(idx) => ExactGemmArm::ALL[idx],
+            None => ExactGemmArm::BoundedLimb,
         }
-        let eligible = [true, true, crt_eligible, low_byte_eligible];
-        let mut mean = [0.0; N_ARMS];
-        let mut best_mean = f64::INFINITY;
-        for i in 0..N_ARMS {
-            if !eligible[i] {
-                continue;
-            }
-            mean[i] = dot(phis[i], self.arms[i].mu);
-            if mean[i] < best_mean {
-                best_mean = mean[i];
-            }
-        }
-        let guard = matches!(self.policy, DispatchPolicy::BayesianLcb { .. });
-        let mut best_arm = ExactGemmArm::BoundedLimb;
-        let mut best_score = f64::INFINITY;
-        let mut any = false;
-        for (i, arm) in ExactGemmArm::ALL.iter().copied().enumerate() {
-            if !eligible[i] {
-                continue;
-            }
-            if !mean[i].is_finite() {
-                continue;
-            }
-            if guard && mean[i] > best_mean + DOMINANCE_LN {
-                continue;
-            }
-            let score = self.score(i, phis[i], mean[i]);
-            if !any || score < best_score {
-                best_score = score;
-                best_arm = arm;
-                any = true;
-            }
-        }
-        if !any {
-            // The best mean is always inside the guard. This is a NaN fallback.
-            for (i, arm) in ExactGemmArm::ALL.iter().copied().enumerate() {
-                if eligible[i] && mean[i] <= best_mean {
-                    best_arm = arm;
-                    break;
-                }
-            }
-        }
-        best_arm
     }
 
     /// Lowest-cost eligible arm for this context.
@@ -254,7 +507,8 @@ impl BayesianDispatcher {
         low_byte_eligible: bool,
     ) -> ExactGemmArm {
         let best_arm = self.select_read_only(phi, crt_eligible, low_byte_eligible);
-        self.arms[best_arm.index()].selects = self.arms[best_arm.index()].selects.saturating_add(1);
+        let slot = &mut self.inner.arms[best_arm.index()];
+        slot.selects = slot.selects.saturating_add(1);
         best_arm
     }
 
@@ -264,94 +518,12 @@ impl BayesianDispatcher {
     /// is `Copy`, so a step that leaves a non-finite entry or a negative diagonal
     /// is rolled back.
     pub fn observe(&mut self, arm: ExactGemmArm, phi: [f64; DIM], elapsed_ns: u128) {
-        if elapsed_ns == 0 || phi.iter().any(|v| !v.is_finite()) {
-            return;
-        }
-        let y = ln_f64(elapsed_ns as f64);
-        if !y.is_finite() {
-            return;
-        }
-        let slot = &mut self.arms[arm.index()];
-        let saved = *slot;
-        let mut sphi = [0.0; DIM];
-        for (out, &row) in sphi.iter_mut().zip(&slot.sigma) {
-            *out = dot(row, phi);
-        }
-        let quad = dot(phi, sphi);
-        let denom = NOISE_VAR + quad;
-        let resid = y - dot(phi, slot.mu);
-        let step = resid / denom;
-        for (mu_i, &sphi_i) in slot.mu.iter_mut().zip(&sphi) {
-            *mu_i += sphi_i * step;
-        }
-        let scale = 1.0 / denom;
-        for (row, &sphi_i) in slot.sigma.iter_mut().zip(&sphi) {
-            for (cell, &sphi_j) in row.iter_mut().zip(&sphi) {
-                *cell -= sphi_i * sphi_j * scale;
-            }
-        }
-        slot.obs_count = slot.obs_count.saturating_add(1);
-        let ns = u64::try_from(elapsed_ns).unwrap_or(u64::MAX);
-        slot.total_ns = slot.total_ns.saturating_add(ns);
-        // `d < 0.0` is false for NaN. Non-finite entries, including NaN
-        // diagonals, are rejected by the scans above. `-0.0 < 0.0` is false.
-        let nonfinite = slot.mu.iter().any(|v| !v.is_finite())
-            || slot
-                .sigma
-                .iter()
-                .any(|row| row.iter().any(|v| !v.is_finite()));
-        let neg_diag = (0..DIM).any(|i| slot.sigma[i][i] < 0.0);
-        if nonfinite || neg_diag {
-            *slot = saved;
-        }
-    }
-
-    fn score(&self, index: usize, phi: [f64; DIM], mean: f64) -> f64 {
-        match self.policy {
-            DispatchPolicy::AnalyticalOnly => mean,
-            DispatchPolicy::BayesianLcb { beta } => {
-                let var = self.variance(index, phi);
-                // `!(var >= 0.0)` is true for NaN and for negatives, and false
-                // for `-0.0` and for `+inf`.
-                if !mean.is_finite() || var.is_nan() || var < 0.0 {
-                    return f64::INFINITY;
-                }
-                let std = sqrt_f64(var);
-                mean - beta.max(0.0) * std
-            }
-            DispatchPolicy::Thompson { seed } => {
-                let theta = self.thompson_theta(index, seed);
-                dot(phi, theta)
-            }
-        }
-    }
-
-    fn variance(&self, index: usize, phi: [f64; DIM]) -> f64 {
-        let mut sphi = [0.0; DIM];
-        for (out, &row) in sphi.iter_mut().zip(&self.arms[index].sigma) {
-            *out = dot(row, phi);
-        }
-        dot(phi, sphi)
-    }
-
-    fn thompson_theta(&self, index: usize, seed: u64) -> [f64; DIM] {
-        let z = standard_normals(seed, index as u64);
-        let lower = cholesky(&self.arms[index].sigma);
-        let mu = self.arms[index].mu;
-        let mut theta = [0.0; DIM];
-        for i in 0..DIM {
-            let mut acc = mu[i];
-            for (l_ij, &z_j) in lower[i][..=i].iter().zip(&z[..=i]) {
-                acc += l_ij * z_j;
-            }
-            theta[i] = acc;
-        }
-        theta
+        self.inner.observe_ns(arm.index(), &phi, elapsed_ns);
     }
 
     #[cfg(test)]
     fn shift_intercept(&mut self, arm: ExactGemmArm, delta: f64) {
-        self.arms[arm.index()].mu[0] += delta;
+        self.inner.shift_intercept_idx(arm.index(), delta);
     }
 }
 
@@ -434,23 +606,23 @@ fn active_topology() -> HardwareTopology {
     }
 }
 
-fn dot(a: [f64; DIM], b: [f64; DIM]) -> f64 {
+fn dot_d<const D: usize>(a: [f64; D], b: [f64; D]) -> f64 {
     let mut acc = 0.0;
-    for i in 0..DIM {
+    for i in 0..D {
         acc += a[i] * b[i];
     }
     acc
 }
 
-fn cholesky(sigma: &[[f64; DIM]; DIM]) -> [[f64; DIM]; DIM] {
-    let mut a = [[0.0; DIM]; DIM];
+fn cholesky_d<const D: usize>(sigma: &[[f64; D]; D]) -> [[f64; D]; D] {
+    let mut a = [[0.0; D]; D];
     for (i, row) in a.iter_mut().enumerate() {
         for (j, cell) in row.iter_mut().enumerate() {
             *cell = 0.5 * (sigma[i][j] + sigma[j][i]);
         }
     }
-    let mut lower = [[0.0; DIM]; DIM];
-    for i in 0..DIM {
+    let mut lower = [[0.0; D]; D];
+    for i in 0..D {
         for j in 0..=i {
             let mut sum = a[i][j];
             for (&lik, &ljk) in lower[i][..j].iter().zip(&lower[j][..j]) {
@@ -468,20 +640,20 @@ fn cholesky(sigma: &[[f64; DIM]; DIM]) -> [[f64; DIM]; DIM] {
     lower
 }
 
-fn standard_normals(seed: u64, arm: u64) -> [f64; DIM] {
+fn standard_normals_d<const D: usize>(seed: u64, arm: u64) -> [f64; D] {
     let mut state = seed ^ arm.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_C3C3_3C3C;
     if state == 0 {
         state = 0x1234_5678_9ABC_DEF0;
     }
-    let mut out = [0.0; DIM];
+    let mut out = [0.0; D];
     let mut i = 0;
-    while i < DIM {
+    while i < D {
         let u1 = uniform_open(&mut state);
         let u2 = uniform_open(&mut state);
         let radius = sqrt_f64(-2.0 * ln_f64(u1));
         let (s, c) = crate::special::sincospi_certified(2.0 * u2);
         out[i] = radius * c;
-        if i + 1 < DIM {
+        if i + 1 < D {
             out[i + 1] = radius * s;
         }
         i += 2;
@@ -733,7 +905,7 @@ mod tests {
         assert_eq!(phis[1..], [phi; 3]);
         // On the CPU of the calibration, the arm is expected to take as long as it was told.
         let limb = ExactGemmArm::BoundedLimb.index();
-        let mean = super::dot(phis[limb], super::COLD_START[limb]);
+        let mean = super::dot_d(phis[limb], super::COLD_START[limb]);
         assert!((mean - super::ln_f64(1e6)).abs() < 1e-9);
     }
 
@@ -748,7 +920,7 @@ mod tests {
             let engine = dispatcher.select_among(phis, false, false);
             assert_eq!(dispatcher.select_among(phis, true, true), engine);
 
-            let least = super::dot(phis[engine.index()], super::COLD_START[engine.index()]);
+            let least = super::dot_d(phis[engine.index()], super::COLD_START[engine.index()]);
             for (crt, low_byte) in [(true, false), (false, true)] {
                 for factor in [0.9, 1.1] {
                     super::expect_of_crt(&mut phis, factor * crate::elem::exp_certified(least));
@@ -843,5 +1015,90 @@ mod tests {
         let first = dispatcher.select(phi, true, false);
         let second = dispatcher.select(phi, true, false);
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn contextual_bandit_8x16_masking_convergence_and_policies() {
+        use super::ContextualBandit;
+
+        let mut priors = [[0.0_f64; 8]; 16];
+        for (arm, row) in priors.iter_mut().enumerate() {
+            row[0] = 10.0 + (arm as f64) * 0.25;
+            row[1] = 1.0;
+        }
+        let mut bandit = ContextualBandit::<8, 16>::from_priors(
+            priors,
+            1.0,
+            0.09,
+            1.0,
+            DispatchPolicy::BayesianLcb { beta: 0.25 },
+        );
+
+        let x = [1.0, 2.0, 0.5, 0.25, 0.1, 0.0, 0.0, 0.0];
+
+        // Empty mask and bits >= K return None.
+        assert_eq!(bandit.select_masked(&x, 0), None);
+        assert_eq!(bandit.select_masked(&x, 1u64 << 16), None);
+        assert_eq!(bandit.select_masked(&x, u64::MAX << 16), None);
+
+        // Single-bit mask selects that exact arm.
+        assert_eq!(bandit.select_masked(&x, 1u64 << 11), Some(11));
+        assert_eq!(bandit.selects()[11], 1);
+
+        // Cold-start argmin over all 16 arms is arm 0.
+        let all_16 = (1u64 << 16) - 1;
+        assert_eq!(bandit.select_masked(&x, all_16), Some(0));
+
+        // Dominance guard: arm 15 has prior mean 13.75 + 2.0 = 15.75 vs arm 0's 12.0 (delta 3.75 > 1.0),
+        // so even with large beta under BayesianLcb it is excluded when arm 0 is eligible.
+        bandit.set_policy(DispatchPolicy::BayesianLcb { beta: 50.0 });
+        assert_eq!(
+            bandit.select_masked_read_only(&x, (1u64 << 0) | (1u64 << 15)),
+            Some(0)
+        );
+
+        // Sherman-Morrison convergence: arm 5 is actually much faster (ln_ns = 6.0) than arm 0 (ln_ns = 14.0).
+        bandit.set_policy(DispatchPolicy::AnalyticalOnly);
+        for _ in 0..20 {
+            bandit.observe_log_ns(0, &x, 14.0);
+            bandit.observe_log_ns(5, &x, 6.0);
+        }
+        assert_eq!(bandit.counts()[0], 20);
+        assert_eq!(bandit.counts()[5], 20);
+        let (m0, s0) = bandit.predict_log_ns(0, &x);
+        let (m5, s5) = bandit.predict_log_ns(5, &x);
+        assert!((m0 - 14.0).abs() < 0.05, "m0={m0}");
+        assert!((m5 - 6.0).abs() < 0.05, "m5={m5}");
+        assert!(s0 < 0.1 && s5 < 0.1, "s0={s0}, s5={s5}");
+        assert_eq!(bandit.select_masked(&x, (1u64 << 0) | (1u64 << 5)), Some(5));
+
+        // Out-of-range and non-finite inputs are handled safely.
+        assert_eq!(
+            bandit.predict_log_ns(16, &x),
+            (f64::INFINITY, f64::INFINITY)
+        );
+        assert_eq!(bandit.arm_mean(16), None);
+        assert_eq!(bandit.arm_cov(16), None);
+        bandit.observe_log_ns(16, &x, 5.0);
+        bandit.observe_log_ns(5, &x, f64::NAN);
+        bandit.observe_ns(5, &x, 0);
+        assert_eq!(bandit.counts()[5], 20);
+
+        // observe_ns records total_ns.
+        bandit.observe_ns(5, &x, 1000);
+        assert_eq!(bandit.counts()[5], 21);
+        assert_eq!(bandit.total_ns()[5], 1000);
+
+        // Thompson draw is deterministic for a fixed seed.
+        bandit.set_policy(DispatchPolicy::Thompson { seed: 0xC0FFEE });
+        let t1 = bandit.select_masked_read_only(&x, all_16);
+        let t2 = bandit.select_masked_read_only(&x, all_16);
+        assert_eq!(t1, t2);
+        assert!(t1.is_some());
+
+        // Reset restores cold start while preserving policy.
+        bandit.reset_to_priors(priors, 1.0);
+        assert_eq!(bandit.counts()[5], 0);
+        assert_eq!(bandit.policy(), DispatchPolicy::Thompson { seed: 0xC0FFEE });
     }
 }

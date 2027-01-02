@@ -544,14 +544,18 @@ impl<const D: usize, const K: usize> ContextualBandit<D, K> {
             return;
         }
         for arm in &mut self.arms {
-            let widest = (0..D).map(|i| arm.sigma[i][i]).fold(0.0, f64::max);
-            if widest <= 0.0 || widest >= max_var {
-                continue;
-            }
-            let scale = (1.0 / factor).min(max_var / widest);
-            for row in &mut arm.sigma {
-                for cell in row.iter_mut() {
-                    *cell *= scale;
+            // A diagonal congruence keeps the matrix positive semidefinite.
+            let scale: [f64; D] = core::array::from_fn(|i| {
+                let var = arm.sigma[i][i];
+                if var > 0.0 && var < max_var {
+                    sqrt_f64((1.0 / factor).min(max_var / var))
+                } else {
+                    1.0
+                }
+            });
+            for (row, &si) in arm.sigma.iter_mut().zip(&scale) {
+                for (cell, &sj) in row.iter_mut().zip(&scale) {
+                    *cell *= si * sj;
                 }
             }
         }

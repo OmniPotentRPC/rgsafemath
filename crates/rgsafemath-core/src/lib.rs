@@ -85,6 +85,7 @@ pub mod outward;
 pub mod ozaki;
 pub mod partial;
 pub mod power;
+pub mod precision;
 #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod quick;
 #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -126,7 +127,8 @@ pub use circular::{
 };
 pub use cutoff::division_cutoff_ge;
 pub use dispatch::{
-    BayesianDispatcher, DispatchPolicy, DispatcherStats, ExactGemmArm, context_features,
+    BayesianDispatcher, ContextualBandit, DispatchPolicy, DispatcherStats, ExactGemmArm,
+    context_features,
 };
 #[cfg(feature = "std")]
 pub use dispatch::{
@@ -230,14 +232,21 @@ pub use ozaki::{
     OZAKI_II_INT8_MODULI_20, OzakiAccuracyPlan, OzakiCsShift, OzakiError, OzakiGemm, OzakiMode,
     OzakiScalePolicy, f64_to_fp8_e4m3, f64_to_fp8_e5m2, fp8_e4m3_to_f64, fp8_e5m2_to_f64,
     gram_upper_f32, gram_upper_f64, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
-    ozaki_fp8_e4m3_gemm, ozaki_fp8_e5m2_gemm, ozaki2_certified_cs_shift, ozaki2_dot, ozaki2_gemm,
-    ozaki2_gemm_adaptive, ozaki2_gemm_colmajor, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
-    ozaki2_sqrt_half_product_lo, plan_ozaki_fp8_slices, plan_ozaki2_moduli, u64_values_fit_f64,
+    ozaki_fp8_e4m3_gemm, ozaki_fp8_e5m2_gemm, ozaki_moduli_for_error, ozaki2_certified_cs_shift,
+    ozaki2_dot, ozaki2_gemm, ozaki2_gemm_adaptive, ozaki2_gemm_colmajor, ozaki2_gemm_into,
+    ozaki2_gemm_into_colmajor, ozaki2_sqrt_half_product_lo, plan_ozaki_fp8_slices,
+    plan_ozaki2_moduli, u64_values_fit_f64,
 };
 pub use partial::{
     PartialSum, SumDigits, merge_partial_sums, repro_sum_columns, round_partial_sums,
 };
 pub use power::{cbrt_certified, hypot_certified, pow_certified};
+pub use precision::{
+    ErrorBudget, EscalationSignal, FLAG_ALLOW_EMULATION, FLAG_REQUIRE_CERTIFIED_ENCLOSURE,
+    FLAG_REQUIRE_RANK_INVARIANT, FLAG_RETURN_BEST_ON_EXHAUSTED, PrecisionTier,
+    SIGNAL_CALLER_REJECTED, SIGNAL_NAN_DETECTED, SIGNAL_OVERFLOW, SIGNAL_UNDERFLOW_SUBNORMAL,
+    next_rung,
+};
 pub use repro::{
     EXACT_TRIPLE_ACC_WIRE_BYTES, ExactTripleAcc, REPRO_ACC_WIRE_BYTES, REPRO_LIMBS, ReproAcc,
     exact_dot3, repro_dot, repro_dot_rows, repro_sum,

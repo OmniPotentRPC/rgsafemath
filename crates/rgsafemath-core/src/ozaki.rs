@@ -801,6 +801,21 @@ pub fn plan_ozaki2_moduli(target_rel_tol: f64, k: usize, moduli_pool: &[u32]) ->
     last
 }
 
+/// Plan Ozaki Scheme II INT8 CRT moduli for a caller [`crate::precision::ErrorBudget`].
+///
+/// Maps `budget.effective_rel_tol()` into [`plan_ozaki2_moduli`] over [`OZAKI_II_INT8_MODULI_20`].
+#[must_use]
+pub fn ozaki_moduli_for_error(
+    inner_k: usize,
+    budget: &crate::precision::ErrorBudget,
+) -> OzakiAccuracyPlan {
+    plan_ozaki2_moduli(
+        budget.effective_rel_tol(),
+        inner_k,
+        &OZAKI_II_INT8_MODULI_20,
+    )
+}
+
 /// Computes the exact scale-invariant Cauchy-Schwarz shift `alpha` for slice `x` against a lower
 /// bound `sqrt_half_p_lo <= sqrt(P / 2)`.
 ///
@@ -2593,5 +2608,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ozaki_moduli_for_error_is_monotone_and_matches_plan_ozaki2_moduli() {
+        use crate::precision::{ErrorBudget, PrecisionTier};
+
+        let loose = ErrorBudget {
+            max_rel_err: 1e-6,
+            ..ErrorBudget::ieee64()
+        };
+        let medium = ErrorBudget {
+            max_rel_err: 1e-12,
+            ..ErrorBudget::ieee64()
+        };
+        let tight = ErrorBudget {
+            max_rel_err: 1e-15,
+            max_ulp: 0.5,
+            ..ErrorBudget::compensated()
+        };
+        let unconstrained = ErrorBudget {
+            max_rel_err: f64::NAN,
+            max_abs_err: f64::NAN,
+            max_ulp: f64::NAN,
+            min_tier: PrecisionTier::F64,
+            max_tier: PrecisionTier::OzakiII,
+            max_rungs: 1,
+            flags: crate::precision::FLAG_ALLOW_EMULATION,
+        };
+
+        for &k in &[16usize, 128, 2048] {
+            let p_loose = ozaki_moduli_for_error(k, &loose);
+            let p_med = ozaki_moduli_for_error(k, &medium);
+            let p_tight = ozaki_moduli_for_error(k, &tight);
+            let p_unc = ozaki_moduli_for_error(k, &unconstrained);
+
+            assert_eq!(
+                p_loose,
+                plan_ozaki2_moduli(loose.effective_rel_tol(), k, &OZAKI_II_INT8_MODULI_20)
+            );
+            assert_eq!(
+                p_med,
+                plan_ozaki2_moduli(medium.effective_rel_tol(), k, &OZAKI_II_INT8_MODULI_20)
+            );
+            assert_eq!(
+                p_tight,
+                plan_ozaki2_moduli(tight.effective_rel_tol(), k, &OZAKI_II_INT8_MODULI_20)
+            );
+            assert_eq!(
+                p_unc,
+                plan_ozaki2_moduli(
+                    PrecisionTier::F64.nominal_unit_roundoff(),
+                    k,
+                    &OZAKI_II_INT8_MODULI_20
+                )
+            );
+            assert!(p_loose.moduli <= p_med.moduli);
+            assert!(p_med.moduli <= p_tight.moduli);
+        }
+
+        // Monotonicity in inner dimension k for fixed budget.
+        let k_small = ozaki_moduli_for_error(8, &medium);
+        let k_large = ozaki_moduli_for_error(65_536, &medium);
+        assert!(k_small.moduli <= k_large.moduli);
     }
 }

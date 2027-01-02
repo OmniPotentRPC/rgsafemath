@@ -595,6 +595,21 @@ impl ReproAcc {
         }
     }
 
+    /// Associatively merge a slice of partial [`ReproAcc`] superaccumulators into `self`.
+    pub fn merge_slice(&mut self, others: &[Self]) {
+        for other in others {
+            self.merge(other);
+        }
+    }
+
+    /// Deserialize and associatively merge canonical 552-byte [`ReproAcc`] wire blobs into `self`.
+    pub fn merge_wire_slices(&mut self, blobs: &[[u8; REPRO_ACC_WIRE_BYTES]]) {
+        for blob in blobs {
+            let other = Self::from_bytes(blob);
+            self.merge(&other);
+        }
+    }
+
     /// Correctly round the exact superaccumulator value to IEEE 754 `binary64`
     /// (round-to-nearest-even).
     pub fn finalize(&self) -> f64 {
@@ -2291,5 +2306,89 @@ mod tests {
         let nz_y = [1.0_f64; 16];
         assert_eq!(ifma::dot(&nz_x, &nz_y), None);
         assert_eq!(repro_dot(&nz_x, &nz_y).to_bits(), (-0.0_f64).to_bits());
+    }
+
+    #[test]
+    fn merge_slice_and_merge_wire_slices_are_permutation_and_partition_invariant() {
+        let mut data = alloc::vec![
+            1.0e200,
+            -1.0e200,
+            1.0e-200,
+            core::f64::consts::PI,
+            -core::f64::consts::E,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            1.0e100,
+            -1.0e100,
+            1.0,
+            -1.0,
+            f64::from_bits((1023 - 53) << 52),
+            -f64::from_bits((1023 - 53) << 52),
+            f64::from_bits(1),
+            1.5e-15,
+            -0.5e-15,
+        ];
+        // Append deterministic wide-dynamic-range values.
+        let mut s = 0xDEAD_BEEF_CAFE_BABEu64;
+        for _ in 0..96 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let sign = (s & 1) << 63;
+            let exp = 800 + ((s >> 1) % 450);
+            let frac = (s >> 12) & ((1u64 << 52) - 1);
+            data.push(f64::from_bits(sign | (exp << 52) | frac));
+        }
+
+        let reference = repro_sum(&data);
+
+        // Partition into uneven shards, merge in forward and reversed orders.
+        let mut shards = alloc::vec::Vec::new();
+        let mut offset = 0usize;
+        let sizes = [1usize, 3, 7, 11, 5, 19, 2, 13, 29, 22];
+        for &sz in &sizes {
+            if offset >= data.len() {
+                break;
+            }
+            let end = (offset + sz).min(data.len());
+            let mut acc = ReproAcc::new();
+            for &v in &data[offset..end] {
+                acc.add(v);
+            }
+            shards.push(acc);
+            offset = end;
+        }
+        assert_eq!(offset, data.len());
+
+        let mut fwd = ReproAcc::new();
+        fwd.merge_slice(&shards);
+        assert_eq!(fwd.finalize().to_bits(), reference.to_bits());
+
+        let mut rev_shards = shards.clone();
+        rev_shards.reverse();
+        let mut rev = ReproAcc::new();
+        rev.merge_slice(&rev_shards);
+        assert_eq!(rev.finalize().to_bits(), reference.to_bits());
+
+        // Wire-slice roundtrip matches bitwise across shard permutation.
+        let wire_fwd: alloc::vec::Vec<[u8; REPRO_ACC_WIRE_BYTES]> =
+            shards.iter().map(ReproAcc::to_bytes).collect();
+        let wire_rev: alloc::vec::Vec<[u8; REPRO_ACC_WIRE_BYTES]> =
+            rev_shards.iter().map(ReproAcc::to_bytes).collect();
+
+        let mut from_wire_fwd = ReproAcc::new();
+        from_wire_fwd.merge_wire_slices(&wire_fwd);
+        assert_eq!(from_wire_fwd.finalize().to_bits(), reference.to_bits());
+
+        let mut from_wire_rev = ReproAcc::new();
+        from_wire_rev.merge_wire_slices(&wire_rev);
+        assert_eq!(from_wire_rev.finalize().to_bits(), reference.to_bits());
+
+        // Empty slices leave accumulator untouched (including -0.0 sign).
+        let mut neg_zero = ReproAcc::new();
+        neg_zero.add(-0.0);
+        neg_zero.merge_slice(&[]);
+        neg_zero.merge_wire_slices(&[]);
+        assert_eq!(neg_zero.finalize().to_bits(), (-0.0_f64).to_bits());
     }
 }

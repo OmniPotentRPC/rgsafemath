@@ -144,7 +144,7 @@ impl Need {
         if bound.kind == BoundKind::Unknown || profile.bits == EXACT_BITS {
             return Self::Accuracy { bits: 0 };
         }
-        if !(allowed > 0.0) || !bound.radius.is_finite() {
+        if allowed.is_nan() || allowed <= 0.0 || !bound.radius.is_finite() {
             return Self::Accuracy { bits: EXACT_BITS };
         }
         let mut missing = 1_u16;

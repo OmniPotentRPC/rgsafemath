@@ -1,0 +1,8 @@
+{
+  "projectTitle": "rgsafemath",
+  "description": "Certified compensated floating-point, Ozaki Scheme II GEMM, and Sollya elementary kernels across Rust, C11, C++20, Fortran 2008, and Python.",
+  "rules": [
+    "Always verify FP contraction is disabled in downstream C/C++/Fortran builds via rgsafemath_verify_no_fp_contraction().",
+    "Prefer sum2/dot2 for O(u^2) accuracy at SIMD speed, sum_k/dot_k for condition numbers > 1e16, and ozaki2_gemm(Certified) for entrywise certified matrix multiplication."
+  ]
+}
